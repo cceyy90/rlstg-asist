@@ -49,6 +49,17 @@ _GEMINI_FLASH_FALLBACKS = [
     "gemini-3.1-flash-lite",
 ]
 
+# Kapak işi (başlık seçimi + kare seçimi) yaratıcı/görsel karar gerektirir: en
+# güçlü model öne alınır (3.5-flash-lite hızlı ama bu işte en zayıfı). Pro
+# model yalnız açıkça istenirse (GEMINI_ENABLE_KAPAK_PRO=1) listeye girer.
+GEMINI_ENABLE_KAPAK_PRO = _env_bool("GEMINI_ENABLE_KAPAK_PRO", False)
+KAPAK_MODELLERI = [
+    *GEMINI_PREMIUM_MODELLERI,
+    "gemini-3.8-flash",
+    *(["gemini-3.1-pro-preview"] if GEMINI_ENABLE_KAPAK_PRO else []),
+    "gemini-3.5-flash-lite",
+]
+
 VIDEO_ANALIZ_MODELLERI = [*GEMINI_PREMIUM_MODELLERI, *_GEMINI_FLASH_FALLBACKS]
 METIN_MODELLERI = [*GEMINI_PREMIUM_MODELLERI, *_GEMINI_FLASH_FALLBACKS]
 ARAMA_MODELLERI = [*GEMINI_PREMIUM_MODELLERI, *_GEMINI_FLASH_FALLBACKS]

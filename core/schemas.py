@@ -126,7 +126,8 @@ HOOK_GEN_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "ust": {"type": "string", "description": "ÜST BAŞLIK: 2-4 kelime, TAMAMI BÜYÜK HARF."},
-                    "alt": {"type": "string", "description": "Alt başlık: 4-7 kelime, yalnızca ilk harf büyük."}
+                    "alt": {"type": "string", "description": "Alt başlık: 4-7 kelime, yalnızca ilk harf büyük."},
+                    "vurgu": {"type": "string", "description": "Alt başlıktan BİREBİR alınmış 1-3 kelimelik en önemli ifade (rakam/isim/sonuç); kapakta altın sarısı vurgulanır."}
                 },
                 "required": ["ust", "alt"]
             }
@@ -177,3 +178,30 @@ METADATA_GEN_SCHEMA = {
     "required": ["reels_baslik", "reels_aciklama", "reels_hashtag"]
 }
 
+
+
+KAPAK_UZMAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "degerlendirmeler": {
+            "type": "array",
+            "description": "Her kapak adayı için puanlama (index = adayın 0 tabanlı sırası).",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer"},
+                    "durdurma_gucu": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Küçük önizlemede kaydırmayı durdurma gücü."},
+                    "merak_acigi": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Cevabı vermeden izletme isteği."},
+                    "netlik": {"type": "integer", "minimum": 0, "maximum": 10, "description": "2 saniyede anlaşılırlık."},
+                    "dogruluk": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Fact Lock ile uyum; desteksiz iddia varsa düşük."},
+                    "video_uyumu": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Videonun gerçekte vadettiği şeyle uyum."},
+                    "gerekce": {"type": "string"}
+                },
+                "required": ["index", "durdurma_gucu", "merak_acigi", "netlik", "dogruluk", "video_uyumu", "gerekce"]
+            }
+        },
+        "secilen_index": {"type": "integer", "description": "Bu videoyu en çok patlatacak adayın index'i."},
+        "secim_gerekcesi": {"type": "string"}
+    },
+    "required": ["degerlendirmeler", "secilen_index", "secim_gerekcesi"]
+}
