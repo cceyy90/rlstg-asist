@@ -54,6 +54,7 @@ from core.media import (
     gecici_dosya_yolu, video_ve_sesi_birlestir,
     medya_raporu, video_suresini_al,
 )
+from core.kapak_baslik import basliklari_sirala, kapak_basligini_sec
 from core.narration_mode import anlatim_modu_karar_ver
 from core.social_fallbacks import (
     caption_fallback, limit_threads_text as _limit_threads_text,
@@ -551,6 +552,30 @@ def _threads_calistir(router, video_state, fact_state, editorial_state, log, ton
     text_value = threads_fallback(fact_state, editorial_state, video_state)
     log("⚠️ Threads modeli geçerli sosyal metin vermedi; Fact Lock tabanlı güvenli fallback kullanıldı.")
     return {"threads_aciklamasi": text_value}, "local-fallback"
+
+
+def _kapak_basligini_sec_ve_uygula(router, reels_state, video_state, fact_state, editorial_state, ton, kullanici_notu, log):
+    """5 kapak adayından 'Reels uzmanı' ajanıyla 1'ini seçer ve 1. sıraya alır.
+
+    Ajan düşerse/aday yetersizse reels_state aynen döner (üretim bloke olmaz).
+    """
+    reels = dict(_object_state_or_empty(reels_state))
+    basliklar = [dict(x) for x in (reels.get("kapak_basliklari") or []) if isinstance(x, dict)]
+    if len(basliklar) < 2:
+        return reels_state
+    index, rapor = kapak_basligini_sec(
+        router, basliklar, video_state, fact_state, editorial_state,
+        reels.get("seslendirme_metni", ""), log, ton=ton, kullanici_notu=kullanici_notu,
+        turkiye_kancasi=reels.get("turkiye_ilgi_kancasi", ""),
+    )
+    reels["kapak_basliklari"] = basliklari_sirala(basliklar, index)
+    reels["kapak_secim"] = rapor
+    secili = reels["kapak_basliklari"][0]
+    ilk = ((reels.get("hook_families") or [{}])[0] or {}).get("ilk_uc_saniye", "")
+    reels["hook_families"] = [{"kapak_ana": secili.get("ust", ""), "kapak_alt": secili.get("alt", ""), "ilk_uc_saniye": ilk}]
+    secili_skor = next((d.get("skor") for d in rapor.get("degerlendirmeler", []) if d.get("index") == index), None)
+    log(f"🏆 Seçilen kapak ({rapor.get('kaynak')}): {secili.get('ust', '')} | {secili.get('alt', '')} | skor={secili_skor}")
+    return reels
 
 
 # --- Ses modu katmanı ------------------------------------------------------------
@@ -1360,6 +1385,11 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
         editorial_hazirlayici=mod_future.result,
     )
     editorial_state = mod_future.result()
+    if qa_pass:
+        try:
+            reels_state = _kapak_basligini_sec_ve_uygula(router, reels_state, video_state, fact_state, editorial_state, icerik_tonu, kullanici_notu, log_ekle)
+        except Exception as exc:
+            log_ekle(f"⚠️ Kapak başlığı seçimi atlandı: {type(exc).__name__}: {str(exc)[:160]}")
     state['editorial_state'] = editorial_state; state['anlatim_modu_karari'] = _mod_karari_al(editorial_state)
     state['reels_state'] = reels_state; state['duo_plan'] = duo_plan; state['duo_script'] = duo_script; state['ses_modu'] = ses_modu; state['qa_regeneration_rounds'] = qa_rounds; state['qa_pass'] = qa_pass
     if ses_basarili and ses_dosyasi and os.path.exists(ses_dosyasi):
@@ -1438,6 +1468,11 @@ def metin_pipeline_calistir(router, metin, icerik_tonu, secilen_ses_ingilizce, l
         editorial_hazirlayici=mod_future.result,
     )
     editorial_state = mod_future.result()
+    if qa_pass:
+        try:
+            reels_state = _kapak_basligini_sec_ve_uygula(router, reels_state, video_state, fact_state, editorial_state, icerik_tonu, metin, log_ekle)
+        except Exception as exc:
+            log_ekle(f"⚠️ Kapak başlığı seçimi atlandı: {type(exc).__name__}: {str(exc)[:160]}")
     state['editorial_state'] = editorial_state; state['anlatim_modu_karari'] = _mod_karari_al(editorial_state)
     state['reels_state'] = reels_state; state['duo_plan'] = duo_plan; state['duo_script'] = duo_script; state['ses_modu'] = ses_modu; state['qa_regeneration_rounds'] = qa_rounds; state['qa_pass'] = qa_pass
     state['caption_state'] = _caption_state_normalize(caption_state, log_ekle); state['threads_state'] = _threads_state_normalize(threads_state); state['qa_state_final'] = qa_state

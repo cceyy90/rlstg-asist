@@ -343,6 +343,15 @@ def _kullanici_notu_etiketi(kullanici_notu="", limit=300):
     return f"📝 Kullanıcı notu: {not_metni}"
 
 
+def _secilen_kapak_etiketi(result):
+    """Raporda Reels uzmanının seçtiği kapak başlığını gösterir (1. sıra)."""
+    basliklar = (result or {}).get("kapak_basliklari") or []
+    if not basliklar or not isinstance(basliklar[0], dict) or not basliklar[0].get("secilen"):
+        return "🏆 Seçilen kapak: (uzman seçimi yapılmadı)"
+    ilk = basliklar[0]
+    return f"🏆 Seçilen kapak: {ilk.get('ust', '')} — {ilk.get('alt', '')}"
+
+
 def _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=""):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
@@ -358,6 +367,7 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
         "",
         f"🎯 İçerik tonu: {TON_LABELS.get(tone_key, tone_key)}",
         _kullanici_notu_etiketi(kullanici_notu),
+        _secilen_kapak_etiketi(result),
         f"🔥 Ana hikâye kategorisi: {editorial.get('selected_story_category') or 'Bilinmiyor'}",
         f"🧭 İlgi önceliği: {priority_audit.get('status') or 'Bilinmiyor'}",
         f"🇹🇷 Türkiye ilgi kancası: {str(reels.get('turkiye_ilgi_kancasi') or 'Bilinmiyor')[:180]}",

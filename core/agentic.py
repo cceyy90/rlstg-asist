@@ -34,6 +34,7 @@ from core.cover_titles import (
     kapak_basliklarini_normalize_et,
     kapak_basliklarini_metne_dok,
 )
+from core.config import KAPAK_MODELLERI
 from core.fiyat_kilidi import fiyat_talimati
 from core.duo_audio import duo_ses_uret
 from core.tts_delivery import replik_tts_hazirla, script_metnini_konusmaya_cek, segment_konusma, teslimat_blogu
@@ -525,6 +526,7 @@ KAPAK_FORMAT_KURALI = (
     "Amaç: merakı açıklamak, izlemek için sebep vermek; cevabı vermez.\n"
     "Her alternatif farklı açı/duygu/formül kullansın (şok rakam, efsane çürütme, negatif uyarı, Türkiye mağduriyeti, ters köşe). "
     "Üst ve alt aynı cümleyi tekrar etmesin; marka adını tek başına başlık yapma; 'YENİ VİDEO' gibi boş kalıplar yasak.\n"
+    "Her alternatifte vurgu alanına alt başlıktan BİREBİR 1-3 kelimelik en önemli ifadeyi yaz (rakam, isim veya sonuç); kapakta altın sarısı vurgulanır.\n"
     "kapak_metni alanına en güçlü alternatifin ust değerini aynen yaz.\n"
     "Örnek: ust='BU SUV NORMAL DEĞİL' / alt='Aile arabası gibi duruyor ama değil'."
 )
@@ -548,6 +550,20 @@ KAPAK_KALITE_KURALI = (
 )
 
 
+# Ustalık çıtası: 5 alternatif 5 FARKLI formül kullanır; "Reels uzmanı" ajanı
+# (core.kapak_baslik) bunlardan videoyu en çok patlatacak olanı seçer.
+KAPAK_USTALIK_KURALI = (
+    "🚨 [Kural: Kapak Ustalık Çıtası] — İSTİSNASIZ:\n"
+    "- 5 alternatif 5 FARKLI formül kullanır: (1) rakam/fiyat çarpması, (2) ters köşe/çelişki (marka iddiası vs gerçek), "
+    "(3) 'sana ne' — Türkiye'ye özel maliyet/erişim, (4) merak boşluğu (sonucu söylemeden), (5) karar anı/uyarı.\n"
+    "- ÜST: ilk kelimede dikkat; somut isim veya rakam içersin; soru işareti ve ünlem YOK; boş sıfat yığma.\n"
+    "- ALT: üstteki merakı BÜYÜTÜR, cevabı VERMEZ; okuyanın aklına 'neden?' sorusunu getirir.\n"
+    "- Yalnız Fact Lock'ta OBSERVED/VERIFIED olan olgulara dayan. Videonun gerçekte vermediği şeyi vaat eden tık tuzağı YASAK.\n"
+    "- İlk 3 saniye kancasını ve seslendirmenin ilk cümlesini birebir tekrar etme.\n"
+    "- Küçük telefon önizlemesinde 2 saniyede okunacak kadar kısa ve net ol."
+)
+
+
 def _hook_gen_calistir(router, detective_state, fact_state, editorial_state, log, geri_bildirim="", production_notes=""):
     kullanici_notu = kullanici_notu_temizle(production_notes)
     prompt = (
@@ -559,6 +575,8 @@ def _hook_gen_calistir(router, detective_state, fact_state, editorial_state, log
         + KAPAK_FORMAT_KURALI
         + "\n\n"
         + KAPAK_KALITE_KURALI
+        + "\n\n"
+        + KAPAK_USTALIK_KURALI
         + vergi_kilidi_talimati(fact_state)
         + fiyat_talimati(fact_state)
         + kullanici_notu_kurallari(kullanici_notu)
@@ -573,7 +591,7 @@ def _hook_gen_calistir(router, detective_state, fact_state, editorial_state, log
     )
     return _run_timed(
         log, "🪝 Hook Generator Ajan (Kanca Üretimi)",
-        lambda: router.metin_uret(content, prompt, HOOK_GEN_SCHEMA, log, arama_kullan=False),
+        lambda: router.metin_uret(content, prompt, HOOK_GEN_SCHEMA, log, arama_kullan=False, model_listesi=KAPAK_MODELLERI),
     )
 
 

@@ -213,6 +213,41 @@ def alt_kurala_uygun_mu(metin: str) -> bool:
     return metin != tr_buyuk(metin) and metin[:1] == tr_buyuk(metin[:1])
 
 
+_VURGU_BIRIMLERI = {
+    "tl", "lira", "km", "bg", "beygir", "litre", "yıl", "yil", "bin", "milyon", "milyar",
+    "katı", "kati", "kat", "saniye", "dakika", "kg", "kw", "nm", "cc", "euro", "dolar", "yuan",
+}
+
+
+def vurgu_belirle(alt: str) -> str:
+    """Alt başlıkta vurgulanacak ifade (yerel yedek): rakam(+birim) varsa o,
+    yoksa son iki kelime. Dönen değer alt metnin BİREBİR parçasıdır."""
+    sozler = str(alt or "").split()
+    for i, soz in enumerate(sozler):
+        if any(c.isdigit() for c in soz):
+            parca = [soz]
+            if i + 1 < len(sozler):
+                birim = re.split(r"['’]", sozler[i + 1])[0]
+                if re.sub(r"[^\w]", "", tr_kucuk(birim)) in _VURGU_BIRIMLERI:
+                    parca.append(birim)
+            return " ".join(parca).strip(" ,.;:!?")
+    if len(sozler) >= 2:
+        return " ".join(sozler[-2:]).strip(" ,.;:!?")
+    return " ".join(sozler).strip(" ,.;:!?")
+
+
+def vurgu_coz(alt: str, aday: str = "") -> str:
+    """Ajanın verdiği vurgu alt başlıkta BİREBİR geçiyorsa (büyük/küçük harf
+    farkı önemsiz, 1-4 kelime) onu; yoksa yerel yedeği döndürür."""
+    alt = str(alt or "")
+    aday = _temizle(aday).strip(" ,.;:!?")
+    if aday and 1 <= kelime_sayisi(aday) <= 4:
+        konum = tr_kucuk(alt).find(tr_kucuk(aday))
+        if konum >= 0:
+            return alt[konum:konum + len(aday)]
+    return vurgu_belirle(alt)
+
+
 def _anahtar(metin: str) -> str:
     return " ".join(tr_kucuk(k) for k in kelimeler(metin))
 
@@ -225,14 +260,17 @@ def _aday_ciftler(ham) -> list:
         ham = [ham]
     ciftler = []
     for item in ham or []:
+        vurgu = ""
         if isinstance(item, dict):
             ust = item.get("ust") or item.get("ana") or item.get("kapak_ana") or item.get("ust_baslik") or item.get("baslik") or item.get("kapak_metni") or ""
             alt = item.get("alt") or item.get("kapak_alt") or item.get("alt_baslik") or item.get("aciklama") or ""
+            vurgu = item.get("vurgu") or ""
         elif isinstance(item, (list, tuple)) and item:
             ust = item[0]
             alt = item[1] if len(item) > 1 else ""
+            vurgu = ""
         else:
-            ust, alt = item, ""
+            ust, alt, vurgu = item, "", ""
         ust, alt = _temizle(ust), _temizle(alt)
         if not ust and not alt:
             continue
@@ -244,7 +282,7 @@ def _aday_ciftler(ham) -> list:
                     if kelime_sayisi(parca_ust) <= UST_MAX_KELIME and kelime_sayisi(parca_alt) >= 2:
                         ust, alt = parca_ust, parca_alt
                     break
-        ciftler.append((ust, alt))
+        ciftler.append((ust, alt, _temizle(vurgu)))
     return ciftler
 
 
@@ -301,13 +339,13 @@ def _kaynaktan_ust(metin: str) -> str:
 def kapak_basliklarini_normalize_et(ham, editorial_state=None, detective_state=None, hook_state=None, log=None) -> list:
     """LLM çıktısından kurala TAM uyan 5 alternatif üretir.
 
-    Dönüş: tam 5 öğe; her biri {"ust", "alt", "ana", "kaynak"}.
+    Dönüş: tam 5 öğe; her biri {"ust", "alt", "ana", "kaynak", "vurgu"}.
     `ana` anahtarı (== ust) Telegram worker ve `_secilen_hook_getir` ile geriye
     dönük uyumluluk içindir.
     """
     sonuc, gorulen = [], set()
 
-    def _ekle(ust, alt, kaynak):
+    def _ekle(ust, alt, kaynak, vurgu=""):
         ust = ust_baslik_duzenle(ust)
         alt = alt_baslik_duzenle(alt)
         if not ust_kurala_uygun_mu(ust) or not alt_kurala_uygun_mu(alt):
@@ -317,7 +355,7 @@ def kapak_basliklarini_normalize_et(ham, editorial_state=None, detective_state=N
         if k_ust in gorulen or k_alt in gorulen or k_ust == k_alt or k_alt.startswith(k_ust):
             return False
         gorulen.update({k_ust, k_alt})
-        sonuc.append({"ust": ust, "alt": alt, "ana": ust, "kaynak": kaynak})
+        sonuc.append({"ust": ust, "alt": alt, "ana": ust, "kaynak": kaynak, "vurgu": vurgu_coz(alt, vurgu)})
         return True
 
     kaynaklar = _kaynak_metinleri(editorial_state, detective_state, hook_state)
@@ -350,7 +388,7 @@ def kapak_basliklarini_normalize_et(ham, editorial_state=None, detective_state=N
         return ""
 
     # 1) Ajan çıktısı: kurala uyanlar korunur, uymayanlar düzeltilir.
-    for ust, alt in _aday_ciftler(ham):
+    for ust, alt, vurgu in _aday_ciftler(ham):
         if len(sonuc) >= ALTERNATIF_SAYISI:
             break
         if not alt:
@@ -362,7 +400,7 @@ def kapak_basliklarini_normalize_et(ham, editorial_state=None, detective_state=N
                 ust, alt = _bos_ust(ust), ust
             else:
                 alt = _bos_alt(ust)
-        _ekle(ust, alt, "agent")
+        _ekle(ust, alt, "agent", vurgu)
     ajan_adedi = len(sonuc)
 
     # 2) Kanıt tabanlı yerel alternatifler (ÜST 2-4 kelimelik bütün ifade + farklı kanıttan ALT).
