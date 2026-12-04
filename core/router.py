@@ -785,6 +785,45 @@ class SmartRouter:
         parsed = guvenli_json_yukle(getattr(response, "text", ""))
         return validate_structured_output(parsed, response_schema, "Gemini video analizi"), info
 
+    def gorsel_analiz_et(
+        self,
+        parcalar,
+        system_prompt: str,
+        response_schema: dict,
+        log_ekle,
+        model_listesi=None,
+        profil: str = "uzun_metin",
+        etiket: str = "Gemini görsel analizi",
+    ):
+        """Metin + görsel parçalarla yapılandırılmış analiz (kapak karesi seçimi).
+
+        parcalar: [{"text": "..."} | {"image": bytes, "mime": "image/jpeg"}] sırayla.
+        """
+        model_listesi = model_listesi or VIDEO_ANALIZ_MODELLERI
+        icerik = []
+        for parca in parcalar or []:
+            if parca.get("image"):
+                icerik.append(types.Part.from_bytes(data=parca["image"], mime_type=parca.get("mime") or "image/jpeg"))
+            elif str(parca.get("text") or "").strip():
+                icerik.append(types.Part.from_text(text=str(parca["text"])))
+        if not icerik:
+            raise ValueError("Görsel analiz için içerik yok.")
+        config = types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            response_mime_type="application/json",
+            response_schema=response_schema,
+            max_output_tokens=MAKS_CIKTI_TOKENLARI or None,
+        )
+        response, info = self._make_request(
+            model_listesi, icerik, config, log_ekle,
+            require_text=True, profil=profil,
+            response_validator=lambda r: validate_structured_output(
+                guvenli_json_yukle(getattr(r, "text", "")), response_schema, etiket,
+            ),
+        )
+        parsed = guvenli_json_yukle(getattr(response, "text", ""))
+        return validate_structured_output(parsed, response_schema, etiket), info
+
     def _tts_performans_promptu_olustur(self, metin: str, ses_adi: str, teslimat: str = "") -> str:
         not_bloku = ""
         if str(teslimat or "").strip():
