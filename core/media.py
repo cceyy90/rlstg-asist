@@ -11,6 +11,14 @@ MIN_VIDEO_YAVASLATMA = VIDEO_HIZ_MIN
 # olarak taşımadığı için kırpma + açık uyarı tercih edilir.
 MAKS_DONDURULMUS_UZATMA = 8.0
 FFMPEG_TIMEOUT = 600
+# Kapak sekansı: donuk kapak karesi → geçiş efekti → video; başlık videonun ilk
+# saniyelerinde kalır, sonra solarak kaybolur. Süreler video zamanı (hız
+# uygulandıktan sonra) cinsindendir.
+KAPAK_DONUK_SANIYE = 0.9       # donuk karenin geçiş başlamadan önceki süresi (= videoya eklenen ek süre)
+KAPAK_GECIS_SANIYE = 0.4       # kapaktan videoya geçiş efekti süresi
+KAPAK_YAZI_SANIYE = 2.4        # başlık videonun bu saniyesine kadar tam görünür (geçişten sonra ~2 sn)
+KAPAK_YAZI_SOLMA_SANIYE = 0.4  # başlığın kaybolma süresi
+KAPAK_GECIS_EFEKTI = os.environ.get("KAPAK_GECIS_EFEKTI", "fade").strip() or "fade"
 FINAL_AUDIO_SAMPLE_RATE = 48000
 FINAL_AUDIO_BITRATE = "192k"
 
@@ -203,7 +211,7 @@ def medya_raporu(dosya_yolu: str, etiket: str, log_ekle) -> dict:
 def video_suresini_al(video_yolu: str) -> float:
     return float(_ffprobe_bilgi_al(video_yolu).get("duration",0.0))
 
-def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log_ekle) -> bool:
+def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log_ekle, kapak=None) -> bool:
     if not ses_yolu or not os.path.exists(ses_yolu): return False
     input_bilgi = medya_raporu(video_yolu, "INPUT", log_ekle)
     medya_raporu(ses_yolu, f"TTS {SES_HIZ_CARPANI:.2f}x SONRASI", log_ekle)
@@ -218,14 +226,24 @@ def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log
     # hedef süre yukarı yuvarlanır. Tam saniyede kesilirse ses ortadan kesilmiş gibi duyulur.
     hedef_sure = float(max(1, math.ceil(ses_sure)))
 
-    video_hiz = video_sure / hedef_sure
+    # Kapak sekansı videonun başına KAPAK_DONUK_SANIYE ek süre getirir; ses kapak
+    # karesinde başlar. Video kısmının süresi bu kadar kısalır (senkron korunur).
+    ek_sure = KAPAK_DONUK_SANIYE if kapak else 0.0
+    if kapak and hedef_sure - ek_sure < 1.0:
+        log_ekle("⚠️ Seslendirme kapak sekansı için çok kısa; kapaksız render ediliyor.")
+        kapak, ek_sure = None, 0.0
+    video_hedef = hedef_sure - ek_sure
+
+    video_hiz = video_sure / video_hedef
     if video_hiz > MAKS_VIDEO_HIZLANDIRMA:
         video_hiz = MAKS_VIDEO_HIZLANDIRMA
-        hedef_sure = video_sure / video_hiz
+        video_hedef = video_sure / video_hiz
+        hedef_sure = video_hedef + ek_sure
         log_ekle(f"⚠️ TTS çok kısa; video hızlandırma sınırı {MAKS_VIDEO_HIZLANDIRMA:.2f}x uygulandı.")
     elif video_hiz < MIN_VIDEO_YAVASLATMA:
         video_hiz = MIN_VIDEO_YAVASLATMA
-        hedef_sure = video_sure / video_hiz
+        video_hedef = video_sure / video_hiz
+        hedef_sure = video_hedef + ek_sure
         log_ekle(f"⚠️ TTS çok uzun; video yavaşlatma sınırı {MIN_VIDEO_YAVASLATMA:.2f}x uygulandı.")
 
     speed_filter = f"setpts=PTS/{video_hiz:.8f}"
@@ -252,7 +270,11 @@ def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log
             log_ekle(f"⚠️ TTS, yavaşlatma sınırında {kesilecek_sure:.1f}s uzun; ses kuyruğunun sonu {hedef_sure:.2f}s'te kesilecek (kapanış CTA'sı etkilenebilir). Kısa seslendirme yeniden üretilmeli.")
 
     output_fps = input_bilgi.get("fps") or 30.0
-    komut = _senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps)
+    if kapak:
+        komut = _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps, kapak)
+        log_ekle(f"🎬 Kapak sekansı: {KAPAK_DONUK_SANIYE:.1f}s donuk kapak → {KAPAK_GECIS_SANIYE:.1f}s '{KAPAK_GECIS_EFEKTI}' geçişi → video; başlık {KAPAK_YAZI_SANIYE:.1f}s'ye kadar ekranda.")
+    else:
+        komut = _senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps)
     try:
         r = subprocess.run(komut, capture_output=True, text=True, timeout=FFMPEG_TIMEOUT)
         if r.returncode != 0:
@@ -405,6 +427,37 @@ def telegram_limitine_sigdir(video_yolu: str, log_ekle, limit_mb: float = None) 
 def _senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps):
     """Video+TTS birleştirme ffmpeg komutunu kurar (test edilebilirlik için ayrı)."""
     return [FFMPEG_BIN, "-y", "-i", video_yolu, "-i", ses_yolu, "-filter:v", video_filtresi, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", VIDEO_PRESET, "-crf", str(VIDEO_CRF), "-pix_fmt", "yuv420p", "-r", f"{output_fps:.6f}", "-af", "apad", "-c:a", "aac", "-ar", str(FINAL_AUDIO_SAMPLE_RATE), "-ac", str(SES_KANAL), "-b:a", FINAL_AUDIO_BITRATE, "-t", f"{hedef_sure:.6f}", cikti_yolu]
+
+
+def _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps, kapak):
+    """Kapaklı render komutu.
+
+    Girdiler: 0=video, 1=ses, 2=kapak JPG (donuk), 3=şeffaf başlık katmanı (PNG).
+    Donuk kapak karesi xfade ile videoya geçer; başlık katmanı (kapağın aynısı)
+    videonun ilk KAPAK_YAZI_SANIYE saniyesinde kalıp solar, bu yüzden geçiş
+    sırasında yazı yerinde sabit kalır, yalnızca arka plan değişir.
+    """
+    w, h = int(kapak["genislik"]), int(kapak["yukseklik"])
+    fps = f"{float(output_fps):.6f}"
+    donuk_uzunluk = KAPAK_DONUK_SANIYE + KAPAK_GECIS_SANIYE + 0.1
+    katman_uzunluk = KAPAK_YAZI_SANIYE + KAPAK_YAZI_SOLMA_SANIYE + 0.2
+    filtre = (
+        f"[0:v]{video_filtresi},fps={fps},scale={w}:{h},setsar=1,format=yuv420p,settb=AVTB[vb];"
+        f"[3:v]format=rgba,fade=t=out:st={KAPAK_YAZI_SANIYE:.3f}:d={KAPAK_YAZI_SOLMA_SANIYE:.3f}:alpha=1[ov];"
+        f"[vb][ov]overlay=0:0:eof_action=pass,format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[vt];"
+        f"[2:v]scale={w}:{h},setsar=1,fps={fps},format=yuv420p,settb=AVTB[st];"
+        f"[st][vt]xfade=transition={KAPAK_GECIS_EFEKTI}:duration={KAPAK_GECIS_SANIYE:.3f}:offset={KAPAK_DONUK_SANIYE:.3f}[vout]"
+    )
+    return [
+        FFMPEG_BIN, "-y",
+        "-i", video_yolu, "-i", ses_yolu,
+        "-loop", "1", "-framerate", fps, "-t", f"{donuk_uzunluk:.3f}", "-i", str(kapak["kapak_jpg"]),
+        "-loop", "1", "-framerate", fps, "-t", f"{katman_uzunluk:.3f}", "-i", str(kapak["katman_png"]),
+        "-filter_complex", filtre, "-map", "[vout]", "-map", "1:a:0",
+        "-c:v", "libx264", "-preset", VIDEO_PRESET, "-crf", str(VIDEO_CRF), "-pix_fmt", "yuv420p", "-r", fps,
+        "-af", "apad", "-c:a", "aac", "-ar", str(FINAL_AUDIO_SAMPLE_RATE), "-ac", str(SES_KANAL), "-b:a", FINAL_AUDIO_BITRATE,
+        "-t", f"{hedef_sure:.6f}", cikti_yolu,
+    ]
 
 
 def _ses_suresini_al(dosya_yolu: str) -> float:
