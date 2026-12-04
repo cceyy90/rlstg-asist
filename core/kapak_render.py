@@ -11,7 +11,6 @@ bölgesinde ortalı; ana özne alt-orta bölgede (%45-72) temiz kalır.
     yarı saydam şerit (arka plan parlaklığına göre şiddeti ayarlanır).
 Düşük çözünürlük/yatay video için ölçek min(w/1080, h/1920) alınır.
 """
-import re
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
