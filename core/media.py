@@ -444,7 +444,7 @@ def _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, he
     filtre = (
         f"[0:v]{video_filtresi},fps={fps},scale={w}:{h},setsar=1,format=yuv420p,settb=AVTB[vb];"
         f"[3:v]format=rgba,fade=t=out:st={KAPAK_YAZI_SANIYE:.3f}:d={KAPAK_YAZI_SOLMA_SANIYE:.3f}:alpha=1[ov];"
-        f"[vb][ov]overlay=0:0:eof_action=pass,format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[vt];"
+        f"[vb][ov]overlay=0:0:eof_action=pass,format=yuv420p,setpts=PTS-STARTPTS,fps={fps},settb=AVTB[vt];"
         f"[2:v]scale={w}:{h},setsar=1,fps={fps},format=yuv420p,settb=AVTB[st];"
         f"[st][vt]xfade=transition={KAPAK_GECIS_EFEKTI}:duration={KAPAK_GECIS_SANIYE:.3f}:offset={KAPAK_DONUK_SANIYE:.3f}[vout]"
     )
