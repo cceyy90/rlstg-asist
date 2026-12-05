@@ -1,5 +1,5 @@
 """Ses ve video işleme fonksiyonları (ffmpeg, hızlandırma, birleştirme)."""
-import os, re, wave, shutil, subprocess, tempfile, uuid, json, math
+import os, re, wave, shutil, subprocess, tempfile, uuid, json, math, time
 from core.config import VIDEO_CRF, VIDEO_PRESET, SES_ORNEK_HIZI, SES_KANAL, SES_GENISLIK, SES_HIZ_CARPANI
 from core.sozlesme import VIDEO_HIZ_MAKS, VIDEO_HIZ_MIN
 
@@ -214,10 +214,10 @@ def video_suresini_al(video_yolu: str) -> float:
 def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log_ekle, kapak=None) -> bool:
     if not ses_yolu or not os.path.exists(ses_yolu): return False
     input_bilgi = medya_raporu(video_yolu, "INPUT", log_ekle)
-    medya_raporu(ses_yolu, f"TTS {SES_HIZ_CARPANI:.2f}x SONRASI", log_ekle)
+    ses_raporu = medya_raporu(ses_yolu, f"TTS {SES_HIZ_CARPANI:.2f}x SONRASI", log_ekle)
 
-    video_sure = video_suresini_al(video_yolu)
-    ses_sure = _ses_suresini_al(ses_yolu)
+    video_sure = float(input_bilgi.get("duration", 0.0))
+    ses_sure = float(ses_raporu.get("duration", 0.0))
     if video_sure <= 0 or ses_sure <= 0:
         log_ekle("❌ Senkron için geçerli video/TTS süresi alınamadı.")
         return False
@@ -275,15 +275,22 @@ def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log
         log_ekle(f"🎬 Kapak sekansı: {KAPAK_DONUK_SANIYE:.1f}s donuk kapak → {KAPAK_GECIS_SANIYE:.1f}s '{KAPAK_GECIS_EFEKTI}' geçişi → video; başlık {KAPAK_YAZI_SANIYE:.1f}s'ye kadar ekranda.")
     else:
         komut = _senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps)
+    render_baslangic = time.perf_counter()
     try:
         r = subprocess.run(komut, capture_output=True, text=True, timeout=FFMPEG_TIMEOUT)
+        render_bitis = time.perf_counter()
+        render_suresi = render_bitis - render_baslangic
         if r.returncode != 0:
             log_ekle(f"⚠️ Video render ffmpeg hatası: {(r.stderr or '')[-800:]}")
+            log_ekle(f"🎬 FFmpeg render süresi: {render_suresi:.2f}s (başarısız)")
             return False
+        log_ekle(f"🎬 FFmpeg render süresi: {render_suresi:.2f}s")
         medya_raporu(cikti_yolu, "OUTPUT", log_ekle)
         return os.path.exists(cikti_yolu) and os.path.getsize(cikti_yolu) > 0
     except Exception as e:
-        log_ekle(f"⚠️ Video render hatası: {e}")
+        render_bitis = time.perf_counter()
+        render_suresi = render_bitis - render_baslangic
+        log_ekle(f"⚠️ Video render hatası: {e} (render süresi: {render_suresi:.2f}s)")
         return False
 
 
