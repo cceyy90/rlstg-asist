@@ -49,15 +49,18 @@ _GEMINI_FLASH_FALLBACKS = [
     "gemini-3.1-flash-lite",
 ]
 
-# Kapak işi (başlık seçimi + kare seçimi) yaratıcı/görsel karar gerektirir: en
-# güçlü model öne alınır (3.5-flash-lite hızlı ama bu işte en zayıfı). Pro
-# model yalnız açıkça istenirse (GEMINI_ENABLE_KAPAK_PRO=1) listeye girer.
+# Kapak işi (başlık seçimi + kare seçimi) yaratıcı/görsel karar gerektirir.
+# Üretim loglarına göre (19.10.2026): gemini-3.8-flash 3 anahtar ile
+# ~407 saniye boşa gitti (kota/503/timeout), gemini-3.5-flash-lite 19 sn'de
+# başarılı oldu. Dolayısıyla çalışan ve hızlı model liste önde tutulur; daha
+# güçlü ama yavaş/tanımsız olabilen 3.8-flash yedek olarak ikinci sırada
+# bekler. Pro model yalnız açıkça istenirse (GEMINI_ENABLE_KAPAK_PRO=1) Listeye girer.
 GEMINI_ENABLE_KAPAK_PRO = _env_bool("GEMINI_ENABLE_KAPAK_PRO", False)
 KAPAK_MODELLERI = [
     *GEMINI_PREMIUM_MODELLERI,
+    "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     *(["gemini-3.1-pro-preview"] if GEMINI_ENABLE_KAPAK_PRO else []),
-    "gemini-3.5-flash-lite",
 ]
 
 VIDEO_ANALIZ_MODELLERI = [*GEMINI_PREMIUM_MODELLERI, *_GEMINI_FLASH_FALLBACKS]

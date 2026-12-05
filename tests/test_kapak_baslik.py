@@ -72,10 +72,10 @@ class HookPromptTests(unittest.TestCase):
         self.assertIn("vurgu alanına", cagri["prompt"])
         self.assertEqual(config.KAPAK_MODELLERI, cagri["kw"]["model_listesi"])
 
-    def test_kapak_modellerinde_guclu_model_onde_lite_yedek(self):
+    def test_kapak_modellerinde_hizli_calisan_model_onde(self):
         modeller = [m for m in config.KAPAK_MODELLERI if m != "gemini-4-argon"]
-        self.assertEqual("gemini-3.8-flash", modeller[0])
-        self.assertIn("gemini-3.5-flash-lite", modeller)
+        self.assertEqual("gemini-3.5-flash-lite", modeller[0])
+        self.assertIn("gemini-3.8-flash", modeller)
 
 
 class SecimCozmeTests(unittest.TestCase):
