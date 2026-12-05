@@ -72,7 +72,7 @@ def _base():
 PIPELINE_STEPS = [
     "🎥 Forensic video analizi", "🔎 Research / Fact Lock", "🧠 Editorial Brain",
     "🎙️ Agentic üretim döngüsü + gerçek voice mode", "📝 Caption + Hashtag", "🧵 Threads", "🔍 QA + kontrollü regeneration",
-    "🎧 TTS + gerçek süre doğrulaması", "🎬 FFmpeg video render",
+    "🎧 TTS + gerçek süre doğrulaması", "🎬 Kapak + FFmpeg video render",
 ]
 TEXT_PIPELINE_STEPS = [
     "📝 Metin girdisi", "🔎 Research / Fact Lock", "🧠 Editorial Brain",
@@ -145,6 +145,7 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
             "voice": result.get("ses_modu_sesi"),
             "input_media": result.get("input_media", {}),
             "output_media": result.get("output_media", {}),
+            "kapak": result.get("kapak", {}),
         })
     if telegram_delivery_status is not None:
         document["telegram_delivery_status"] = dict(telegram_delivery_status)
@@ -352,6 +353,24 @@ def _secilen_kapak_etiketi(result):
     return f"🏆 Seçilen kapak: {ilk.get('ust', '')} — {ilk.get('alt', '')}"
 
 
+def _kapak_karesi_etiketi(result):
+    """Raporda kapak karesinin videodaki anını ve seçim kaynağını gösterir."""
+    kapak = (result or {}).get("kapak")
+    if not isinstance(kapak, dict) or kapak.get("saniye") is None:
+        return "🖼️ Kapak karesi: (kapak sekansı uygulanmadı)"
+    kaynak = {"model": "AI seçimi", "skor": "AI skoru", "yerel": "yerel kalite skoru"}.get(kapak.get("kare_kaynagi"), kapak.get("kare_kaynagi") or "?")
+    return f"🖼️ Kapak karesi: videonun {float(kapak['saniye']):.1f}. saniyesi ({kaynak})"
+
+
+def _caption_mesaji(description, hashtags):
+    """Video mesajından AYRI gönderilen, kopyalamaya hazır açıklama + hashtag metni."""
+    govde = str(description or "").strip()
+    etiketler = " ".join("#" + str(x).lstrip("#").strip() for x in (hashtags or []) if str(x).strip())
+    if etiketler:
+        govde = f"{govde}\n\n{etiketler}" if govde else etiketler
+    return govde
+
+
 def _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=""):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
@@ -368,6 +387,7 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
         f"🎯 İçerik tonu: {TON_LABELS.get(tone_key, tone_key)}",
         _kullanici_notu_etiketi(kullanici_notu),
         _secilen_kapak_etiketi(result),
+        _kapak_karesi_etiketi(result),
         f"🔥 Ana hikâye kategorisi: {editorial.get('selected_story_category') or 'Bilinmiyor'}",
         f"🧭 İlgi önceliği: {priority_audit.get('status') or 'Bilinmiyor'}",
         f"🇹🇷 Türkiye ilgi kancası: {str(reels.get('turkiye_ilgi_kancasi') or 'Bilinmiyor')[:180]}",
@@ -829,15 +849,15 @@ def process(path):
 
     result["sync_note"] = next((x for x in warnings if "senkron" in x.lower() or "süre uyumu" in x.lower()), "TTS gerçek WAV süresi doğrulandı")
     caption, hashtags, threads = _ensure_social_outputs(result, warnings)
-    video_caption, caption_truncated = _caption_with_hashtags(caption, hashtags)
-    if caption_truncated:
-        warnings.append(f"⚠️ Telegram video caption sınırı ({TELEGRAM_VIDEO_CAPTION_LIMIT} karakter): açıklama kısaltıldı; tam Instagram metni aşağıdaki sosyal çıktıda korunuyor.")
+    caption_mesaji = _caption_mesaji(caption, hashtags)
     for i in range(len(PIPELINE_STEPS)):
         step_status.setdefault(i, "🟢")
     try:
         _timed_action(log, "Telegram final rapor mesajı", lambda: edit_message(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note)))
-        _timed_action(log, "Telegram final video upload", lambda: _send_video_with_fallback(final, video_caption, log, warnings))
-        _timed_action(log, "Telegram başlık seçenekleri", lambda: send_message(_format_title_options(result.get("kapak_basliklari") or [])))
+        # Yalnızca kapaklı video (açıklamasız); açıklama ve Threads ayrı mesajlar.
+        _timed_action(log, "Telegram final video upload", lambda: _send_video_with_fallback(final, "", log, warnings))
+        if caption_mesaji:
+            _timed_action(log, "Telegram açıklama mesajı", lambda: _send_telegram_text(caption_mesaji))
         if threads:
             _timed_action(log, "Telegram Threads mesajı", lambda: send_message(_threads_message(threads)))
     except Exception as exc:
@@ -846,7 +866,7 @@ def process(path):
             _pipeline_result_document(
                 path.name, tone_key, result=result, warnings=warnings, errors=errors,
                 run_status="telegram_delivery_error", video_note=user_video_note,
-                caption=caption, caption_telegram=video_caption, threads=threads,
+                caption=caption, caption_telegram=caption_mesaji, threads=threads,
             ),
             log,
         )
@@ -856,7 +876,7 @@ def process(path):
         _pipeline_result_document(
             path.name, tone_key, result=result, warnings=warnings, errors=errors,
             run_status="success", video_note=user_video_note,
-            caption=caption, caption_telegram=video_caption, threads=threads,
+            caption=caption, caption_telegram=caption_mesaji, threads=threads,
         ),
         log,
     )

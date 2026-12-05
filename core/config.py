@@ -147,7 +147,7 @@ PIPELINE_ADIMLARI = [
     "🧵 Threads hazırlanıyor...",
     "🔍 Son kalite kontrol (QA)...",
     "🎧 Ses üretiliyor (TTS)...",
-    "🎬 Video hazırlanıyor (render)...",
+    "🎬 Kapak + video hazırlanıyor (render)...",
 ]
 
 # Telegram Bot API dosya limiti (varsayılan 45 MB; resmi limit 50 MB, başlık/multipart payı için 5 MB tampon).
@@ -173,3 +173,7 @@ def model_arama_destekliyor_mu(model_adi: str) -> bool:
 #                                       isteğe bağlı ajanlar hiç denenmez.
 ISTEGE_BAGLI_HIZLI_BASARISIZLIK = _env_bool("ISTEGE_BAGLI_HIZLI_BASARISIZLIK", False)
 ISTEGE_BAGLI_ASIRI_YUK_ATLA = _env_bool("ISTEGE_BAGLI_ASIRI_YUK_ATLA", False)
+
+# Kapak sekansı (kapak başlığı + kare seçimi + videoya ekleme). KAPAK_AKTIF=0 ile
+# tek komutla eski davranışa (kapaksız render) dönülür.
+KAPAK_AKTIF = _env_bool("KAPAK_AKTIF", True)

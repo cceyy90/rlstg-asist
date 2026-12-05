@@ -207,6 +207,24 @@ kendi konusu için ek bir kısa web sorgusu çalıştırılır
 (`web_search.kullanici_notu_arastirmasi`; asla istisna sızdırmaz). QA `model_check`
 kullanıcının yazdığı model yerine başka model anlatılmasını FAIL sayar.
 
+## 3c. Kapak sistemi (Aralık 2026)
+
+Akış (video modu, render adımının içinde; hiçbir adım üretimi bloke etmez, düşerse kapaksız devam):
+1. **Başlık:** Hook ajanı 5 alternatif üretir (5 farklı formül, `vurgu` alanı, `KAPAK_MODELLERI`).
+   Pipeline QA PASS sonrası `core/kapak_baslik.py` **Reels uzmanı** ajanıyla "hangisi patlatır" diye
+   puanlar (durdurma 0.30 · merak 0.25 · netlik 0.15 · doğruluk 0.20 · video uyumu 0.10; doğruluk <5 seçilemez)
+   ve 1'ini **1. sıraya** alır (`secilen: True`, `reels_state["kapak_secim"]`). Ajan düşerse sıra değişmez.
+2. **Kare:** `core/kapak_kare.py` ~16 aday kare (eşit aralık + Forensic `kapak_ani_saniye` ipucu) çıkarır,
+   siyah/bulanık/tekrar kareleri kodla eler, ≤10 kareyi seçilen başlıkla Gemini'ye **görsel** gösterir
+   (`router.gorsel_analiz_et`); keskinlik <4 veya üst alan temizliği <4 olan seçilemez. Ajan düşerse yerel skor.
+3. **Görsel:** `core/kapak_render.py` kullanıcı formatıyla kapak üretir (1080x1920; üst 260/alt 480 güvenli alan;
+   Montserrat ExtraBold ~96 px / SemiBold ~56 px, `assets/fonts/`; gradyan + hafif şerit + yumuşak gölge; vurgu #FACC15).
+4. **Video:** `media.video_ve_sesi_birlestir(..., kapak=)`: 0.9 sn donuk kapak → 0.4 sn xfade geçişi → video;
+   başlık videonun 2.4. sn'sine kadar kalıp solar. Ses kapakta başlar; toplam süre = ceil(ses) (video kısmı kısalır).
+   Kapaklı render düşerse otomatik kapaksız yedek render. `KAPAK_AKTIF=0` kapatır.
+5. **Telegram:** yalnız kapaklı video (açıklamasız) → ayrı açıklama+hashtag mesajı → ayrı Threads mesajı.
+   Rapor: seçilen başlık ve kapak karesi saniyesi.
+
 ## 4. Ses modu sözleşmesi
 
 **Karar hiyerarşisi (üst→alt):**

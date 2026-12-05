@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -39,7 +40,7 @@ from core.otv_kilidi import (
     vergi_kilidi_talimati,
     vergi_kilidini_uygula,
 )
-from core.config import KELIME_HIZI_ORANI, PIPELINE_ADIMLARI
+from core.config import KAPAK_AKTIF, KELIME_HIZI_ORANI, PIPELINE_ADIMLARI
 from core.schemas import (
     VIDEO_ANALYSIS_SCHEMA, FACT_LOCK_SCHEMA, EDITORIAL_SCHEMA,
     CAPTION_SCHEMA, THREADS_SCHEMA, QA_SCHEMA,
@@ -54,6 +55,7 @@ from core.media import (
     gecici_dosya_yolu, video_ve_sesi_birlestir,
     medya_raporu, video_suresini_al,
 )
+from core.kapak import kapak_hazirla
 from core.kapak_baslik import basliklari_sirala, kapak_basligini_sec
 from core.narration_mode import anlatim_modu_karar_ver
 from core.social_fallbacks import (
@@ -1425,10 +1427,29 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     _ilerleme(ilerlemeyi_guncelle, 8); log_ekle(f'🎧 Hazır ses kullanılıyor ({ses_modu} → {_ses_modu_sesi(ses_modu)}).')
     _ilerleme(ilerlemeyi_guncelle, 9); log_ekle('🎬 Videoya AI sesi ekleniyor (FFmpeg)...')
     output = gecici_dosya_yolu('output', 'mp4')
+    kapak, kapak_klasoru = None, None
+    if KAPAK_AKTIF:
+        kapak_klasoru = tempfile.mkdtemp(prefix='kapak_')
+        try:
+            kapak = _run_timed(
+                log_ekle, "Kapak sekansı (başlık + kare + görsel)",
+                lambda: kapak_hazirla(router, temp_input_video, sure_saniye, reels_state, video_state, fact_state, editorial_state, kullanici_notu, log_ekle, kapak_klasoru),
+            )
+        except Exception as exc:
+            log_ekle(f"⚠️ Kapak sekansı hazırlanamadı; kapaksız devam ediliyor: {type(exc).__name__}: {str(exc)[:160]}")
     render_ok = ses_basarili and _run_timed(
-        log_ekle, "FFmpeg video + TTS render",
-        lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle),
+        log_ekle, "FFmpeg video + TTS render" + (" (kapaklı)" if kapak else ""),
+        lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, kapak=kapak),
     )
+    if not render_ok and kapak:
+        log_ekle("⚠️ Kapaklı render başarısız; kapaksız render deneniyor.")
+        kapak = None
+        render_ok = _run_timed(
+            log_ekle, "FFmpeg video + TTS render (kapaksız yedek)",
+            lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle),
+        )
+    if kapak_klasoru:
+        shutil.rmtree(kapak_klasoru, ignore_errors=True)
     final = output if render_ok and os.path.exists(output) else ''
     input_media = medya_raporu(temp_input_video, 'INPUT FINAL', log_ekle) if os.path.exists(temp_input_video) else {}
     output_media = medya_raporu(final, 'OUTPUT FINAL', log_ekle) if final else {}
@@ -1436,11 +1457,13 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
         log_ekle('🏁 Pipeline tamamlandı.')
     else:
         log_ekle('❌ Pipeline tamamlanamadı: FFmpeg final video üretemedi.')
-    return _payload(reels_state, caption_state, threads_state, ses_basarili, ses_dosyasi,
-                    legacy_voice, model_reels, kullanilan_ses_modeli, model_threads, ses_modu,
-                    qa_rounds, final, temp_input_video, fact_state, editorial_state, duo_plan,
-                    duo_script, qa_state, qa_pass, state, input_media=input_media,
-                    output_media=output_media)
+    sonuc = _payload(reels_state, caption_state, threads_state, ses_basarili, ses_dosyasi,
+                     legacy_voice, model_reels, kullanilan_ses_modeli, model_threads, ses_modu,
+                     qa_rounds, final, temp_input_video, fact_state, editorial_state, duo_plan,
+                     duo_script, qa_state, qa_pass, state, input_media=input_media,
+                     output_media=output_media)
+    sonuc['kapak'] = {k: v for k, v in (kapak or {}).items() if k not in ('kapak_jpg', 'katman_png')}
+    return sonuc
 
 
 def metin_pipeline_calistir(router, metin, icerik_tonu, secilen_ses_ingilizce, log_ekle, ilerlemeyi_guncelle=None, sure_saniye=30):
