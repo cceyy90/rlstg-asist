@@ -284,8 +284,8 @@ def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log
             log_ekle(f"⚠️ Video render ffmpeg hatası: {(r.stderr or '')[-800:]}")
             log_ekle(f"🎬 FFmpeg render süresi: {render_suresi:.2f}s (başarısız)")
             return False
-        medya_raporu(cikti_yolu, "OUTPUT", log_ekle)
         log_ekle(f"🎬 FFmpeg render süresi: {render_suresi:.2f}s")
+        medya_raporu(cikti_yolu, "OUTPUT", log_ekle)
         return os.path.exists(cikti_yolu) and os.path.getsize(cikti_yolu) > 0
     except Exception as e:
         render_bitis = time.perf_counter()
