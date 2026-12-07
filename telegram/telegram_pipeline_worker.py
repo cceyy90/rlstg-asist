@@ -16,10 +16,10 @@ import requests
 
 from core.config import SES_HIZ_CARPANI, TON_DENGELI, TON_EGLENCE, TON_BILGI, TON_TEKNIK, TELEGRAM_VIDEO_MAX_MB, TELEGRAM_INPUT_WARN_MB
 from core.pipeline import MAX_QA_REGEN, SOCIAL_QA_EXTRA_REGEN, pipeline_calistir, metin_pipeline_calistir
-from core.router import SmartRouter
+from core.router import INLINE_VIDEO_MAKS_MB, SmartRouter
 from core.media import video_suresini_al, dosya_boyutu_mb, telegram_limitine_sigdir
 from core.prompts import kullanici_notu_temizle
-from core.dikey import ANALIZ_MAKS_MB, analiz_kopyasi_olustur
+from core.dikey import analiz_kopyasi_olustur
 from core.social_fallbacks import caption_fallback, limit_threads_text, threads_fallback, text as _text
 
 
@@ -824,8 +824,8 @@ def process(path):
         log("🧪 GEMINI KAYNAĞI: orijinal video (analiz kopyası gerekmedi/üretilemedi).")
         # Analiz kopyası yoksa Gemini orijinali alır; satır içi tavanı aşan dosya
         # sessizce inline denenmez, Files API ile yüklenir (bkz. core.router).
-        if dosya_boyutu_mb(orijinal) > ANALIZ_MAKS_MB:
-            log(f"☁️ Orijinal {dosya_boyutu_mb(orijinal):.1f} MB > {ANALIZ_MAKS_MB:.0f} MB satır içi tavanı: "
+        if dosya_boyutu_mb(orijinal) > INLINE_VIDEO_MAKS_MB:
+            log(f"☁️ Orijinal {dosya_boyutu_mb(orijinal):.1f} MB > {INLINE_VIDEO_MAKS_MB} MB satır içi tavanı: "
                 "Gemini analizi bu dosyayı Files API ile yükleyip aynı akışta kullanacak.")
     # Büyük giriş videosu erken uyarı: 413'ün en yaygın kaynağı yüksek çözünürlük + uzun süre
     _giris_videosu_uyarisi(orijinal, log, warnings)

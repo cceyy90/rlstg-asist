@@ -125,6 +125,22 @@ class FilesApiTests(unittest.TestCase):
         self.assertIn("Files API", str(ctx.exception))
         self.assertIn("FAILED", str(ctx.exception))
 
+    def test_hazirlanmayan_dosya_da_temizlige_aliniyor(self):
+        """Yükleme başarılı ama PROCESSING zaman aşımı/FAILED ise dosya silinebilmeli."""
+        for durum in (types.FileState.PROCESSING, types.FileState.FAILED):
+            with self.subTest(durum=durum):
+                sahte = _SahteFiles(durumlar=[_SahteDosya(state=durum)])
+                icerik, temizle = self.router._video_icerigi(
+                    self._buyuk_bayt(), "video/mp4", str(self.dosya), self.log.append)
+                with patch.object(router_mod, "FILES_YOKLAMA_ARALIGI_S", 0), \
+                     patch.object(router_mod, "FILES_HAZIR_ZAMAN_ASIMI_S", 0):
+                    with self.assertRaises(RuntimeError):
+                        icerik(_SahteClient(sahte), "GEMINI_API_KEY")
+                self.assertEqual(1, len(sahte.yuklemeler))
+                temizle()
+                self.assertEqual(["files/abc123"], sahte.silmeler,
+                                 "hazırlanmayan yüklenmiş dosya da silinmeli")
+
     def test_processing_zaman_asimi(self):
         sahte = _SahteFiles(durumlar=[_SahteDosya(state=types.FileState.PROCESSING)])
         icerik, _temizle = self.router._video_icerigi(self._buyuk_bayt(), "video/mp4", str(self.dosya), self.log.append)
@@ -154,6 +170,31 @@ class _AnalizClient:
     def __init__(self, cevap):
         self.files = _SahteFiles()
         self.models = _SahteModels(cevap)
+
+
+class InlineDosyaSiniriTests(unittest.TestCase):
+    """Satır içi tavan, base64 (4/3) payıyla 20 MB toplam istek altında kalmalı."""
+
+    def test_base64_payiyla_toplam_istek_20mb_altinda(self):
+        ham_mb = router_mod.INLINE_VIDEO_MAKS_BAYT / (1024 * 1024)
+        encoded_mb = ham_mb * 4 / 3          # SDK inline veriyi base64'e çeviriyor
+        self.assertLess(encoded_mb + 0.5, 20.0,
+                        f"{ham_mb:.1f} MB ham veri base64 ile {encoded_mb:.1f} MB gövde olur")
+        self.assertGreater(router_mod.INLINE_VIDEO_MAKS_MB, 8,
+                           "tavan gereğinden küçük olmamalı")
+
+    def test_tavan_asilinca_files_api_yolu_seciliyor(self):
+        router = router_mod.SmartRouter.__new__(router_mod.SmartRouter)
+        with tempfile.TemporaryDirectory() as d:
+            yol = Path(d) / "analiz.mp4"
+            yol.write_bytes(b"0" * 1024)
+            sinirda, temiz = router._video_icerigi(b"0" * router_mod.INLINE_VIDEO_MAKS_BAYT,
+                                                   "video/mp4", str(yol), lambda m: None)
+            self.assertIsNone(temiz)
+            self.assertIsNotNone(sinirda[0].inline_data)
+            asan, _temiz = router._video_icerigi(b"0" * (router_mod.INLINE_VIDEO_MAKS_BAYT + 1),
+                                                "video/mp4", str(yol), lambda m: None)
+            self.assertTrue(callable(asan), "tavan aşılınca Files API yolu seçilmeli")
 
 
 class CallableIcerikTests(unittest.TestCase):

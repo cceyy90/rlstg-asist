@@ -21,10 +21,12 @@ from core.media import (
 )
 
 HEDEF_W, HEDEF_H = 1080, 1920
-# Gemini analiz kopyası için SATIR İÇİ (Part.from_bytes) hedefi ve zaman bütçesi.
+# Gemini analiz kopyası için boyut hedefi ve zaman bütçesi.
 # Bu bir Telegram limiti değildir (Telegram gelen 20 MB / giden 50 MB). Kopya bu
 # hedefin üstünde kalırsa analiz yine yapılır: core.router dosyayı Gemini Files
-# API ile yükler. Hedef yalnızca hızlı/küçük satır içi yolu tercih etmek içindir.
+# API ile yükler. Satır içi gönderim tavanı ayrıdır ve base64 (4/3) payını da
+# hesaba katar (bkz. core.router.INLINE_VIDEO_MAKS_MB); bu yüzden 13-18 MB arası
+# kopyalar Files API ile gidebilir.
 # 30 dakikalık iş bütçesinin kontrolsüz tüketilmemesi için ayrı bir tavan var.
 ANALIZ_MAKS_MB = 18.0
 ANALIZ_ZAMAN_ASIMI = 300

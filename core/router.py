@@ -88,12 +88,15 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-# Video analizinde SATIR İÇİ (Part.from_bytes) gönderim tavanı. Google'ın video
-# anlama rehberi toplam istek boyutu 20 MB'ı aşınca Files API'yi öneriyor;
-# 18 MB bu eşiğin altında güvenli kalır. Bu değer bir TELEGRAM limiti DEĞİLDİR
-# (Telegram hosted getFile 20 MB, sendVideo 50 MB). Daha büyük dosyalar Files
-# API ile yüklenip aynı generate_content akışında kullanılır.
-INLINE_VIDEO_MAKS_MB = _env_int("GEMINI_INLINE_VIDEO_MAKS_MB", 18)
+# Video analizinde SATIR İÇİ (Part.from_bytes) gönderim tavanı — HAM video baytı.
+# Sınır "toplam istek boyutu"dur: SDK satır içi veriyi JSON gövdesinde base64'e
+# çevirir, yani gövde ham baytın 4/3 katıdır (ölçüldü: 4 MB → 5,33 MB).
+# Google video anlama rehberi toplam istek 20 MB'ı aşınca Files API'yi öneriyor:
+# 13 MB × 4/3 ≈ 17,4 MB + prompt/şema (~0,1 MB) < 20 MB kalır. 18 MB ham veri
+# ~24 MB gövde demek olurdu. Bu değer bir TELEGRAM limiti DEĞİLDİR (hosted
+# getFile 20 MB, sendVideo 50 MB). Daha büyük dosyalar Files API ile yüklenip
+# aynı generate_content akışında kullanılır.
+INLINE_VIDEO_MAKS_MB = _env_int("GEMINI_INLINE_VIDEO_MAKS_MB", 13)
 INLINE_VIDEO_MAKS_BAYT = INLINE_VIDEO_MAKS_MB * 1024 * 1024
 # Files API: yükleme sonrası dosya ACTIVE olana kadar sınırlı bekleme.
 FILES_HAZIR_ZAMAN_ASIMI_S = _env_int("GEMINI_FILES_HAZIR_ASIMI", 300)
@@ -816,17 +819,27 @@ class SmartRouter:
                             display_name=os.path.basename(dosya_yolu),
                         ),
                     )
-                    yuklenen = self._dosya_hazir_bekle(client, yuklenen, log_ekle)
                 except Exception as exc:
                     raise RuntimeError(
                         "Gemini Files API ile video yüklenemedi "
                         f"({type(exc).__name__}: {str(exc)[:200]}). Dosya satır içi sınırı "
                         f"({INLINE_VIDEO_MAKS_MB} MB) aştığı için satır içi gönderim denenmedi."
                     ) from exc
+                # Yükleme başarılı olduysa dosya artık Google tarafında: hazır
+                # olmasını beklemeden temizlik kapsamına alınır. Böylece
+                # PROCESSING zaman aşımı veya FAILED durumunda da silinebilir.
+                with kilit:
+                    yuklenenler.append((client, yuklenen))
+                try:
+                    yuklenen = self._dosya_hazir_bekle(client, yuklenen, log_ekle)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Gemini Files API: dosya işlemeye hazırlanamadı ({str(exc)[:200]}). "
+                        "Analiz bu dosyayla yapılamadı; yüklenen dosya silinmek üzere işaretlendi."
+                    ) from exc
                 with kilit:
                     hazir = yuklenen
-                    onbellek[mail] = hazir
-                    yuklenenler.append((client, hazir))
+                    onbellek[mail] = hazir   # temizlik kaydı yukarıda yapıldı
             return [types.Part.from_uri(file_uri=hazir.uri, mime_type=getattr(hazir, "mime_type", None) or mime_type)]
 
         def _temizle():
