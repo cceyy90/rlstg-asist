@@ -6,8 +6,10 @@ aynı ortam değişkenleriyle çalıştırır. İşler sırayla (kuyrukta) yür�
 """
 import os
 import queue
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -21,6 +23,7 @@ from telegram.telegram_webhook_intake import _safe_filename  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 JOB_TIMEOUT_SECONDS = 30 * 60
+IS_KLASORU_ONEKI = "rlstg_is_"
 PENDING_TTL_SECONDS = 24 * 60 * 60
 
 TON_ETIKETLERI = {
@@ -125,6 +128,9 @@ def video_indir(file_id, hedef):
 
 def job_calistir(job):
     chat_id = job["chat_id"]
+    # Bu işin tüm geçici dosyaları (final video, sıkıştırılmış kopya, wav'lar) bu klasöre yazılır;
+    # iş bitince klasör komple silinir (VDS diski dolmasın).
+    is_klasoru = tempfile.mkdtemp(prefix=f"{IS_KLASORU_ONEKI}{job['update_id']}_")
     env = dict(os.environ)
     env.update({
         "TELEGRAM_CHAT_ID": str(chat_id),
@@ -132,6 +138,7 @@ def job_calistir(job):
         "CONTENT_TONE": job["tone"],
         "VIDEO_ANALYSIS_NOTE": job.get("note", ""),
         "PYTHONUNBUFFERED": "1",
+        "TMPDIR": is_klasoru,
     })
     env.pop("VIDEO_FILES", None)
     env.pop("TEXT_INPUT", None)
@@ -157,6 +164,7 @@ def job_calistir(job):
         log(f"İş hatası: {type(exc).__name__}: {exc}")
         send(chat_id, f"❌ İş başlatılamadı: {_scrub(str(exc))[:300]}\n\n(Telegram bot indirme sınırı 20 MB; daha büyük videolarda bu hata çıkar.)")
     finally:
+        shutil.rmtree(is_klasoru, ignore_errors=True)
         if video_yolu is not None:
             try:
                 video_yolu.unlink(missing_ok=True)
@@ -244,6 +252,8 @@ def buton_isle(callback):
 def main():
     _token()
     DATA_DIR.mkdir(exist_ok=True)
+    for eski in Path(tempfile.gettempdir()).glob(f"{IS_KLASORU_ONEKI}*"):
+        shutil.rmtree(eski, ignore_errors=True)
     # Eski Cloudflare webhook'u açıksa getUpdates çalışmaz.
     api("deleteWebhook", {"drop_pending_updates": True})
     threading.Thread(target=isci, name="isci", daemon=True).start()

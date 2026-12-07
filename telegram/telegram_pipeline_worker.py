@@ -19,6 +19,7 @@ from core.pipeline import MAX_QA_REGEN, SOCIAL_QA_EXTRA_REGEN, pipeline_calistir
 from core.router import SmartRouter
 from core.media import video_suresini_al, dosya_boyutu_mb, telegram_limitine_sigdir
 from core.prompts import kullanici_notu_temizle
+from core.dikey import videoyu_dikeye_cevir
 from core.social_fallbacks import caption_fallback, limit_threads_text, threads_fallback, text as _text
 
 
@@ -773,14 +774,20 @@ def _giris_videosu_uyarisi(path, log, warnings: list):
         pass
 
 
+def _dikey_hazirla(path, log):
+    yeni, cevrildi = _timed_action(log, "Yatay→dikey dönüştürme", lambda: videoyu_dikeye_cevir(str(path), log))
+    return Path(yeni) if cevrildi else path
+
+
 def process(path):
     initial = send_message(_loading_text(0, "Video alındı, pipeline başlatılıyor..."))
     loading_id = initial["result"]["message_id"]
+    router = SmartRouter()
+    step_status, warnings, errors, tone_key, selected_tone, log, progress = _setup_env(PIPELINE_STEPS, loading_id)
+    path = _dikey_hazirla(path, log)
     raw = path.read_bytes()
     duration = video_duration(path)
     mime = mimetypes.guess_type(path.name)[0] or "video/mp4"
-    router = SmartRouter()
-    step_status, warnings, errors, tone_key, selected_tone, log, progress = _setup_env(PIPELINE_STEPS, loading_id)
     user_video_note = kullanici_notu_temizle(os.environ.get("VIDEO_ANALYSIS_NOTE", ""))
     log(
         f"🚀 PIPELINE INPUT | mode=video | file={path.name} | bytes={len(raw)} | "
