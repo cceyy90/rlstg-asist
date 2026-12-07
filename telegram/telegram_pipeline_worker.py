@@ -721,11 +721,16 @@ def _ensure_social_outputs(result, warnings):
     return caption, hashtags, threads
 
 
-def _telegram_video_boyutunu_dogrula_ve_sikistir(final_path: str, log, warnings: list) -> str:
+def _telegram_video_limit_mb() -> float:
+    """Gönderim için kullanılan tek limit kaynağı (varsayılan 45 MB < resmî 50 MB)."""
     try:
-        limit_mb = float(os.environ.get("TELEGRAM_VIDEO_MAX_MB", str(TELEGRAM_VIDEO_MAX_MB)))
+        return float(os.environ.get("TELEGRAM_VIDEO_MAX_MB", str(TELEGRAM_VIDEO_MAX_MB)))
     except Exception:
-        limit_mb = 45.0
+        return float(TELEGRAM_VIDEO_MAX_MB)
+
+
+def _telegram_video_boyutunu_dogrula_ve_sikistir(final_path: str, log, warnings: list) -> str:
+    limit_mb = _telegram_video_limit_mb()
     if not final_path or not Path(final_path).exists():
         return final_path
     orig_mb = dosya_boyutu_mb(final_path)
@@ -755,7 +760,9 @@ def _send_video_with_fallback(final_path: str, caption: str, log, warnings: list
             log(f"⚠️ Telegram 413 (dosya çok büyük) alındı; ek sıkıştırma deneniyor: {msg[:180]}")
             warnings.append("⚠️ Telegram 413: gönderilen video limiti aştı; ek sıkıştırma deneniyor.")
             try:
-                fallback_path = telegram_limitine_sigdir(final_path, log, limit_mb=38.0)
+                # Hedef, yapılandırılmış limitin kendisidir (varsayılan 45 MB; resmî
+                # sendVideo sınırı 50 MB ve multipart başlık payı bu tamponun içinde).
+                fallback_path = telegram_limitine_sigdir(final_path, log, limit_mb=_telegram_video_limit_mb())
                 if fallback_path and Path(fallback_path).exists() and fallback_path != final_path:
                     log(f"🔁 Fallback sıkıştırma sonrası yeniden gönderiliyor: {dosya_boyutu_mb(fallback_path):.1f} MB")
                     return send_video(fallback_path, caption)
@@ -815,12 +822,11 @@ def process(path):
         log(f"🧪 GEMINI KAYNAĞI: analiz kopyası ({dosya_boyutu_mb(analiz_yolu):.1f} MB) — yalnızca analiz için, render kaynağı değil.")
     else:
         log("🧪 GEMINI KAYNAĞI: orijinal video (analiz kopyası gerekmedi/üretilemedi).")
-        # Analiz kopyası yoksa ve orijinal sınırın üstündeyse Gemini isteği satır
-        # içi boyut sınırını aşabilir; bunu sessizce denemek yerine görünür kıl.
+        # Analiz kopyası yoksa Gemini orijinali alır; satır içi tavanı aşan dosya
+        # sessizce inline denenmez, Files API ile yüklenir (bkz. core.router).
         if dosya_boyutu_mb(orijinal) > ANALIZ_MAKS_MB:
-            warnings.append("analiz_kopyasi_yok_buyuk_orijinal")
-            log(f"⚠️ Orijinal {dosya_boyutu_mb(orijinal):.1f} MB > {ANALIZ_MAKS_MB:.0f} MB ve analiz "
-                "kopyası üretilemedi: Gemini isteği boyut sınırını aşarsa video analizi bu adımda düşer.")
+            log(f"☁️ Orijinal {dosya_boyutu_mb(orijinal):.1f} MB > {ANALIZ_MAKS_MB:.0f} MB satır içi tavanı: "
+                "Gemini analizi bu dosyayı Files API ile yükleyip aynı akışta kullanacak.")
     # Büyük giriş videosu erken uyarı: 413'ün en yaygın kaynağı yüksek çözünürlük + uzun süre
     _giris_videosu_uyarisi(orijinal, log, warnings)
     if user_video_note:
@@ -834,7 +840,7 @@ def process(path):
     # yeniden-deneme bütçesi (router._created_at) dönüşüm süresiyle erken tükenmez.
     router = SmartRouter()
     try:
-        result = pipeline_calistir(router=router, video_bytes=raw, mime_type=mime, temp_input_video=str(orijinal), video_analiz_notlari=user_video_note, metin_uretim_notlari=user_video_note, sure_saniye=duration, icerik_tonu=selected_tone, secilen_ses_ingilizce="Autonoe", log_ekle=log, ilerlemeyi_guncelle=progress, dikey_kompozisyon=dikey_kompozisyon)
+        result = pipeline_calistir(router=router, video_bytes=raw, mime_type=mime, temp_input_video=str(orijinal), video_analiz_notlari=user_video_note, metin_uretim_notlari=user_video_note, sure_saniye=duration, icerik_tonu=selected_tone, secilen_ses_ingilizce="Autonoe", log_ekle=log, ilerlemeyi_guncelle=progress, dikey_kompozisyon=dikey_kompozisyon, gemini_dosya_yolu=str(gemini_kaynagi))
     except Exception as exc:
         errors.append(str(exc))
         log(f"❌ Pipeline exception: {type(exc).__name__}: {str(exc)[:300]}")

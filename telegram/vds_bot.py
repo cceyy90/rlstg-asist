@@ -6,6 +6,7 @@ aynı ortam değişkenleriyle çalıştırır. İşler sırayla (kuyrukta) yür�
 """
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -31,6 +32,13 @@ IS_KLASORU_ONEKI = "rlstg_is_"
 PENDING_TTL_SECONDS = 24 * 60 * 60
 # Sert kapanmada data/ altında kalan indirilmiş orijinaller için güvenli yaş sınırı.
 ORIJINAL_TTL_SECONDS = 24 * 60 * 60
+# Telegram HOSTED Bot API (api.telegram.org) getFile ile botların indirebildiği
+# dosya sınırı 20 MB'tır. Bu bir kalite tercihi DEĞİL, indirme kısıtıdır; Local
+# Bot API Server kullanılırsa kalkar (bu kod hosted API'yi kullanıyor).
+TELEGRAM_INDIRME_MAKS_MB = 20
+TELEGRAM_INDIRME_MAKS_BAYT = TELEGRAM_INDIRME_MAKS_MB * 1024 * 1024
+# Botun kendi indirdiği dosya adı deseni: <update_id>_<dosya>.<video uzantısı>.
+INDIRILEN_DOSYA_DESENI = re.compile(r"^\d+_.+\.(mp4|mov|webm|m4v|mkv|avi|3gp|mpeg|mpg)$", re.I)
 
 TON_ETIKETLERI = {
     "eglence": "🎭 Eğlence Ağırlıklı",
@@ -104,16 +112,50 @@ def chat_allowed(chat_id):
     return izinli is None or str(chat_id) in izinli
 
 
+class TelegramDosyaLimiti(RuntimeError):
+    """Hosted Bot API 20 MB getFile sınırı aşıldı (video indirilemez)."""
+
+
+def indirme_limiti_mesaji(boyut_mb=None):
+    boyut = f"Video {boyut_mb:.1f} MB. " if boyut_mb else ""
+    return (f"❌ {boyut}Telegram hosted Bot API'nin getFile indirme sınırı "
+            f"{TELEGRAM_INDIRME_MAKS_MB} MB; bu video indirilemez.\n\n"
+            "Bu bir kalite ayarı değil, api.telegram.org indirme kısıtıdır. "
+            "Videoyu kısaltıp/çözünürlüğünü düşürüp tekrar gönderebilirsin. "
+            "(Telegram Local Bot API Server ile bu sınır kalkar.)")
+
+
+def _indirme_hatasi_mesaji(exc):
+    """Hatayı GERÇEK içeriğine göre sınıflandırır; her hatayı 20 MB'a bağlamaz."""
+    metin = str(exc or "")
+    if "too big" in metin.lower():
+        return indirme_limiti_mesaji()
+    return f"❌ Video indirilemedi: {_scrub(metin)[:300]}"
+
+
+def _indirme_boyutunu_dogrula(file_size):
+    """İndirmeden ÖNCE boyut kontrolü (Telegram mesajındaki file_size)."""
+    try:
+        boyut = int(file_size or 0)
+    except (TypeError, ValueError):
+        boyut = 0
+    if boyut > TELEGRAM_INDIRME_MAKS_BAYT:
+        raise TelegramDosyaLimiti(indirme_limiti_mesaji(boyut / (1024 * 1024)))
+
+
 def parse_message(message, update_id):
     """Mesajdan iş girdisini çıkarır; işlenecek bir şey yoksa None."""
     if message.get("video"):
-        return {"type": "video", "file_id": message["video"]["file_id"],
+        video = message["video"]
+        return {"type": "video", "file_id": video["file_id"],
                 "filename": f"telegram_{update_id}.mp4",
+                "file_size": int(video.get("file_size") or 0),
                 "note": str(message.get("caption") or "").strip()}
     doc = message.get("document") or {}
     if doc and str(doc.get("mime_type") or "").startswith("video/"):
         return {"type": "video", "file_id": doc["file_id"],
                 "filename": doc.get("file_name") or f"telegram_{update_id}.mp4",
+                "file_size": int(doc.get("file_size") or 0),
                 "note": str(message.get("caption") or "").strip()}
     text = str(message.get("text") or "").strip()
     if text and text != "/start":
@@ -123,12 +165,25 @@ def parse_message(message, update_id):
 
 def video_indir(file_id, hedef):
     info = api("getFile", {"file_id": file_id})
+    # Telegram getFile yanıtı da boyut verir: indirmeye başlamadan kontrol et.
+    try:
+        bildirilen = int(info.get("file_size") or 0)
+    except (TypeError, ValueError):
+        bildirilen = 0
+    if bildirilen > TELEGRAM_INDIRME_MAKS_BAYT:
+        raise TelegramDosyaLimiti(indirme_limiti_mesaji(bildirilen / (1024 * 1024)))
     url = f"https://api.telegram.org/file/bot{_token()}/{info['file_path']}"
     DATA_DIR.mkdir(exist_ok=True)
+    yazilan = 0
     with requests.get(url, stream=True, timeout=(10, 60)) as r:
         r.raise_for_status()
         with open(hedef, "wb") as fh:
             for parca in r.iter_content(chunk_size=1024 * 1024):
+                yazilan += len(parca)
+                if yazilan > TELEGRAM_INDIRME_MAKS_BAYT:
+                    # Beklenmedik durum: yarım dosya bırakma.
+                    fh.close()
+                    raise TelegramDosyaLimiti(indirme_limiti_mesaji(yazilan / (1024 * 1024)))
                 fh.write(parca)
 
 
@@ -254,6 +309,10 @@ def _eski_orijinal_videolari_temizle(log_ekle=None, simdi=None):
         try:
             if not eski.is_file():
                 continue
+            # Yalnızca botun kendi indirme biçimi: <update_id>_<dosya>.<video uzantısı>.
+            # data/ altındaki ilgisiz sayısal önekli dosyalar korunur.
+            if not INDIRILEN_DOSYA_DESENI.match(eski.name):
+                continue
             if simdi - eski.stat().st_mtime < ORIJINAL_TTL_SECONDS:
                 continue
             eski.unlink(missing_ok=True)
@@ -271,17 +330,25 @@ def _surec_grubunu_sonlandir(proc, bekleme=10):
     `Popen.kill()` yalnızca doğrudan çocuğu öldürür: FFmpeg sahipsiz kalıp
     (PPID 1) silinmiş dosyalara yazmaya ve CPU tüketmeye devam ediyordu.
     Bu yüzden worker kendi süreç grubunda başlatılır ve grup bütünü öldürülür.
+
+    DİKKAT: ana worker SIGTERM'i alınca hemen çıkabilir. Bu, gruptaki diğer
+    süreçlerin (SIGTERM'i yok sayan FFmpeg/sarmalayıcı) öldüğü anlamına
+    GELMEZ; bu yüzden lider çıksa bile gruba SIGKILL gönderilir. Grup kimliği,
+    grubun üyeleri varken PID olarak yeniden kullanılamaz (start_new_session=True
+    → pgid == worker PID), bu nedenle killpg güvenlidir.
     """
-    for sinyal in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sinyal)  # start_new_session=True → pgid == pid
-        except (ProcessLookupError, PermissionError, OSError):
-            break
-        try:
-            proc.wait(timeout=bekleme)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=bekleme)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -333,6 +400,9 @@ def job_calistir(job):
         if job["type"] == "video":
             ad = f"{job['update_id']}_{_safe_filename(job['filename'])}"
             video_yolu = DATA_DIR / ad
+            # Mesajdaki file_size varsa indirmeye başlamadan sınırı kontrol et
+            # (TelegramDosyaLimiti aşağıdaki except bloğunda kullanıcıya iletilir).
+            _indirme_boyutunu_dogrula(job.get("file_size"))
             send(chat_id, "📥 Video indiriliyor...")
             video_indir(job["file_id"], video_yolu)
             env["VIDEO_FILES"] = video_yolu.as_posix()
@@ -343,9 +413,14 @@ def job_calistir(job):
             send(chat_id, "❌ Reels pipeline bu çalışmada sonuç üretemedi.\n\nYeni bir video veya metin göndererek tekrar deneyebilirsin.")
     except subprocess.TimeoutExpired:
         send(chat_id, "❌ Pipeline 30 dakikada bitmedi, durduruldu. Tekrar deneyebilirsin.")
+    except TelegramDosyaLimiti as exc:
+        log(f"İndirme limiti: {exc}")
+        send(chat_id, str(exc))
     except Exception as exc:
         log(f"İş hatası: {type(exc).__name__}: {exc}")
-        send(chat_id, f"❌ İş başlatılamadı: {_scrub(str(exc))[:300]}\n\n(Telegram bot indirme sınırı 20 MB; daha büyük videolarda bu hata çıkar.)")
+        # Her hatayı 20 MB sınırına bağlamıyoruz; gerçek hata metni kullanıcıya gider.
+        send(chat_id, _indirme_hatasi_mesaji(exc) if job["type"] == "video"
+             else f"❌ İş başlatılamadı: {_scrub(str(exc))[:300]}")
     finally:
         shutil.rmtree(is_klasoru, ignore_errors=True)
         if video_yolu is not None:

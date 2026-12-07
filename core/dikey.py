@@ -21,7 +21,10 @@ from core.media import (
 )
 
 HEDEF_W, HEDEF_H = 1080, 1920
-# Gemini analiz kopyası için üst sınır (inline yükleme) ve zaman bütçesi.
+# Gemini analiz kopyası için SATIR İÇİ (Part.from_bytes) hedefi ve zaman bütçesi.
+# Bu bir Telegram limiti değildir (Telegram gelen 20 MB / giden 50 MB). Kopya bu
+# hedefin üstünde kalırsa analiz yine yapılır: core.router dosyayı Gemini Files
+# API ile yükler. Hedef yalnızca hızlı/küçük satır içi yolu tercih etmek içindir.
 # 30 dakikalık iş bütçesinin kontrolsüz tüketilmemesi için ayrı bir tavan var.
 ANALIZ_MAKS_MB = 18.0
 ANALIZ_ZAMAN_ASIMI = 300
@@ -251,7 +254,8 @@ def analiz_kopyasi_olustur(video_yolu, log, maks_mb=None, zaman_asimi=None):
         if en_iyi[1] > maks_mb:
             bilgi["asildi"] = True
             log(f"⚠️ Analiz kopyası {en_iyi[1]:.1f} MB, hedef {maks_mb:.0f} MB sınırını aşıyor "
-                f"({bilgi['deneme']} kademe denendi); en küçük kopya kullanılacak.")
+                f"({bilgi['deneme']} kademe denendi); bu kopya Gemini'ye satır içi değil "
+                "Files API ile gönderilecek.")
         else:
             log(f"🧪 Gemini analiz kopyası hazır: {bilgi['genislik'] or 'orijinal'} genişlik | "
                 f"{en_iyi[1]:.1f} MB ≤ {maks_mb:.0f} MB (orijinal {bilgi['orijinal_mb']:.1f} MB değişmedi).")

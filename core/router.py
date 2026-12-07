@@ -88,6 +88,18 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+# Video analizinde SATIR İÇİ (Part.from_bytes) gönderim tavanı. Google'ın video
+# anlama rehberi toplam istek boyutu 20 MB'ı aşınca Files API'yi öneriyor;
+# 18 MB bu eşiğin altında güvenli kalır. Bu değer bir TELEGRAM limiti DEĞİLDİR
+# (Telegram hosted getFile 20 MB, sendVideo 50 MB). Daha büyük dosyalar Files
+# API ile yüklenip aynı generate_content akışında kullanılır.
+INLINE_VIDEO_MAKS_MB = _env_int("GEMINI_INLINE_VIDEO_MAKS_MB", 18)
+INLINE_VIDEO_MAKS_BAYT = INLINE_VIDEO_MAKS_MB * 1024 * 1024
+# Files API: yükleme sonrası dosya ACTIVE olana kadar sınırlı bekleme.
+FILES_HAZIR_ZAMAN_ASIMI_S = _env_int("GEMINI_FILES_HAZIR_ASIMI", 300)
+FILES_YOKLAMA_ARALIGI_S = 2.0
+
+
 # google-genai SDK'sı TEK generate_content çağrısını DAHİLİ olarak 5 denemeye
 # kadar tekrarlıyor (408/429/500/502/503/504'te devreye giren ~1→60 sn üstel
 # backoff). Router'ın kendi model×key×tur tekrarlarının ÜSTÜNE binince her
@@ -459,9 +471,13 @@ class SmartRouter:
                     attempt_started = time.perf_counter()
                     log_ekle(f"↳ API #{request_id} deneme START | {mail}+{model_adi}")
                     try:
+                        # Files API yolunda `contents` callable'dır: yüklenen dosya
+                        # API key/proje kapsamlı olduğu için Part her key için
+                        # (önbellekli) üretilir.
+                        icerik = contents(client, mail) if callable(contents) else contents
                         response = client.models.generate_content(
                             model=model_adi,
-                            contents=contents,
+                            contents=icerik,
                             config=config,
                         )
                     except Exception as e:
@@ -748,6 +764,101 @@ class SmartRouter:
             except Exception:
                 raise first_error
 
+    # --- Gemini dosya yükleme (Files API) ---------------------------------
+    def _dosya_hazir_bekle(self, client, dosya, log_ekle):
+        """Yüklenen dosya ACTIVE olana kadar SINIRLI bekleme (PROCESSING → poll)."""
+        baslangic = time.monotonic()
+        while getattr(dosya, "state", None) == types.FileState.PROCESSING:
+            if time.monotonic() - baslangic > FILES_HAZIR_ZAMAN_ASIMI_S:
+                raise RuntimeError(
+                    f"Gemini dosyası {FILES_HAZIR_ZAMAN_ASIMI_S} sn içinde işlenmeye hazır olmadı "
+                    f"(state=PROCESSING); video analizi bu dosyayla yapılamadı."
+                )
+            _sleep(FILES_YOKLAMA_ARALIGI_S)
+            dosya = client.files.get(name=dosya.name)
+        if getattr(dosya, "state", None) == types.FileState.FAILED:
+            hata = getattr(dosya, "error", None)
+            mesaj = getattr(hata, "message", "") or ""
+            raise RuntimeError(
+                "Gemini dosya işleme başarısız (state=FAILED)"
+                + (f": {mesaj}" if mesaj else "")
+            )
+        if not getattr(dosya, "uri", None):
+            raise RuntimeError("Gemini Files API yüklemesi dosya URI'si döndürmedi.")
+        log_ekle(f"☁️ Gemini dosyası hazır: {dosya.name} ({getattr(dosya, 'state', None)})")
+        return dosya
+
+    def _files_api_icerigi(self, dosya_yolu, mime_type, log_ekle):
+        """Files API ile Part üreten callable + `temizle()` kancası.
+
+        Dosya API key/proje kapsamlıdır: Part her key için ayrı (önbellekli)
+        yüklenir. `temizle()` yüklenen dosyaları siler; silme başarısız olursa
+        iş bozulmaz, yalnızca loglanır (Google tarafında süresi dolunca silinir).
+        """
+        onbellek = {}
+        yuklenenler = []
+        kilit = threading.Lock()
+
+        def _icerik(client, mail):
+            with kilit:
+                hazir = onbellek.get(mail)
+            if hazir is None:
+                boyut_mb = os.path.getsize(dosya_yolu) / (1024 * 1024)
+                log_ekle(
+                    f"☁️ Gemini Files API: {os.path.basename(dosya_yolu)} yükleniyor "
+                    f"({boyut_mb:.1f} MB; satır içi tavan {INLINE_VIDEO_MAKS_MB} MB)"
+                )
+                try:
+                    yuklenen = client.files.upload(
+                        file=dosya_yolu,
+                        config=types.UploadFileConfig(
+                            mime_type=mime_type,
+                            display_name=os.path.basename(dosya_yolu),
+                        ),
+                    )
+                    yuklenen = self._dosya_hazir_bekle(client, yuklenen, log_ekle)
+                except Exception as exc:
+                    raise RuntimeError(
+                        "Gemini Files API ile video yüklenemedi "
+                        f"({type(exc).__name__}: {str(exc)[:200]}). Dosya satır içi sınırı "
+                        f"({INLINE_VIDEO_MAKS_MB} MB) aştığı için satır içi gönderim denenmedi."
+                    ) from exc
+                with kilit:
+                    hazir = yuklenen
+                    onbellek[mail] = hazir
+                    yuklenenler.append((client, hazir))
+            return [types.Part.from_uri(file_uri=hazir.uri, mime_type=getattr(hazir, "mime_type", None) or mime_type)]
+
+        def _temizle():
+            with kilit:
+                kalan = list(yuklenenler)
+            for client, dosya in kalan:
+                try:
+                    client.files.delete(name=dosya.name)
+                    log_ekle(f"🧹 Gemini dosyası silindi: {dosya.name}")
+                except Exception as exc:
+                    log_ekle(
+                        f"⚠️ Gemini dosyası silinemedi ({dosya.name}); iş etkilenmedi, "
+                        f"Google tarafında geçici saklanır ve süresi dolunca temizlenir: {type(exc).__name__}"
+                    )
+
+        _icerik.temizle = _temizle
+        return _icerik
+
+    def _video_icerigi(self, video_bytes, mime_type, dosya_yolu, log_ekle):
+        """(contents, temizle|None): küçük dosya inline, büyük dosya Files API."""
+        boyut = len(video_bytes or b"")
+        if boyut <= INLINE_VIDEO_MAKS_BAYT:
+            return [types.Part.from_bytes(data=video_bytes, mime_type=mime_type)], None
+        if not dosya_yolu or not os.path.exists(dosya_yolu):
+            raise RuntimeError(
+                f"Gemini video analizi: analiz kaynağı {boyut / (1024 * 1024):.1f} MB, satır içi "
+                f"tavan {INLINE_VIDEO_MAKS_MB} MB ve Files API'ye yüklenecek dosya yolu yok. "
+                "Analiz kopyası üretilemediği için iş analiz adımında durduruldu."
+            )
+        icerik = self._files_api_icerigi(dosya_yolu, mime_type, log_ekle)
+        return icerik, icerik.temizle
+
     def video_analiz_et(
         self,
         video_bytes: bytes,
@@ -757,9 +868,16 @@ class SmartRouter:
         log_ekle,
         model_listesi=None,
         arama_kullan=False,
+        dosya_yolu: Optional[str] = None,
     ):
+        """Video analizi.
+
+        `video_bytes` ≤ INLINE_VIDEO_MAKS_MB ise satır içi gönderilir. Daha büyükse
+        `dosya_yolu` (aynı kaynağın yolu) Gemini Files API ile yüklenip aynı
+        generate_content akışında kullanılır ve iş sonunda silinir.
+        """
         model_listesi = model_listesi or VIDEO_ANALIZ_MODELLERI
-        part = types.Part.from_bytes(data=video_bytes, mime_type=mime_type)
+        contents, temizle = self._video_icerigi(video_bytes, mime_type, dosya_yolu, log_ekle)
         kwargs = dict(
             system_instruction=system_prompt,
             response_mime_type="application/json",
@@ -769,19 +887,23 @@ class SmartRouter:
         if arama_kullan and model_listesi and model_arama_destekliyor_mu(model_listesi[0]):
             kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
 
-        response, info = self._make_request(
-            model_listesi,
-            [part],
-            types.GenerateContentConfig(**kwargs),
-            log_ekle,
-            require_text=True,
-            profil="video",
-            response_validator=lambda candidate: validate_structured_output(
-                guvenli_json_yukle(getattr(candidate, "text", "")),
-                response_schema,
-                "Gemini video analizi",
-            ),
-        )
+        try:
+            response, info = self._make_request(
+                model_listesi,
+                contents,
+                types.GenerateContentConfig(**kwargs),
+                log_ekle,
+                require_text=True,
+                profil="video",
+                response_validator=lambda candidate: validate_structured_output(
+                    guvenli_json_yukle(getattr(candidate, "text", "")),
+                    response_schema,
+                    "Gemini video analizi",
+                ),
+            )
+        finally:
+            if temizle:
+                temizle()
         parsed = guvenli_json_yukle(getattr(response, "text", ""))
         return validate_structured_output(parsed, response_schema, "Gemini video analizi"), info
 

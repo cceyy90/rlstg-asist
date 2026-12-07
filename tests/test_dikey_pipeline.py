@@ -193,7 +193,7 @@ class _SahteMod:
 class PipelineBaglantiTests(unittest.TestCase):
     """pipeline_calistir: dikey kompozisyon orijinal kaynağa bağlanıyor mu?"""
 
-    def _akisi_calistir(self, dikey_kompozisyon):
+    def _akisi_calistir(self, dikey_kompozisyon, gemini_dosya_yolu=None):
         from core import pipeline as pl
 
         yakalanan = {}
@@ -214,7 +214,8 @@ class PipelineBaglantiTests(unittest.TestCase):
             qa_donus = ({}, "m", {}, {}, True, None, "DUO", str(wav), {}, {},
                         {"overall": "PASS"}, 0, "m", "m", True)
             with patch.object(pl, "_resolve_video_duration_strict", return_value=30.0), \
-                 patch.object(pl, "_forensic_analiz_calistir", return_value=({}, "m")), \
+                 patch.object(pl, "_forensic_analiz_calistir",
+                              side_effect=lambda *a, **k: yakalanan.update(forensic=k) or ({}, "m")), \
                  patch.object(pl, "_research_calistir", return_value=({}, "m")), \
                  patch.object(pl, "_editorial_calistir", return_value=({}, "m")), \
                  patch.object(pl, "_anlatim_modu_arka_planda", return_value=_SahteMod()), \
@@ -227,6 +228,7 @@ class PipelineBaglantiTests(unittest.TestCase):
                     temp_input_video=orijinal, video_analiz_notlari="", metin_uretim_notlari="",
                     sure_saniye=30, icerik_tonu="dengeli", secilen_ses_ingilizce="Autonoe",
                     log_ekle=lambda m: None, dikey_kompozisyon=dikey_kompozisyon,
+                    gemini_dosya_yolu=gemini_dosya_yolu,
                 )
         return yakalanan, orijinal
 
@@ -241,3 +243,38 @@ class PipelineBaglantiTests(unittest.TestCase):
         self.assertEqual(orijinal, yakalanan["render"]["args"][0])
         self.assertIsNone(yakalanan["render"]["kw"].get("dikey_filtre"))
         self.assertIsNone(yakalanan["kapak"]["kare_filtre"])
+
+
+class GeminiKaynakYoluTests(unittest.TestCase):
+    """Analiz kaynağının disk yolu pipeline'a geçiyor mu (Files API için)?"""
+
+    def test_analiz_kaynagi_yolu_forensic_asamasina_gider(self):
+        from core import pipeline as pl
+
+        yakalanan = {}
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            wav = d / "tts.wav"
+            wav.write_bytes(b"RIFF" + b"0" * 200)
+            orijinal = str(d / "giris.mp4")
+            kaynak = str(d / "analiz.mp4")
+            qa_donus = ({}, "m", {}, {}, True, None, "DUO", str(wav), {}, {},
+                        {"overall": "PASS"}, 0, "m", "m", True)
+            with patch.object(pl, "_resolve_video_duration_strict", return_value=30.0), \
+                 patch.object(pl, "_forensic_analiz_calistir",
+                              side_effect=lambda *a, **k: yakalanan.update(forensic=k) or ({}, "m")), \
+                 patch.object(pl, "_research_calistir", return_value=({}, "m")), \
+                 patch.object(pl, "_editorial_calistir", return_value=({}, "m")), \
+                 patch.object(pl, "_anlatim_modu_arka_planda", return_value=_SahteMod()), \
+                 patch.object(pl, "_qa_regeneration_loop", return_value=qa_donus), \
+                 patch.object(pl, "_kapak_basligini_sec_ve_uygula", side_effect=lambda *a, **k: {}), \
+                 patch.object(pl, "kapak_hazirla", return_value=None), \
+                 patch.object(pl, "video_ve_sesi_birlestir", return_value=True):
+                pl.pipeline_calistir(
+                    router=object(), video_bytes=b"ANALIZ", mime_type="video/mp4",
+                    temp_input_video=orijinal, video_analiz_notlari="", metin_uretim_notlari="",
+                    sure_saniye=30, icerik_tonu="dengeli", secilen_ses_ingilizce="Autonoe",
+                    log_ekle=lambda m: None, gemini_dosya_yolu=kaynak,
+                )
+        self.assertEqual(kaynak, yakalanan["forensic"]["dosya_yolu"],
+                         "satır içi tavan aşılırsa Files API bu dosyayı yüklemeli")

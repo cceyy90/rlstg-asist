@@ -308,7 +308,7 @@ def _gecici_hatada_tekrar_dene(
             _sleep(bekleme_saniye)
 
 
-def _forensic_analiz_calistir(router, video_bytes, mime_type, analiz_notlari, sure_saniye, log):
+def _forensic_analiz_calistir(router, video_bytes, mime_type, analiz_notlari, sure_saniye, log, dosya_yolu=None):
     # Kullanıcı notu tek kanonik biçimde enjekte edilir: öncelik kuralları +
     # not metni BİR blokta (not prompt'ta bir kez görünür, bkz. test_prompts).
     not_metni = kullanici_notu_temizle(analiz_notlari)
@@ -320,7 +320,7 @@ def _forensic_analiz_calistir(router, video_bytes, mime_type, analiz_notlari, su
         return router.video_analiz_et(
             video_bytes, mime_type,
             forensic_analiz_promptunu_olustur(ek, sure_saniye),
-            VIDEO_ANALYSIS_SCHEMA, log,
+            VIDEO_ANALYSIS_SCHEMA, log, dosya_yolu=dosya_yolu,
         )
 
     return _run_timed(
@@ -1356,7 +1356,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
 
 # --- Halka açık girişler ------------------------------------------------------------
 
-def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_analiz_notlari, metin_uretim_notlari, sure_saniye, icerik_tonu, secilen_ses_ingilizce, log_ekle, ilerlemeyi_guncelle=None, dikey_kompozisyon=False):
+def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_analiz_notlari, metin_uretim_notlari, sure_saniye, icerik_tonu, secilen_ses_ingilizce, log_ekle, ilerlemeyi_guncelle=None, dikey_kompozisyon=False, gemini_dosya_yolu=None):
     """Video üretim hattı.
 
     `temp_input_video` HER ZAMAN orijinal yüksek kaliteli dosyadır: render ve
@@ -1364,6 +1364,9 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     analizine giden baytlardır; ayrı bir analiz kopyasından gelebilir.
     `dikey_kompozisyon=True` ise 9:16 kompozisyon render sırasında orijinal
     kareye filtre olarak uygulanır (bkz. core.dikey) — ara dosya üretilmez.
+    `gemini_dosya_yolu`, `video_bytes`'ın diskteki karşılığıdır: baytlar satır
+    içi tavana sığmazsa Gemini Files API'ye bu dosya yüklenir (gönderim yine
+    aynı GenerateContent analiz akışıdır).
     """
     sure_saniye = _resolve_video_duration_strict(sure_saniye, temp_input_video)
     if sure_saniye is None:
@@ -1383,7 +1386,7 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     kullanici_notu = kullanici_notu_temizle(video_analiz_notlari) or kullanici_notu_temizle(metin_uretim_notlari)
     state['kullanici_notu'] = kullanici_notu
     _ilerleme(ilerlemeyi_guncelle, 1); log_ekle('🎥 Video analiz ediliyor (Forensic)...')
-    video_state, _ = _forensic_analiz_calistir(router, video_bytes, mime_type, kullanici_notu, sure_saniye, log_ekle); state['video_state'] = video_state
+    video_state, _ = _forensic_analiz_calistir(router, video_bytes, mime_type, kullanici_notu, sure_saniye, log_ekle, dosya_yolu=gemini_dosya_yolu); state['video_state'] = video_state
     _ilerleme(ilerlemeyi_guncelle, 2); log_ekle('🔎 Gerçekler doğrulanıyor (Research / Fact Lock)...')
     fact_state, _ = _research_calistir(router, video_state, log_ekle, kullanici_notu=kullanici_notu); state['fact_state'] = fact_state
     _ilerleme(ilerlemeyi_guncelle, 3); log_ekle('🧠 Hikâye seçiliyor (Editorial Brain)...')
