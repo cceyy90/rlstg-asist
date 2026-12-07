@@ -175,10 +175,45 @@ def _is_klasoru_pid(klasor_adi):
         return None
 
 
-def _eski_is_klasorlerini_temizle(log_ekle=None, simdi=None):
-    """Sahibi ölmüş iş klasörlerini siler; yaşayan örneklerin klasörlerine DOKUNMAZ.
+def _bot_sureci_mi(pid):
+    """PID bu botun süreci mi? PID yeniden kullanımını ayırt eder.
 
-    Adında PID yoksa (eski biçim) yalnızca 2×JOB_TIMEOUT'tan eski klasörler silinir.
+    Dönüş: True / False; /proc okunamıyorsa None (bilinmiyor → temkinli davran).
+    """
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as fh:
+            komut = fh.read().decode("utf-8", "ignore")
+    except (OSError, ValueError):
+        return None
+    if not komut:
+        return None
+    return "vds_bot" in komut
+
+
+def _son_etkinlik(klasor):
+    """Klasörün ve doğrudan içindeki dosyaların en yeni değişiklik zamanı (epoch)."""
+    try:
+        son = klasor.stat().st_mtime
+    except OSError:
+        return 0.0
+    try:
+        for cocuk in klasor.iterdir():
+            try:
+                son = max(son, cocuk.stat().st_mtime)
+            except OSError:
+                continue
+    except OSError:
+        return son
+    return son
+
+
+def _eski_is_klasorlerini_temizle(log_ekle=None, simdi=None):
+    """Yalnızca KANITLANMIŞ eski iş klasörlerini siler.
+
+    Kural: bir klasör ancak (a) sahibi çalışan BOTUMUZ değilse (ya da PID ölü /
+    PID başka bir sürece ait — yeniden kullanım) VE (b) 2×JOB_TIMEOUT'tan uzun
+    süredir hiçbir etkinlik yoksa silinir. (b) kuralı, bot sert kapatıldığında
+    sahipsiz kalan worker'ın hâlâ yazdığı klasörü korur.
     """
     silinen = []
     simdi = time.time() if simdi is None else simdi
@@ -189,11 +224,10 @@ def _eski_is_klasorlerini_temizle(log_ekle=None, simdi=None):
     for eski in adaylar:
         try:
             pid = _is_klasoru_pid(eski.name)
-            if pid is not None:
-                if _pid_yasiyor(pid):
-                    continue
-            elif simdi - eski.stat().st_mtime < JOB_TIMEOUT_SECONDS * 2:
-                continue
+            if pid is not None and _pid_yasiyor(pid) and _bot_sureci_mi(pid) is not False:
+                continue  # çalışan botumuzun (veya PID'i bilinmeyen) aktif işi
+            if simdi - _son_etkinlik(eski) < JOB_TIMEOUT_SECONDS * 2:
+                continue  # yakın zamanda kullanılmış: yetim worker olabilir
             shutil.rmtree(eski, ignore_errors=True)
             silinen.append(eski.name)
         except OSError:

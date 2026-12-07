@@ -70,8 +70,13 @@ def test_gecici_klasor_hatasi_kullaniciya_mesaj_gonderir(monkeypatch):
     assert "disk" in mesajlar[0].lower()
 
 
+def _yaslandir(yol, saniye):
+    zaman = time.time() - saniye
+    os.utime(yol, (zaman, zaman))
+
+
 def test_baslangic_temizligi_aktif_is_klasorunu_silmez(monkeypatch, tmp_path):
-    """Yaşayan bir örneğin iş klasörü (aktif iş) silinmemeli; ölününki silinmeli."""
+    """Yaşayan örneğin iş klasörü korunur; yalnızca kanıtlanmış eski klasör silinir."""
     canli = tmp_path / f"{vds_bot.IS_KLASORU_ONEKI}{os.getpid()}_11_aaa"
     canli.mkdir()
     (canli / "final.mp4").write_bytes(b"x")
@@ -79,12 +84,43 @@ def test_baslangic_temizligi_aktif_is_klasorunu_silmez(monkeypatch, tmp_path):
     assert not vds_bot._pid_yasiyor(olu_pid), "test kurgusu: PID ölü olmalı"
     olu = tmp_path / f"{vds_bot.IS_KLASORU_ONEKI}{olu_pid}_12_bbb"
     olu.mkdir()
+    _yaslandir(olu, vds_bot.JOB_TIMEOUT_SECONDS * 3)
+    # PID'i ölü ama TAZE klasör: bot sert kapatıldıysa yetim worker hâlâ
+    # yazıyor olabilir → silinmemeli.
+    yetim = tmp_path / f"{vds_bot.IS_KLASORU_ONEKI}{olu_pid}_13_ccc"
+    yetim.mkdir()
+    (yetim / "output.mp4").write_bytes(b"y")
 
     monkeypatch.setattr(vds_bot.tempfile, "gettempdir", lambda: str(tmp_path))
     silinen = vds_bot._eski_is_klasorlerini_temizle()
     assert canli.exists() and (canli / "final.mp4").exists(), "aktif iş klasörü korunmalı"
+    assert yetim.exists() and (yetim / "output.mp4").exists(), "taze klasör korunmalı"
     assert not olu.exists()
     assert silinen == [olu.name]
+
+
+def test_pid_yeniden_kullanilirsa_eski_klasor_temizlenir(monkeypatch, tmp_path):
+    """PID başka bir sürece aitse (yeniden kullanım) eski klasör takılı kalmamalı."""
+    yabanci = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert vds_bot._pid_yasiyor(yabanci.pid), "test kurgusu: PID yaşıyor olmalı"
+        assert vds_bot._bot_sureci_mi(yabanci.pid) is False, "yabancı süreç bot sayılmamalı"
+        klasor = tmp_path / f"{vds_bot.IS_KLASORU_ONEKI}{yabanci.pid}_21_ddd"
+        klasor.mkdir()
+        _yaslandir(klasor, vds_bot.JOB_TIMEOUT_SECONDS * 3)
+
+        monkeypatch.setattr(vds_bot.tempfile, "gettempdir", lambda: str(tmp_path))
+        silinen = vds_bot._eski_is_klasorlerini_temizle()
+        assert not klasor.exists(), "PID yeniden kullanımında eski klasör silinmeli"
+        assert silinen == [klasor.name]
+    finally:
+        yabanci.kill()
+        yabanci.wait(timeout=30)
+
+
+def test_bot_sureci_mi_okunamayan_pid_icin_none():
+    """Emin olunamıyorsa temkinli taraf: None (klasör korunur)."""
+    assert vds_bot._bot_sureci_mi(999_999_999) is None
 
 
 def test_eski_indirilen_video_temizligi_aktif_dosyaya_dokunmaz(monkeypatch, tmp_path):

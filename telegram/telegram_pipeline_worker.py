@@ -19,7 +19,7 @@ from core.pipeline import MAX_QA_REGEN, SOCIAL_QA_EXTRA_REGEN, pipeline_calistir
 from core.router import SmartRouter
 from core.media import video_suresini_al, dosya_boyutu_mb, telegram_limitine_sigdir
 from core.prompts import kullanici_notu_temizle
-from core.dikey import analiz_kopyasi_olustur
+from core.dikey import ANALIZ_MAKS_MB, analiz_kopyasi_olustur
 from core.social_fallbacks import caption_fallback, limit_threads_text, threads_fallback, text as _text
 
 
@@ -815,6 +815,12 @@ def process(path):
         log(f"🧪 GEMINI KAYNAĞI: analiz kopyası ({dosya_boyutu_mb(analiz_yolu):.1f} MB) — yalnızca analiz için, render kaynağı değil.")
     else:
         log("🧪 GEMINI KAYNAĞI: orijinal video (analiz kopyası gerekmedi/üretilemedi).")
+        # Analiz kopyası yoksa ve orijinal sınırın üstündeyse Gemini isteği satır
+        # içi boyut sınırını aşabilir; bunu sessizce denemek yerine görünür kıl.
+        if dosya_boyutu_mb(orijinal) > ANALIZ_MAKS_MB:
+            warnings.append("analiz_kopyasi_yok_buyuk_orijinal")
+            log(f"⚠️ Orijinal {dosya_boyutu_mb(orijinal):.1f} MB > {ANALIZ_MAKS_MB:.0f} MB ve analiz "
+                "kopyası üretilemedi: Gemini isteği boyut sınırını aşarsa video analizi bu adımda düşer.")
     # Büyük giriş videosu erken uyarı: 413'ün en yaygın kaynağı yüksek çözünürlük + uzun süre
     _giris_videosu_uyarisi(orijinal, log, warnings)
     if user_video_note:
