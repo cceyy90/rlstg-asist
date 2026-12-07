@@ -56,6 +56,7 @@ from core.media import (
     medya_raporu, video_suresini_al,
 )
 from core.kapak import kapak_hazirla
+from core.dikey import HEDEF_H, HEDEF_W, dikey_filtresi
 from core.kapak_baslik import basliklari_sirala, kapak_basligini_sec
 from core.narration_mode import anlatim_modu_karar_ver
 from core.social_fallbacks import (
@@ -1355,7 +1356,15 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
 
 # --- Halka açık girişler ------------------------------------------------------------
 
-def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_analiz_notlari, metin_uretim_notlari, sure_saniye, icerik_tonu, secilen_ses_ingilizce, log_ekle, ilerlemeyi_guncelle=None):
+def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_analiz_notlari, metin_uretim_notlari, sure_saniye, icerik_tonu, secilen_ses_ingilizce, log_ekle, ilerlemeyi_guncelle=None, dikey_kompozisyon=False):
+    """Video üretim hattı.
+
+    `temp_input_video` HER ZAMAN orijinal yüksek kaliteli dosyadır: render ve
+    kapak karesi ondan üretilir. `video_bytes` yalnızca Gemini (Forensic)
+    analizine giden baytlardır; ayrı bir analiz kopyasından gelebilir.
+    `dikey_kompozisyon=True` ise 9:16 kompozisyon render sırasında orijinal
+    kareye filtre olarak uygulanır (bkz. core.dikey) — ara dosya üretilmez.
+    """
     sure_saniye = _resolve_video_duration_strict(sure_saniye, temp_input_video)
     if sure_saniye is None:
         state = {"duration_error": "video_duration_unavailable"}
@@ -1427,26 +1436,35 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     _ilerleme(ilerlemeyi_guncelle, 8); log_ekle(f'🎧 Hazır ses kullanılıyor ({ses_modu} → {_ses_modu_sesi(ses_modu)}).')
     _ilerleme(ilerlemeyi_guncelle, 9); log_ekle('🎬 Videoya AI sesi ekleniyor (FFmpeg)...')
     output = gecici_dosya_yolu('output', 'mp4')
+    # Dikey kompozisyon bir FİLTRE olarak orijinal kareye uygulanır (ara video yok).
+    dikey_filtre = dikey_filtresi() if dikey_kompozisyon else None
+    if dikey_filtre:
+        log_ekle(f"📐 Dikey kompozisyon ({HEDEF_W}x{HEDEF_H}, blurlu arka plan) orijinal videodan render sırasında uygulanacak.")
     kapak, kapak_klasoru = None, None
     if KAPAK_AKTIF:
         kapak_klasoru = tempfile.mkdtemp(prefix='kapak_')
         try:
             kapak = _run_timed(
                 log_ekle, "Kapak sekansı (başlık + kare + görsel)",
-                lambda: kapak_hazirla(router, temp_input_video, sure_saniye, reels_state, video_state, fact_state, editorial_state, kullanici_notu, log_ekle, kapak_klasoru),
+                lambda: kapak_hazirla(router, temp_input_video, sure_saniye, reels_state, video_state, fact_state, editorial_state, kullanici_notu, log_ekle, kapak_klasoru, kare_filtre=dikey_filtre),
             )
         except Exception as exc:
             log_ekle(f"⚠️ Kapak sekansı hazırlanamadı; kapaksız devam ediliyor: {type(exc).__name__}: {str(exc)[:160]}")
+    if kapak and dikey_filtre and (int(kapak.get("genislik") or 0), int(kapak.get("yukseklik") or 0)) != (HEDEF_W, HEDEF_H):
+        # Kapak karesi kompozisyonsuz çıkmışsa kapaklı render videoyu 9:16'ya
+        # sıkıştırırdı; kapaksız render kompozisyonu bozmaz.
+        log_ekle(f"⚠️ Kapak karesi {kapak.get('genislik')}x{kapak.get('yukseklik')}; dikey kompozisyonla uyuşmuyor, kapaksız render edilecek.")
+        kapak = None
     render_ok = ses_basarili and _run_timed(
         log_ekle, "FFmpeg video + TTS render" + (" (kapaklı)" if kapak else ""),
-        lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, kapak=kapak),
+        lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, kapak=kapak, dikey_filtre=dikey_filtre),
     )
     if not render_ok and kapak:
         log_ekle("⚠️ Kapaklı render başarısız; kapaksız render deneniyor.")
         kapak = None
         render_ok = _run_timed(
             log_ekle, "FFmpeg video + TTS render (kapaksız yedek)",
-            lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle),
+            lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, dikey_filtre=dikey_filtre),
         )
     if kapak_klasoru:
         shutil.rmtree(kapak_klasoru, ignore_errors=True)

@@ -19,7 +19,7 @@ from core.pipeline import MAX_QA_REGEN, SOCIAL_QA_EXTRA_REGEN, pipeline_calistir
 from core.router import SmartRouter
 from core.media import video_suresini_al, dosya_boyutu_mb, telegram_limitine_sigdir
 from core.prompts import kullanici_notu_temizle
-from core.dikey import videoyu_dikeye_cevir
+from core.dikey import analiz_kopyasi_olustur
 from core.social_fallbacks import caption_fallback, limit_threads_text, threads_fallback, text as _text
 
 
@@ -774,28 +774,49 @@ def _giris_videosu_uyarisi(path, log, warnings: list):
         pass
 
 
-def _dikey_hazirla(path, log):
-    yeni, cevrildi = _timed_action(log, "Yatay→dikey dönüştürme", lambda: videoyu_dikeye_cevir(str(path), log))
-    return Path(yeni) if cevrildi else path
+def _gemini_analiz_girdisi(path, log):
+    """(analiz_yolu | None, bilgi) — Gemini'ye gidecek AYRI analiz kopyası.
+
+    Orijinal dosya değişmez; kopya gerekmiyorsa/üretilemezse None döner ve
+    çağıran orijinali kullanır. Final render/kapak bu kopyayı KULLANMAZ.
+    """
+    return _timed_action(
+        log, "Gemini analiz kopyası",
+        lambda: analiz_kopyasi_olustur(str(path), log),
+    )
 
 
 def process(path):
     initial = send_message(_loading_text(0, "Video alındı, pipeline başlatılıyor..."))
     loading_id = initial["result"]["message_id"]
-    router = SmartRouter()
     step_status, warnings, errors, tone_key, selected_tone, log, progress = _setup_env(PIPELINE_STEPS, loading_id)
-    path = _dikey_hazirla(path, log)
-    raw = path.read_bytes()
-    duration = video_duration(path)
-    mime = mimetypes.guess_type(path.name)[0] or "video/mp4"
+
+    # --- Kaynak ayrımı -------------------------------------------------------
+    # orijinal  : render + kapak + süre + medya raporu (asla yeniden kodlanmaz)
+    # analiz    : yalnızca Gemini'ye giden baytlar (gerekirse küçültülür)
+    orijinal = Path(path)
+    analiz_yolu, analiz_bilgi = _gemini_analiz_girdisi(orijinal, log)
+    gemini_kaynagi = Path(analiz_yolu) if analiz_yolu else orijinal
+    dikey_kompozisyon = bool(analiz_bilgi.get("dikey"))
+    raw = gemini_kaynagi.read_bytes()
+    duration = video_duration(orijinal)
+    mime = mimetypes.guess_type(gemini_kaynagi.name)[0] or "video/mp4"
     user_video_note = kullanici_notu_temizle(os.environ.get("VIDEO_ANALYSIS_NOTE", ""))
     log(
-        f"🚀 PIPELINE INPUT | mode=video | file={path.name} | bytes={len(raw)} | "
-        f"duration={duration if duration is not None else 'unknown'}s | mime={mime} | "
+        f"🚀 PIPELINE INPUT | mode=video | file={orijinal.name} | gemini_kaynak={gemini_kaynagi.name} | "
+        f"bytes={len(raw)} | duration={duration if duration is not None else 'unknown'}s | mime={mime} | "
         f"tone={tone_key} | update_id={_telegram_update_id() or 'unavailable'} | note_chars={len(user_video_note)}"
     )
+    log(
+        f"🎬 ÜRETİM KAYNAĞI: orijinal video ({dosya_boyutu_mb(orijinal):.1f} MB) — render ve kapak buradan üretilecek"
+        + ("; 9:16 kompozisyon render sırasında uygulanacak." if dikey_kompozisyon else ".")
+    )
+    if analiz_yolu:
+        log(f"🧪 GEMINI KAYNAĞI: analiz kopyası ({dosya_boyutu_mb(analiz_yolu):.1f} MB) — yalnızca analiz için, render kaynağı değil.")
+    else:
+        log("🧪 GEMINI KAYNAĞI: orijinal video (analiz kopyası gerekmedi/üretilemedi).")
     # Büyük giriş videosu erken uyarı: 413'ün en yaygın kaynağı yüksek çözünürlük + uzun süre
-    _giris_videosu_uyarisi(path, log, warnings)
+    _giris_videosu_uyarisi(orijinal, log, warnings)
     if user_video_note:
         # Not ham hâlde pipeline'a gider: etiket + öncelik kuralları tek kaynaktan
         # (core.prompts) üretilir ve her aşamanın promptuna aynı biçimde girer.
@@ -803,14 +824,17 @@ def process(path):
     else:
         log("📝 Kullanıcı notu gönderilmedi; üretim yalnız video gözlemi + araştırma ile ilerleyecek.")
 
+    # SmartRouter analiz kopyasından SONRA kurulur: 12 dakikalık aşırı-yük
+    # yeniden-deneme bütçesi (router._created_at) dönüşüm süresiyle erken tükenmez.
+    router = SmartRouter()
     try:
-        result = pipeline_calistir(router=router, video_bytes=raw, mime_type=mime, temp_input_video=str(path), video_analiz_notlari=user_video_note, metin_uretim_notlari=user_video_note, sure_saniye=duration, icerik_tonu=selected_tone, secilen_ses_ingilizce="Autonoe", log_ekle=log, ilerlemeyi_guncelle=progress)
+        result = pipeline_calistir(router=router, video_bytes=raw, mime_type=mime, temp_input_video=str(orijinal), video_analiz_notlari=user_video_note, metin_uretim_notlari=user_video_note, sure_saniye=duration, icerik_tonu=selected_tone, secilen_ses_ingilizce="Autonoe", log_ekle=log, ilerlemeyi_guncelle=progress, dikey_kompozisyon=dikey_kompozisyon)
     except Exception as exc:
         errors.append(str(exc))
         log(f"❌ Pipeline exception: {type(exc).__name__}: {str(exc)[:300]}")
         _write_pipeline_result(
             _pipeline_result_document(
-                path.name, tone_key, warnings=warnings, errors=errors,
+                orijinal.name, tone_key, warnings=warnings, errors=errors,
                 run_status="pipeline_error", video_note=user_video_note,
             ),
             log,
@@ -831,7 +855,7 @@ def process(path):
         log("❌ Pipeline tamamlandı ancak final video üretilemedi.")
         _write_pipeline_result(
             _pipeline_result_document(
-                path.name, tone_key, result=result, warnings=warnings, errors=errors,
+                orijinal.name, tone_key, result=result, warnings=warnings, errors=errors,
                 run_status="no_final_video", video_note=user_video_note,
             ),
             log,
@@ -871,7 +895,7 @@ def process(path):
         errors.append(f"{type(exc).__name__}: {str(exc)[:300]}")
         _write_pipeline_result(
             _pipeline_result_document(
-                path.name, tone_key, result=result, warnings=warnings, errors=errors,
+                orijinal.name, tone_key, result=result, warnings=warnings, errors=errors,
                 run_status="telegram_delivery_error", video_note=user_video_note,
                 caption=caption, caption_telegram=caption_mesaji, threads=threads,
             ),
@@ -881,7 +905,7 @@ def process(path):
 
     _write_pipeline_result(
         _pipeline_result_document(
-            path.name, tone_key, result=result, warnings=warnings, errors=errors,
+            orijinal.name, tone_key, result=result, warnings=warnings, errors=errors,
             run_status="success", video_note=user_video_note,
             caption=caption, caption_telegram=caption_mesaji, threads=threads,
         ),

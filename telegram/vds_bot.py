@@ -7,6 +7,7 @@ aynı ortam değişkenleriyle çalıştırır. İşler sırayla (kuyrukta) yür�
 import os
 import queue
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -23,8 +24,13 @@ from telegram.telegram_webhook_intake import _safe_filename  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 JOB_TIMEOUT_SECONDS = 30 * 60
+# İş klasörü adı sahibinin PID'ini taşır: rlstg_is_<pid>_<update_id>_<rastgele>.
+# Başlangıç temizliği yalnızca sahibi ÖLMÜŞ klasörlere dokunur; yaşayan bir bot
+# örneğinin (aktif işin) dosyaları asla silinmez.
 IS_KLASORU_ONEKI = "rlstg_is_"
 PENDING_TTL_SECONDS = 24 * 60 * 60
+# Sert kapanmada data/ altında kalan indirilmiş orijinaller için güvenli yaş sınırı.
+ORIJINAL_TTL_SECONDS = 24 * 60 * 60
 
 TON_ETIKETLERI = {
     "eglence": "🎭 Eğlence Ağırlıklı",
@@ -126,11 +132,157 @@ def video_indir(file_id, hedef):
                 fh.write(parca)
 
 
+def _pid_yasiyor(pid):
+    """PID gerçekten çalışıyor mu? Zombi süreç 'ölü' sayılır."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as fh:
+            durum = fh.read().rsplit(")", 1)[-1].split()[0]
+        if durum == "Z":
+            return False
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+_ONEK_PARCALARI = IS_KLASORU_ONEKI.rstrip("_").split("_")  # ["rlstg", "is"]
+
+
+def _is_klasoru_pid(klasor_adi):
+    """rlstg_is_<pid>_<update_id>_<rastgele> → pid (ad beklenen biçimde değilse None)."""
+    parcalar = str(klasor_adi).split("_")
+    n = len(_ONEK_PARCALARI)
+    if len(parcalar) < n + 2 or parcalar[:n] != _ONEK_PARCALARI:
+        return None
+    try:
+        return int(parcalar[n])
+    except ValueError:
+        return None
+
+
+def _eski_is_klasorlerini_temizle(log_ekle=None, simdi=None):
+    """Sahibi ölmüş iş klasörlerini siler; yaşayan örneklerin klasörlerine DOKUNMAZ.
+
+    Adında PID yoksa (eski biçim) yalnızca 2×JOB_TIMEOUT'tan eski klasörler silinir.
+    """
+    silinen = []
+    simdi = time.time() if simdi is None else simdi
+    try:
+        adaylar = list(Path(tempfile.gettempdir()).glob(f"{IS_KLASORU_ONEKI}*"))
+    except OSError:
+        return silinen
+    for eski in adaylar:
+        try:
+            pid = _is_klasoru_pid(eski.name)
+            if pid is not None:
+                if _pid_yasiyor(pid):
+                    continue
+            elif simdi - eski.stat().st_mtime < JOB_TIMEOUT_SECONDS * 2:
+                continue
+            shutil.rmtree(eski, ignore_errors=True)
+            silinen.append(eski.name)
+        except OSError:
+            continue
+    if silinen and callable(log_ekle):
+        log_ekle(f"🧹 Eski iş klasörleri temizlendi ({len(silinen)}): {', '.join(silinen[:5])}")
+    return silinen
+
+
+def _eski_orijinal_videolari_temizle(log_ekle=None, simdi=None):
+    """Sert kapanma sonrası data/ altında kalan indirilmiş orijinalleri siler.
+
+    Yalnızca vds_bot'un kendi indirme biçimindeki (<update_id>_<dosya>) ve
+    ORIJINAL_TTL_SECONDS'ten eski dosyalara dokunur: aktif işin dosyası yeni
+    olduğu için korunur.
+    """
+    silinen = []
+    simdi = time.time() if simdi is None else simdi
+    try:
+        adaylar = list(DATA_DIR.glob("[0-9]*_*"))
+    except OSError:
+        return silinen
+    for eski in adaylar:
+        try:
+            if not eski.is_file():
+                continue
+            if simdi - eski.stat().st_mtime < ORIJINAL_TTL_SECONDS:
+                continue
+            eski.unlink(missing_ok=True)
+            silinen.append(eski.name)
+        except OSError:
+            continue
+    if silinen and callable(log_ekle):
+        log_ekle(f"🧹 Eski giriş videoları temizlendi ({len(silinen)}): {', '.join(silinen[:5])}")
+    return silinen
+
+
+def _surec_grubunu_sonlandir(proc, bekleme=10):
+    """Worker'ı VE onun başlattığı FFmpeg alt süreçlerini sonlandırır.
+
+    `Popen.kill()` yalnızca doğrudan çocuğu öldürür: FFmpeg sahipsiz kalıp
+    (PPID 1) silinmiş dosyalara yazmaya ve CPU tüketmeye devam ediyordu.
+    Bu yüzden worker kendi süreç grubunda başlatılır ve grup bütünü öldürülür.
+    """
+    for sinyal in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sinyal)  # start_new_session=True → pgid == pid
+        except (ProcessLookupError, PermissionError, OSError):
+            break
+        try:
+            proc.wait(timeout=bekleme)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _worker_calistir(env, timeout=None, komut=None):
+    """Worker'ı AYRI süreç grubunda çalıştırır; timeout'ta grubun tamamını öldürür."""
+    timeout = JOB_TIMEOUT_SECONDS if timeout is None else timeout
+    komut = komut or [sys.executable, "-m", "telegram.telegram_pipeline_worker"]
+    proc = subprocess.Popen(
+        komut, cwd=str(ROOT), env=env, start_new_session=True,
+    )
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _surec_grubunu_sonlandir(proc)
+        raise
+
+
 def job_calistir(job):
     chat_id = job["chat_id"]
-    # Bu işin tüm geçici dosyaları (final video, sıkıştırılmış kopya, wav'lar) bu klasöre yazılır;
-    # iş bitince klasör komple silinir (VDS diski dolmasın).
-    is_klasoru = tempfile.mkdtemp(prefix=f"{IS_KLASORU_ONEKI}{job['update_id']}_")
+    # Bu işin tüm geçici dosyaları (final video, sıkıştırılmış kopya, wav'lar,
+    # Gemini analiz kopyası) bu klasöre yazılır; iş bitince klasör silinir.
+    # Klasör adı sahibinin PID'ini taşır (güvenli başlangıç temizliği için).
+    try:
+        is_klasoru = Path(tempfile.mkdtemp(prefix=f"{IS_KLASORU_ONEKI}{os.getpid()}_{job['update_id']}_"))
+    except OSError as exc:
+        log(f"Geçici klasör oluşturulamadı: {type(exc).__name__}: {exc}")
+        send(chat_id, "❌ Geçici çalışma klasörü oluşturulamadı (VDS diski dolu olabilir).\n\n"
+                      "Yer açıldıktan sonra videoyu tekrar gönderebilirsin.")
+        return
     env = dict(os.environ)
     env.update({
         "TELEGRAM_CHAT_ID": str(chat_id),
@@ -138,7 +290,7 @@ def job_calistir(job):
         "CONTENT_TONE": job["tone"],
         "VIDEO_ANALYSIS_NOTE": job.get("note", ""),
         "PYTHONUNBUFFERED": "1",
-        "TMPDIR": is_klasoru,
+        "TMPDIR": str(is_klasoru),
     })
     env.pop("VIDEO_FILES", None)
     env.pop("TEXT_INPUT", None)
@@ -152,11 +304,8 @@ def job_calistir(job):
             env["VIDEO_FILES"] = video_yolu.as_posix()
         else:
             env["TEXT_INPUT"] = job["text"]
-        sonuc = subprocess.run(
-            [sys.executable, "-m", "telegram.telegram_pipeline_worker"],
-            cwd=str(ROOT), env=env, timeout=JOB_TIMEOUT_SECONDS,
-        )
-        if sonuc.returncode != 0:
+        kod = _worker_calistir(env)
+        if kod != 0:
             send(chat_id, "❌ Reels pipeline bu çalışmada sonuç üretemedi.\n\nYeni bir video veya metin göndererek tekrar deneyebilirsin.")
     except subprocess.TimeoutExpired:
         send(chat_id, "❌ Pipeline 30 dakikada bitmedi, durduruldu. Tekrar deneyebilirsin.")
@@ -252,8 +401,9 @@ def buton_isle(callback):
 def main():
     _token()
     DATA_DIR.mkdir(exist_ok=True)
-    for eski in Path(tempfile.gettempdir()).glob(f"{IS_KLASORU_ONEKI}*"):
-        shutil.rmtree(eski, ignore_errors=True)
+    # Yalnızca sahibi ölmüş klasörler silinir; başka bir örneğin aktif işi korunur.
+    _eski_is_klasorlerini_temizle(log)
+    _eski_orijinal_videolari_temizle(log)
     # Eski Cloudflare webhook'u açıksa getUpdates çalışmaz.
     api("deleteWebhook", {"drop_pending_updates": True})
     threading.Thread(target=isci, name="isci", daemon=True).start()

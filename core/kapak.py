@@ -10,8 +10,12 @@ from core.kapak_render import kapak_olustur
 
 
 def kapak_hazirla(router, video_yolu, sure, reels_state, video_state, fact_state, editorial_state,
-                  kullanici_notu, log, klasor):
-    """Dönüş: render için gereken yollar + rapor bilgisi sözlüğü veya None."""
+                  kullanici_notu, log, klasor, kare_filtre=None):
+    """Dönüş: render için gereken yollar + rapor bilgisi sözlüğü veya None.
+
+    `kare_filtre` yalnızca tam çözünürlüklü kapak karesine uygulanır; böylece
+    kapak, teslim edilecek videonun kadrajıyla (ör. dikey kompozisyon) aynı olur.
+    """
     reels = reels_state if isinstance(reels_state, dict) else {}
     basliklar = [b for b in (reels.get("kapak_basliklari") or []) if isinstance(b, dict)]
     if not basliklar or not str(basliklar[0].get("ust") or "").strip():
@@ -21,7 +25,7 @@ def kapak_hazirla(router, video_yolu, sure, reels_state, video_state, fact_state
     klasor = Path(klasor)
     kare = kapak_karesi_sec(
         router, video_yolu, sure, secili, video_state, fact_state, editorial_state, log,
-        klasor, kullanici_notu=kullanici_notu,
+        klasor, kullanici_notu=kullanici_notu, kare_filtre=kare_filtre,
     )
     if not kare:
         log("⚠️ Kapak karesi çıkarılamadı; kapak sekansı atlandı.")
