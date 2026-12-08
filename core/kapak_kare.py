@@ -94,11 +94,17 @@ def aday_zamanlari(sure, ipucu=None, adet=ADAY_ADEDI):
     return sonuc
 
 
-def kare_cikar(video_yolu, saniye, hedef_yolu, max_yukseklik=None, zaman_asimi=60):
+def kare_cikar(video_yolu, saniye, hedef_yolu, max_yukseklik=None, zaman_asimi=60, vf=None):
     """Videodan tek kare (JPG) çıkarır. Başarılıysa True."""
     komut = [FFMPEG_BIN, "-y", "-ss", f"{float(saniye):.3f}", "-i", str(video_yolu), "-frames:v", "1"]
+    filtreler = []
     if max_yukseklik:
-        komut += ["-vf", f"scale=-2:'min({int(max_yukseklik)},ih)'"]
+        filtreler.append(f"scale=-2:'min({int(max_yukseklik)},ih)'")
+    if vf:
+        # Kapak karesi, videonun teslim edilecek kadrajıyla aynı olmalı (bkz. core.dikey).
+        filtreler.append(vf)
+    if filtreler:
+        komut += ["-vf", ",".join(filtreler)]
     komut += ["-q:v", "2", str(hedef_yolu)]
     try:
         sonuc = subprocess.run(komut, capture_output=True, text=True, timeout=zaman_asimi)
@@ -303,9 +309,12 @@ def kare_sec_ai(router, adaylar, baslik, video_state, fact_state, editorial_stat
 
 
 def kapak_karesi_sec(router, video_yolu, sure, baslik, video_state, fact_state, editorial_state, log,
-                     klasor, kullanici_notu=""):
+                     klasor, kullanici_notu="", kare_filtre=None):
     """Kapak karesini seçer ve TAM ÇÖZÜNÜRLÜKLÜ halini `klasor/kapak_kare.jpg` yapar.
 
+    `kare_filtre` verilirse yalnızca TAM ÇÖZÜNÜRLÜKLÜ kareye uygulanır (teslim
+    edilecek kadraj, bkz. core.dikey.dikey_filtresi): kapak görseli videoyla
+    aynı kompozisyonda olur. Aday seçimi orijinal karelerle yapılır.
     Dönüş: {"saniye", "yol", "kaynak", "rapor"} veya kare çıkarılamazsa None.
     """
     klasor = Path(klasor)
@@ -326,7 +335,7 @@ def kapak_karesi_sec(router, video_yolu, sure, baslik, video_state, fact_state, 
         except (TypeError, ValueError):
             saniye = 0.5
     hedef = klasor / "kapak_kare.jpg"
-    if not kare_cikar(video_yolu, saniye, hedef):
+    if not kare_cikar(video_yolu, saniye, hedef, vf=kare_filtre):
         return None
     log(f"🖼️ Kapak karesi seçildi: {saniye:.2f}. saniye ({rapor.get('kaynak')}).")
     return {"saniye": round(float(saniye), 2), "yol": str(hedef), "kaynak": rapor.get("kaynak"), "rapor": rapor}

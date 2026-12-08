@@ -211,7 +211,7 @@ def medya_raporu(dosya_yolu: str, etiket: str, log_ekle) -> dict:
 def video_suresini_al(video_yolu: str) -> float:
     return float(_ffprobe_bilgi_al(video_yolu).get("duration",0.0))
 
-def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log_ekle, kapak=None) -> bool:
+def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log_ekle, kapak=None, dikey_filtre=None) -> bool:
     if not ses_yolu or not os.path.exists(ses_yolu): return False
     input_bilgi = medya_raporu(video_yolu, "INPUT", log_ekle)
     ses_raporu = medya_raporu(ses_yolu, f"TTS {SES_HIZ_CARPANI:.2f}x SONRASI", log_ekle)
@@ -268,6 +268,11 @@ def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log
             log_ekle(f"🎥 Video son kare dondurularak {kesilecek_sure:.1f}s uzatılıyor; ses kuyruğu (kapanış dahil) tamamen korunuyor.")
         else:
             log_ekle(f"⚠️ TTS, yavaşlatma sınırında {kesilecek_sure:.1f}s uzun; ses kuyruğunun sonu {hedef_sure:.2f}s'te kesilecek (kapanış CTA'sı etkilenebilir). Kısa seslendirme yeniden üretilmeli.")
+
+    # Dikey kompozisyon (blurlu arka plan + ortada ön plan) ORIJINAL kareye burada
+    # uygulanır: analiz kopyası hiçbir koşulda render kaynağı değildir.
+    if dikey_filtre:
+        video_filtresi = f"{video_filtresi},{dikey_filtre}"
 
     output_fps = input_bilgi.get("fps") or 30.0
     if kapak:

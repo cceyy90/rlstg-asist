@@ -6,8 +6,12 @@ aynı ortam değişkenleriyle çalıştırır. İşler sırayla (kuyrukta) yür�
 """
 import os
 import queue
+import re
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -21,7 +25,20 @@ from telegram.telegram_webhook_intake import _safe_filename  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 JOB_TIMEOUT_SECONDS = 30 * 60
+# İş klasörü adı sahibinin PID'ini taşır: rlstg_is_<pid>_<update_id>_<rastgele>.
+# Başlangıç temizliği yalnızca sahibi ÖLMÜŞ klasörlere dokunur; yaşayan bir bot
+# örneğinin (aktif işin) dosyaları asla silinmez.
+IS_KLASORU_ONEKI = "rlstg_is_"
 PENDING_TTL_SECONDS = 24 * 60 * 60
+# Sert kapanmada data/ altında kalan indirilmiş orijinaller için güvenli yaş sınırı.
+ORIJINAL_TTL_SECONDS = 24 * 60 * 60
+# Telegram HOSTED Bot API (api.telegram.org) getFile ile botların indirebildiği
+# dosya sınırı 20 MB'tır. Bu bir kalite tercihi DEĞİL, indirme kısıtıdır; Local
+# Bot API Server kullanılırsa kalkar (bu kod hosted API'yi kullanıyor).
+TELEGRAM_INDIRME_MAKS_MB = 20
+TELEGRAM_INDIRME_MAKS_BAYT = TELEGRAM_INDIRME_MAKS_MB * 1024 * 1024
+# Botun kendi indirdiği dosya adı deseni: <update_id>_<dosya>.<video uzantısı>.
+INDIRILEN_DOSYA_DESENI = re.compile(r"^\d+_.+\.(mp4|mov|webm|m4v|mkv|avi|3gp|mpeg|mpg)$", re.I)
 
 TON_ETIKETLERI = {
     "eglence": "🎭 Eğlence Ağırlıklı",
@@ -95,16 +112,50 @@ def chat_allowed(chat_id):
     return izinli is None or str(chat_id) in izinli
 
 
+class TelegramDosyaLimiti(RuntimeError):
+    """Hosted Bot API 20 MB getFile sınırı aşıldı (video indirilemez)."""
+
+
+def indirme_limiti_mesaji(boyut_mb=None):
+    boyut = f"Video {boyut_mb:.1f} MB. " if boyut_mb else ""
+    return (f"❌ {boyut}Telegram hosted Bot API'nin getFile indirme sınırı "
+            f"{TELEGRAM_INDIRME_MAKS_MB} MB; bu video indirilemez.\n\n"
+            "Bu bir kalite ayarı değil, api.telegram.org indirme kısıtıdır. "
+            "Videoyu kısaltıp/çözünürlüğünü düşürüp tekrar gönderebilirsin. "
+            "(Telegram Local Bot API Server ile bu sınır kalkar.)")
+
+
+def _indirme_hatasi_mesaji(exc):
+    """Hatayı GERÇEK içeriğine göre sınıflandırır; her hatayı 20 MB'a bağlamaz."""
+    metin = str(exc or "")
+    if "too big" in metin.lower():
+        return indirme_limiti_mesaji()
+    return f"❌ Video indirilemedi: {_scrub(metin)[:300]}"
+
+
+def _indirme_boyutunu_dogrula(file_size):
+    """İndirmeden ÖNCE boyut kontrolü (Telegram mesajındaki file_size)."""
+    try:
+        boyut = int(file_size or 0)
+    except (TypeError, ValueError):
+        boyut = 0
+    if boyut > TELEGRAM_INDIRME_MAKS_BAYT:
+        raise TelegramDosyaLimiti(indirme_limiti_mesaji(boyut / (1024 * 1024)))
+
+
 def parse_message(message, update_id):
     """Mesajdan iş girdisini çıkarır; işlenecek bir şey yoksa None."""
     if message.get("video"):
-        return {"type": "video", "file_id": message["video"]["file_id"],
+        video = message["video"]
+        return {"type": "video", "file_id": video["file_id"],
                 "filename": f"telegram_{update_id}.mp4",
+                "file_size": int(video.get("file_size") or 0),
                 "note": str(message.get("caption") or "").strip()}
     doc = message.get("document") or {}
     if doc and str(doc.get("mime_type") or "").startswith("video/"):
         return {"type": "video", "file_id": doc["file_id"],
                 "filename": doc.get("file_name") or f"telegram_{update_id}.mp4",
+                "file_size": int(doc.get("file_size") or 0),
                 "note": str(message.get("caption") or "").strip()}
     text = str(message.get("text") or "").strip()
     if text and text != "/start":
@@ -114,17 +165,225 @@ def parse_message(message, update_id):
 
 def video_indir(file_id, hedef):
     info = api("getFile", {"file_id": file_id})
+    # Telegram getFile yanıtı da boyut verir: indirmeye başlamadan kontrol et.
+    try:
+        bildirilen = int(info.get("file_size") or 0)
+    except (TypeError, ValueError):
+        bildirilen = 0
+    if bildirilen > TELEGRAM_INDIRME_MAKS_BAYT:
+        raise TelegramDosyaLimiti(indirme_limiti_mesaji(bildirilen / (1024 * 1024)))
     url = f"https://api.telegram.org/file/bot{_token()}/{info['file_path']}"
     DATA_DIR.mkdir(exist_ok=True)
+    yazilan = 0
     with requests.get(url, stream=True, timeout=(10, 60)) as r:
         r.raise_for_status()
         with open(hedef, "wb") as fh:
             for parca in r.iter_content(chunk_size=1024 * 1024):
+                yazilan += len(parca)
+                if yazilan > TELEGRAM_INDIRME_MAKS_BAYT:
+                    # Beklenmedik durum: yarım dosya bırakma.
+                    fh.close()
+                    raise TelegramDosyaLimiti(indirme_limiti_mesaji(yazilan / (1024 * 1024)))
                 fh.write(parca)
+
+
+def _pid_yasiyor(pid):
+    """PID gerçekten çalışıyor mu? Zombi süreç 'ölü' sayılır."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as fh:
+            durum = fh.read().rsplit(")", 1)[-1].split()[0]
+        if durum == "Z":
+            return False
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+_ONEK_PARCALARI = IS_KLASORU_ONEKI.rstrip("_").split("_")  # ["rlstg", "is"]
+
+
+def _is_klasoru_pid(klasor_adi):
+    """rlstg_is_<pid>_<update_id>_<rastgele> → pid (ad beklenen biçimde değilse None)."""
+    parcalar = str(klasor_adi).split("_")
+    n = len(_ONEK_PARCALARI)
+    if len(parcalar) < n + 2 or parcalar[:n] != _ONEK_PARCALARI:
+        return None
+    try:
+        return int(parcalar[n])
+    except ValueError:
+        return None
+
+
+def _bot_sureci_mi(pid):
+    """PID bu botun süreci mi? PID yeniden kullanımını ayırt eder.
+
+    Dönüş: True / False; /proc okunamıyorsa None (bilinmiyor → temkinli davran).
+    """
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as fh:
+            komut = fh.read().decode("utf-8", "ignore")
+    except (OSError, ValueError):
+        return None
+    if not komut:
+        return None
+    return "vds_bot" in komut
+
+
+def _son_etkinlik(klasor):
+    """Klasörün ve doğrudan içindeki dosyaların en yeni değişiklik zamanı (epoch)."""
+    try:
+        son = klasor.stat().st_mtime
+    except OSError:
+        return 0.0
+    try:
+        for cocuk in klasor.iterdir():
+            try:
+                son = max(son, cocuk.stat().st_mtime)
+            except OSError:
+                continue
+    except OSError:
+        return son
+    return son
+
+
+def _eski_is_klasorlerini_temizle(log_ekle=None, simdi=None):
+    """Yalnızca KANITLANMIŞ eski iş klasörlerini siler.
+
+    Kural: bir klasör ancak (a) sahibi çalışan BOTUMUZ değilse (ya da PID ölü /
+    PID başka bir sürece ait — yeniden kullanım) VE (b) 2×JOB_TIMEOUT'tan uzun
+    süredir hiçbir etkinlik yoksa silinir. (b) kuralı, bot sert kapatıldığında
+    sahipsiz kalan worker'ın hâlâ yazdığı klasörü korur.
+    """
+    silinen = []
+    simdi = time.time() if simdi is None else simdi
+    try:
+        adaylar = list(Path(tempfile.gettempdir()).glob(f"{IS_KLASORU_ONEKI}*"))
+    except OSError:
+        return silinen
+    for eski in adaylar:
+        try:
+            pid = _is_klasoru_pid(eski.name)
+            if pid is not None and _pid_yasiyor(pid) and _bot_sureci_mi(pid) is not False:
+                continue  # çalışan botumuzun (veya PID'i bilinmeyen) aktif işi
+            if simdi - _son_etkinlik(eski) < JOB_TIMEOUT_SECONDS * 2:
+                continue  # yakın zamanda kullanılmış: yetim worker olabilir
+            shutil.rmtree(eski, ignore_errors=True)
+            silinen.append(eski.name)
+        except OSError:
+            continue
+    if silinen and callable(log_ekle):
+        log_ekle(f"🧹 Eski iş klasörleri temizlendi ({len(silinen)}): {', '.join(silinen[:5])}")
+    return silinen
+
+
+def _eski_orijinal_videolari_temizle(log_ekle=None, simdi=None):
+    """Sert kapanma sonrası data/ altında kalan indirilmiş orijinalleri siler.
+
+    Yalnızca vds_bot'un kendi indirme biçimindeki (<update_id>_<dosya>) ve
+    ORIJINAL_TTL_SECONDS'ten eski dosyalara dokunur: aktif işin dosyası yeni
+    olduğu için korunur.
+    """
+    silinen = []
+    simdi = time.time() if simdi is None else simdi
+    try:
+        adaylar = list(DATA_DIR.glob("[0-9]*_*"))
+    except OSError:
+        return silinen
+    for eski in adaylar:
+        try:
+            if not eski.is_file():
+                continue
+            # Yalnızca botun kendi indirme biçimi: <update_id>_<dosya>.<video uzantısı>.
+            # data/ altındaki ilgisiz sayısal önekli dosyalar korunur.
+            if not INDIRILEN_DOSYA_DESENI.match(eski.name):
+                continue
+            if simdi - eski.stat().st_mtime < ORIJINAL_TTL_SECONDS:
+                continue
+            eski.unlink(missing_ok=True)
+            silinen.append(eski.name)
+        except OSError:
+            continue
+    if silinen and callable(log_ekle):
+        log_ekle(f"🧹 Eski giriş videoları temizlendi ({len(silinen)}): {', '.join(silinen[:5])}")
+    return silinen
+
+
+def _surec_grubunu_sonlandir(proc, bekleme=10):
+    """Worker'ı VE onun başlattığı FFmpeg alt süreçlerini sonlandırır.
+
+    `Popen.kill()` yalnızca doğrudan çocuğu öldürür: FFmpeg sahipsiz kalıp
+    (PPID 1) silinmiş dosyalara yazmaya ve CPU tüketmeye devam ediyordu.
+    Bu yüzden worker kendi süreç grubunda başlatılır ve grup bütünü öldürülür.
+
+    DİKKAT: ana worker SIGTERM'i alınca hemen çıkabilir. Bu, gruptaki diğer
+    süreçlerin (SIGTERM'i yok sayan FFmpeg/sarmalayıcı) öldüğü anlamına
+    GELMEZ; bu yüzden lider çıksa bile gruba SIGKILL gönderilir. Grup kimliği,
+    grubun üyeleri varken PID olarak yeniden kullanılamaz (start_new_session=True
+    → pgid == worker PID), bu nedenle killpg güvenlidir.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=bekleme)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _worker_calistir(env, timeout=None, komut=None):
+    """Worker'ı AYRI süreç grubunda çalıştırır; timeout'ta grubun tamamını öldürür."""
+    timeout = JOB_TIMEOUT_SECONDS if timeout is None else timeout
+    komut = komut or [sys.executable, "-m", "telegram.telegram_pipeline_worker"]
+    proc = subprocess.Popen(
+        komut, cwd=str(ROOT), env=env, start_new_session=True,
+    )
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _surec_grubunu_sonlandir(proc)
+        raise
 
 
 def job_calistir(job):
     chat_id = job["chat_id"]
+    # Bu işin tüm geçici dosyaları (final video, sıkıştırılmış kopya, wav'lar,
+    # Gemini analiz kopyası) bu klasöre yazılır; iş bitince klasör silinir.
+    # Klasör adı sahibinin PID'ini taşır (güvenli başlangıç temizliği için).
+    try:
+        is_klasoru = Path(tempfile.mkdtemp(prefix=f"{IS_KLASORU_ONEKI}{os.getpid()}_{job['update_id']}_"))
+    except OSError as exc:
+        log(f"Geçici klasör oluşturulamadı: {type(exc).__name__}: {exc}")
+        send(chat_id, "❌ Geçici çalışma klasörü oluşturulamadı (VDS diski dolu olabilir).\n\n"
+                      "Yer açıldıktan sonra videoyu tekrar gönderebilirsin.")
+        return
     env = dict(os.environ)
     env.update({
         "TELEGRAM_CHAT_ID": str(chat_id),
@@ -132,6 +391,7 @@ def job_calistir(job):
         "CONTENT_TONE": job["tone"],
         "VIDEO_ANALYSIS_NOTE": job.get("note", ""),
         "PYTHONUNBUFFERED": "1",
+        "TMPDIR": str(is_klasoru),
     })
     env.pop("VIDEO_FILES", None)
     env.pop("TEXT_INPUT", None)
@@ -140,23 +400,29 @@ def job_calistir(job):
         if job["type"] == "video":
             ad = f"{job['update_id']}_{_safe_filename(job['filename'])}"
             video_yolu = DATA_DIR / ad
+            # Mesajdaki file_size varsa indirmeye başlamadan sınırı kontrol et
+            # (TelegramDosyaLimiti aşağıdaki except bloğunda kullanıcıya iletilir).
+            _indirme_boyutunu_dogrula(job.get("file_size"))
             send(chat_id, "📥 Video indiriliyor...")
             video_indir(job["file_id"], video_yolu)
             env["VIDEO_FILES"] = video_yolu.as_posix()
         else:
             env["TEXT_INPUT"] = job["text"]
-        sonuc = subprocess.run(
-            [sys.executable, "-m", "telegram.telegram_pipeline_worker"],
-            cwd=str(ROOT), env=env, timeout=JOB_TIMEOUT_SECONDS,
-        )
-        if sonuc.returncode != 0:
+        kod = _worker_calistir(env)
+        if kod != 0:
             send(chat_id, "❌ Reels pipeline bu çalışmada sonuç üretemedi.\n\nYeni bir video veya metin göndererek tekrar deneyebilirsin.")
     except subprocess.TimeoutExpired:
         send(chat_id, "❌ Pipeline 30 dakikada bitmedi, durduruldu. Tekrar deneyebilirsin.")
+    except TelegramDosyaLimiti as exc:
+        log(f"İndirme limiti: {exc}")
+        send(chat_id, str(exc))
     except Exception as exc:
         log(f"İş hatası: {type(exc).__name__}: {exc}")
-        send(chat_id, f"❌ İş başlatılamadı: {_scrub(str(exc))[:300]}\n\n(Telegram bot indirme sınırı 20 MB; daha büyük videolarda bu hata çıkar.)")
+        # Her hatayı 20 MB sınırına bağlamıyoruz; gerçek hata metni kullanıcıya gider.
+        send(chat_id, _indirme_hatasi_mesaji(exc) if job["type"] == "video"
+             else f"❌ İş başlatılamadı: {_scrub(str(exc))[:300]}")
     finally:
+        shutil.rmtree(is_klasoru, ignore_errors=True)
         if video_yolu is not None:
             try:
                 video_yolu.unlink(missing_ok=True)
@@ -244,6 +510,9 @@ def buton_isle(callback):
 def main():
     _token()
     DATA_DIR.mkdir(exist_ok=True)
+    # Yalnızca sahibi ölmüş klasörler silinir; başka bir örneğin aktif işi korunur.
+    _eski_is_klasorlerini_temizle(log)
+    _eski_orijinal_videolari_temizle(log)
     # Eski Cloudflare webhook'u açıksa getUpdates çalışmaz.
     api("deleteWebhook", {"drop_pending_updates": True})
     threading.Thread(target=isci, name="isci", daemon=True).start()

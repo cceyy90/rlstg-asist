@@ -9,13 +9,16 @@ from telegram.vds_bot import chat_allowed, parse_message
 
 
 def test_video_with_caption():
-    msg = {"video": {"file_id": "F1"}, "caption": " Kia EV3 "}
-    assert parse_message(msg, 5) == {"type": "video", "file_id": "F1", "filename": "telegram_5.mp4", "note": "Kia EV3"}
+    msg = {"video": {"file_id": "F1", "file_size": 5_000_000}, "caption": " Kia EV3 "}
+    assert parse_message(msg, 5) == {"type": "video", "file_id": "F1", "filename": "telegram_5.mp4",
+                                     "file_size": 5_000_000, "note": "Kia EV3"}
 
 
 def test_video_document():
-    msg = {"document": {"file_id": "F2", "mime_type": "video/mp4", "file_name": "a.mp4"}}
-    assert parse_message(msg, 6)["filename"] == "a.mp4"
+    msg = {"document": {"file_id": "F2", "mime_type": "video/mp4", "file_name": "a.mp4", "file_size": 7_000_000}}
+    girdi = parse_message(msg, 6)
+    assert girdi["filename"] == "a.mp4"
+    assert girdi["file_size"] == 7_000_000, "file_size kuyruğa taşınmalı"
 
 
 def test_text_and_start():
@@ -29,3 +32,243 @@ def test_allowlist(monkeypatch):
     assert chat_allowed(1)
     monkeypatch.setenv("ALLOWED_CHAT_IDS", "42, 99")
     assert chat_allowed(42) and not chat_allowed(7)
+
+
+# --- Geçici dosya yönetimi -------------------------------------------------
+
+import subprocess
+import time
+import pytest
+
+from telegram import vds_bot
+
+
+def _olu_pid():
+    """Kesin ölü bir PID: çocuk süreç çalıştırılıp beklendi (reap edildi)."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    assert proc.wait(timeout=30) == 0
+    return proc.pid
+
+
+def _bekle_olum(pid, deneme=40):
+    for _ in range(deneme):
+        if not vds_bot._pid_yasiyor(pid):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_gecici_klasor_hatasi_kullaniciya_mesaj_gonderir(monkeypatch):
+    """mkdtemp hata verirse iş sessizce düşmemeli."""
+    mesajlar = []
+
+    def hatali_mkdtemp(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(vds_bot.tempfile, "mkdtemp", hatali_mkdtemp)
+    monkeypatch.setattr(vds_bot, "send", lambda chat_id, text, **extra: mesajlar.append(str(text)))
+    vds_bot.job_calistir({"chat_id": 42, "update_id": "1", "type": "text", "text": "x", "tone": "dengeli"})
+    assert mesajlar, "kullanıcıya mesaj gönderilmeli"
+    assert "Geçici çalışma klasörü oluşturulamadı" in mesajlar[0]
+    assert "disk" in mesajlar[0].lower()
+
+
+def _yaslandir(yol, saniye):
+    zaman = time.time() - saniye
+    os.utime(yol, (zaman, zaman))
+
+
+def test_baslangic_temizligi_aktif_is_klasorunu_silmez(monkeypatch, tmp_path):
+    """Yaşayan örneğin iş klasörü korunur; yalnızca kanıtlanmış eski klasör silinir."""
+    canli = tmp_path / f"{vds_bot.IS_KLASORU_ONEKI}{os.getpid()}_11_aaa"
+    canli.mkdir()
+    (canli / "final.mp4").write_bytes(b"x")
+    olu_pid = _olu_pid()
+    assert not vds_bot._pid_yasiyor(olu_pid), "test kurgusu: PID ölü olmalı"
+    olu = tmp_path / f"{vds_bot.IS_KLASORU_ONEKI}{olu_pid}_12_bbb"
+    olu.mkdir()
+    _yaslandir(olu, vds_bot.JOB_TIMEOUT_SECONDS * 3)
+    # PID'i ölü ama TAZE klasör: bot sert kapatıldıysa yetim worker hâlâ
+    # yazıyor olabilir → silinmemeli.
+    yetim = tmp_path / f"{vds_bot.IS_KLASORU_ONEKI}{olu_pid}_13_ccc"
+    yetim.mkdir()
+    (yetim / "output.mp4").write_bytes(b"y")
+
+    monkeypatch.setattr(vds_bot.tempfile, "gettempdir", lambda: str(tmp_path))
+    silinen = vds_bot._eski_is_klasorlerini_temizle()
+    assert canli.exists() and (canli / "final.mp4").exists(), "aktif iş klasörü korunmalı"
+    assert yetim.exists() and (yetim / "output.mp4").exists(), "taze klasör korunmalı"
+    assert not olu.exists()
+    assert silinen == [olu.name]
+
+
+def test_pid_yeniden_kullanilirsa_eski_klasor_temizlenir(monkeypatch, tmp_path):
+    """PID başka bir sürece aitse (yeniden kullanım) eski klasör takılı kalmamalı."""
+    yabanci = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        # Popen döndüğünde exec henüz tamamlanmamış olabilir (/proc/<pid>/cmdline
+        # bir an boş). Kısa süre bekle: PID yeniden kullanım testi buna takılmasın.
+        for _ in range(60):
+            if vds_bot._pid_yasiyor(yabanci.pid) and vds_bot._bot_sureci_mi(yabanci.pid) is False:
+                break
+            time.sleep(0.05)
+        assert vds_bot._pid_yasiyor(yabanci.pid), "test kurgusu: PID yaşıyor olmalı"
+        assert vds_bot._bot_sureci_mi(yabanci.pid) is False, "yabancı süreç bot sayılmamalı"
+        klasor = tmp_path / f"{vds_bot.IS_KLASORU_ONEKI}{yabanci.pid}_21_ddd"
+        klasor.mkdir()
+        _yaslandir(klasor, vds_bot.JOB_TIMEOUT_SECONDS * 3)
+
+        monkeypatch.setattr(vds_bot.tempfile, "gettempdir", lambda: str(tmp_path))
+        silinen = vds_bot._eski_is_klasorlerini_temizle()
+        assert not klasor.exists(), "PID yeniden kullanımında eski klasör silinmeli"
+        assert silinen == [klasor.name]
+    finally:
+        yabanci.kill()
+        yabanci.wait(timeout=30)
+
+
+def test_bot_sureci_mi_okunamayan_pid_icin_none():
+    """Emin olunamıyorsa temkinli taraf: None (klasör korunur)."""
+    assert vds_bot._bot_sureci_mi(999_999_999) is None
+
+
+def test_eski_indirilen_video_temizligi_aktif_dosyaya_dokunmaz(monkeypatch, tmp_path):
+    taze = tmp_path / "99_taze.mp4"
+    taze.write_bytes(b"taze")
+    eski = tmp_path / "98_eski.mp4"
+    eski.write_bytes(b"eski")
+    os.utime(eski, (time.time() - vds_bot.ORIJINAL_TTL_SECONDS - 60,) * 2)
+    monkeypatch.setattr(vds_bot, "DATA_DIR", tmp_path)
+    silinen = vds_bot._eski_orijinal_videolari_temizle()
+    assert taze.exists(), "aktif işin indirdiği dosya korunmalı"
+    assert not eski.exists()
+    assert silinen == [eski.name]
+
+
+def test_timeout_ffmpeg_alt_sureclerini_de_sonlandirir(tmp_path):
+    """30 dk timeout'ta yalnızca worker değil, onun başlattığı alt süreç de ölmeli."""
+    torun_pid = tmp_path / "torun.pid"
+    torun = tmp_path / "torun.py"
+    torun.write_text(
+        "import os, time\n"
+        "open(os.environ['TORUN_PID_DOSYASI'], 'w').write(str(os.getpid()))\n"
+        "time.sleep(600)\n",
+        encoding="utf-8",
+    )
+    ebeveyn = tmp_path / "ebeveyn.py"
+    ebeveyn.write_text(
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, sys.argv[1]])\n"
+        "time.sleep(600)\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ, TORUN_PID_DOSYASI=str(torun_pid))
+    with pytest.raises(subprocess.TimeoutExpired):
+        vds_bot._worker_calistir(env, timeout=2, komut=[sys.executable, str(ebeveyn), str(torun)])
+    assert torun_pid.exists(), "alt süreç başlamalıydı"
+    pid = int(torun_pid.read_text())
+    assert _bekle_olum(pid), f"alt süreç (pid {pid}) hâlâ çalışıyor: süreç grubu öldürülmemiş"
+
+
+# --- Telegram gelen dosya sınırı (hosted getFile = 20 MB) ------------------
+
+def _video_isi(**ek):
+    is_ = {"chat_id": 1, "update_id": "77", "type": "video", "file_id": "F",
+           "filename": "x.mp4", "tone": "dengeli"}
+    is_.update(ek)
+    return is_
+
+
+def test_20mb_ustu_video_indirilmeden_kullaniciya_soylenir(monkeypatch):
+    """Hosted Bot API getFile 20 MB sınırı: indirmeye kalkmadan açık mesaj."""
+    mesajlar = []
+    monkeypatch.setattr(vds_bot, "send", lambda chat_id, text, **k: mesajlar.append(str(text)))
+
+    def patlat(*_a, **_k):
+        raise AssertionError("20 MB üstü dosya indirilmeye çalışılmamalı")
+
+    monkeypatch.setattr(vds_bot, "video_indir", patlat)
+    vds_bot.job_calistir(_video_isi(file_size=25 * 1024 * 1024))
+    self = " ".join(mesajlar)
+    assert "20 MB" in self and "getFile" in self, mesajlar
+    assert "Local Bot API Server" in self, "sınırın nedeni ve çözümü yazılmalı"
+
+
+def test_getfile_boyut_bildirimi_de_kontrol_edilir(monkeypatch, tmp_path):
+    """Mesajda file_size yoksa getFile yanıtındaki boyut kullanılır; indirme başlamaz."""
+    monkeypatch.setattr(vds_bot, "api",
+                        lambda *a, **k: {"file_path": "videos/x.mp4", "file_size": 30 * 1024 * 1024})
+    hedef = tmp_path / "asla_yazilmamali.mp4"
+    with pytest.raises(vds_bot.TelegramDosyaLimiti) as ctx:
+        vds_bot.video_indir("F", hedef)
+    assert "20 MB" in str(ctx.value)
+    assert not hedef.exists()
+
+
+def test_baska_hata_20mb_limiti_gibi_sunulmaz(monkeypatch):
+    mesajlar = []
+    monkeypatch.setattr(vds_bot, "send", lambda chat_id, text, **k: mesajlar.append(str(text)))
+    monkeypatch.setattr(vds_bot, "video_indir",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("getFile: Unauthorized")))
+    vds_bot.job_calistir(_video_isi())
+    son = mesajlar[-1]
+    assert "Unauthorized" in son, son
+    assert "20 MB" not in son, "ilgisiz hata 20 MB sınırına bağlanmamalı"
+
+
+def test_telegram_too_big_hatasi_limite_eslenir(monkeypatch):
+    mesajlar = []
+    monkeypatch.setattr(vds_bot, "send", lambda chat_id, text, **k: mesajlar.append(str(text)))
+    monkeypatch.setattr(vds_bot, "video_indir",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("Bad Request: file is too big")))
+    vds_bot.job_calistir(_video_isi())
+    assert any("20 MB" in m for m in mesajlar), mesajlar
+
+
+# --- data/ temizliği: yalnızca botun kendi indirdiği dosyalar --------------
+
+def test_ilgisiz_sayisal_onekli_dosyalar_silinmez(monkeypatch, tmp_path):
+    bot_dosyasi = tmp_path / "77_video.mp4"
+    bot_dosyasi.write_bytes(b"x")
+    rapor = tmp_path / "2024_rapor.json"
+    rapor.write_bytes(b"{}")
+    notlar = tmp_path / "123_notlar.txt"
+    notlar.write_bytes(b"n")
+    for dosya in (bot_dosyasi, rapor, notlar):
+        _yaslandir(dosya, vds_bot.ORIJINAL_TTL_SECONDS * 2)
+    monkeypatch.setattr(vds_bot, "DATA_DIR", tmp_path)
+    silinen = vds_bot._eski_orijinal_videolari_temizle()
+    assert silinen == [bot_dosyasi.name]
+    assert not bot_dosyasi.exists()
+    assert rapor.exists() and notlar.exists(), "ilgisiz dosyalar korunmalı"
+
+
+# --- Süreç grubu: SIGTERM'i yok sayan çocuk ---------------------------------
+
+def test_timeout_sigtermi_yoksayan_cocugu_da_oldurur(tmp_path):
+    """Lider SIGTERM ile çıksa bile gruptaki SIGTERM'i yok sayan çocuk ölmeli."""
+    cocuk_pid_dosyasi = tmp_path / "cocuk.pid"
+    lider = tmp_path / "lider.py"
+    lider.write_text(
+        "import os, subprocess, sys, time\n"
+        "cocuk = subprocess.Popen([sys.executable, '-c',\n"
+        "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)'])\n"
+        "open(os.environ['COCUK_PID'], 'w').write(str(cocuk.pid))\n"
+        "time.sleep(600)\n"
+    )
+    proc = subprocess.Popen([sys.executable, str(lider)], start_new_session=True,
+                            env={**os.environ, "COCUK_PID": str(cocuk_pid_dosyasi)})
+    try:
+        for _ in range(100):
+            if cocuk_pid_dosyasi.exists() and cocuk_pid_dosyasi.read_text().strip():
+                break
+            time.sleep(0.05)
+        cocuk_pid = int(cocuk_pid_dosyasi.read_text())
+        assert vds_bot._pid_yasiyor(cocuk_pid), "test kurgusu: çocuk yaşıyor olmalı"
+        vds_bot._surec_grubunu_sonlandir(proc, bekleme=3)
+        assert _bekle_olum(cocuk_pid), "SIGTERM'i yok sayan çocuk SIGKILL ile ölmeli"
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass

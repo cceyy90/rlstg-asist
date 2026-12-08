@@ -136,6 +136,50 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(media.TELEGRAM_VIDEO_MAX_BYTES, 45*1024*1024)
 
 
+class FallbackHedefTests(unittest.TestCase):
+    """413 fallback keyfî 38 MB'a değil, yapılandırılmış limite sıkıştırmalı."""
+
+    def test_413_fallback_yapilandirilmis_limiti_kullanir(self):
+        from telegram import telegram_pipeline_worker as w
+        yakalanan = {}
+        with tempfile.TemporaryDirectory() as d:
+            asil = Path(d) / "final.mp4"
+            asil.write_bytes(b"0" * 1024)
+            kucuk = Path(d) / "kucuk.mp4"
+            kucuk.write_bytes(b"0" * 512)
+
+            def sahte_sigdir(yol, log, limit_mb=None):
+                yakalanan["limit"] = limit_mb
+                return str(kucuk)
+
+            gonderimler = []
+
+            def sahte_send(yol, caption):
+                gonderimler.append(str(yol))
+                if len(gonderimler) == 1:
+                    raise RuntimeError("sendVideo: 413 Request Entity Too Large")
+                return {"ok": True}
+
+            ortam = {k: v for k, v in os.environ.items() if k != "TELEGRAM_VIDEO_MAX_MB"}
+            with patch.dict(os.environ, ortam, clear=True), \
+                 patch.object(w, "send_video", side_effect=sahte_send), \
+                 patch.object(w, "telegram_limitine_sigdir", side_effect=sahte_sigdir):
+                w._send_video_with_fallback(str(asil), "başlık", lambda m: None, [])
+
+        self.assertEqual(45.0, yakalanan["limit"], "fallback 45 MB (yapılandırılmış) olmalı, 38 değil")
+        self.assertLess(yakalanan["limit"], 50.0, "resmî sendVideo 50 MB sınırının altında kalmalı")
+        self.assertEqual(2, len(gonderimler), "413 sonrası yeniden gönderilmeli")
+
+    def test_gelen_ve_giden_limitleri_ayri_sabitler(self):
+        from telegram import vds_bot
+        from telegram.telegram_pipeline_worker import _telegram_video_limit_mb
+        # Gelen (hosted getFile) 20 MB; giden 45 MB ve resmî 50 MB'ın altında.
+        self.assertEqual(20, vds_bot.TELEGRAM_INDIRME_MAKS_MB)
+        self.assertEqual(20 * 1024 * 1024, vds_bot.TELEGRAM_INDIRME_MAKS_BAYT)
+        self.assertLessEqual(_telegram_video_limit_mb(), 50.0)
+        self.assertGreater(_telegram_video_limit_mb(), 20)
+
+
 class WorkerEntegrasyonTests(unittest.TestCase):
     def test_worker_import(self):
         # worker helper'ları import edilebilir olmalı
