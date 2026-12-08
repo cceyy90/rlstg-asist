@@ -40,7 +40,7 @@ from core.otv_kilidi import (
     vergi_kilidi_talimati,
     vergi_kilidini_uygula,
 )
-from core.config import KAPAK_AKTIF, KELIME_HIZI_ORANI, PIPELINE_ADIMLARI
+from core.config import ALTYAZI_AKTIF, KAPAK_AKTIF, KELIME_HIZI_ORANI, PIPELINE_ADIMLARI
 from core.schemas import (
     VIDEO_ANALYSIS_SCHEMA, FACT_LOCK_SCHEMA, EDITORIAL_SCHEMA,
     CAPTION_SCHEMA, THREADS_SCHEMA, QA_SCHEMA,
@@ -56,7 +56,8 @@ from core.media import (
     medya_raporu, video_suresini_al,
 )
 from core.kapak import kapak_hazirla
-from core.dikey import HEDEF_H, HEDEF_W, dikey_filtresi
+from core.dikey import HEDEF_H, HEDEF_W, dikey_filtresi, gorunen_boyut
+from core.altyazi import altyazi_filtresi, altyazi_hazirla
 from core.kapak_baslik import basliklari_sirala, kapak_basligini_sec
 from core.narration_mode import anlatim_modu_karar_ver
 from core.social_fallbacks import (
@@ -1458,10 +1459,40 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
         # sıkıştırırdı; kapaksız render kompozisyonu bozmaz.
         log_ekle(f"⚠️ Kapak karesi {kapak.get('genislik')}x{kapak.get('yukseklik')}; dikey kompozisyonla uyuşmuyor, kapaksız render edilecek.")
         kapak = None
+    # Altyazı: nihai WAV'dan ölçülen zamanlarla; hazırlanamazsa (libass yok, zamanlama
+    # güvenilmez, hata) altyazısız devam edilir. Geçici .ass dosyası kapak klasöründe
+    # tutulur ve render sonunda temizlenir.
+    altyazi, altyazi_klasoru = None, None
+    if ALTYAZI_AKTIF:
+        altyazi_klasoru = tempfile.mkdtemp(prefix='altyazi_')
+        try:
+            if dikey_filtre:
+                boyut = (HEDEF_W, HEDEF_H)
+            elif kapak:
+                boyut = (int(kapak['genislik']), int(kapak['yukseklik']))
+            else:
+                boyut = gorunen_boyut(temp_input_video)
+            if boyut:
+                altyazi = _run_timed(
+                    log_ekle, "Altyazı zamanlama + ASS",
+                    lambda: altyazi_hazirla((duo_script or {}).get('segments') or [], ses_dosyasi, boyut[0], boyut[1], log_ekle, altyazi_klasoru, duo=(ses_modu == 'DUO')),
+                )
+            else:
+                log_ekle('⚠️ Altyazı atlandı: görüntü boyutu okunamadı.')
+        except Exception as exc:
+            log_ekle(f"⚠️ Altyazı hazırlanamadı; altyazısız devam ediliyor: {type(exc).__name__}: {str(exc)[:160]}")
+    altyazi_filtre = altyazi_filtresi(altyazi) if altyazi else None
     render_ok = ses_basarili and _run_timed(
-        log_ekle, "FFmpeg video + TTS render" + (" (kapaklı)" if kapak else ""),
-        lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, kapak=kapak, dikey_filtre=dikey_filtre),
+        log_ekle, "FFmpeg video + TTS render" + (" (kapaklı)" if kapak else "") + (" (altyazılı)" if altyazi_filtre else ""),
+        lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, kapak=kapak, dikey_filtre=dikey_filtre, altyazi_filtre=altyazi_filtre),
     )
+    if not render_ok and altyazi_filtre:
+        log_ekle("⚠️ Altyazılı render başarısız; altyazısız render deneniyor.")
+        altyazi_filtre = None
+        render_ok = _run_timed(
+            log_ekle, "FFmpeg video + TTS render (altyazısız yedek)",
+            lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, kapak=kapak, dikey_filtre=dikey_filtre),
+        )
     if not render_ok and kapak:
         log_ekle("⚠️ Kapaklı render başarısız; kapaksız render deneniyor.")
         kapak = None
@@ -1469,6 +1500,8 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
             log_ekle, "FFmpeg video + TTS render (kapaksız yedek)",
             lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, dikey_filtre=dikey_filtre),
         )
+    if altyazi_klasoru:
+        shutil.rmtree(altyazi_klasoru, ignore_errors=True)
     if kapak_klasoru:
         shutil.rmtree(kapak_klasoru, ignore_errors=True)
     final = output if render_ok and os.path.exists(output) else ''

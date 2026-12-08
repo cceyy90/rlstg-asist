@@ -225,6 +225,10 @@ Akış (video modu, render adımının içinde; hiçbir adım üretimi bloke etm
 5. **Telegram:** yalnız kapaklı video (açıklamasız) → ayrı açıklama+hashtag mesajı → ayrı Threads mesajı.
    Rapor: seçilen başlık ve kapak karesi saniyesi.
 
+## 3d. Altyazı (`core/altyazi.py`)
+
+Render öncesi, nihai TTS WAV'ından ölçülen zamanlarla ASS altyazı üretilir ve ffmpeg `subtitles` (libass) filtresiyle zincirin SONUNA eklenir (dikey kompozisyon/kapak sonrası). Metin = TTS'e giden segmentler (kelime kaybı yok). Zaman: `silencedetect` ile konuşma/sessizlik ölçülür, kelimeler okunuş uzunluğuyla orantılı dağıtılır, cümle/konuşmacı sınırları ölçülen duraklara çapalanır. Güvenilirlik kapısı (çapa oranı ≥%50, hız tutarlılığı) geçilemezse veya libass/font yoksa altyazı ÜRETİLMEZ; render altyazısız sürer. DUO'da konuşmacı rengi: female pembe, male mavi; SOLO beyaz. `ALTYAZI_AKTIF=0` kapatır. SES_HIZ_CARPANI / senkron mantığına dokunmaz.
+
 ## 4. Ses modu sözleşmesi
 
 **Karar hiyerarşisi (üst→alt):**

@@ -180,3 +180,6 @@ ISTEGE_BAGLI_ASIRI_YUK_ATLA = _env_bool("ISTEGE_BAGLI_ASIRI_YUK_ATLA", False)
 # Kapak sekansı (kapak başlığı + kare seçimi + videoya ekleme). KAPAK_AKTIF=0 ile
 # tek komutla eski davranışa (kapaksız render) dönülür.
 KAPAK_AKTIF = _env_bool("KAPAK_AKTIF", True)
+
+# Zamanlanmış altyazı (core.altyazi). ALTYAZI_AKTIF=0 ile tek komutla kapatılır.
+ALTYAZI_AKTIF = _env_bool("ALTYAZI_AKTIF", True)
