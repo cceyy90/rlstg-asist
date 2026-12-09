@@ -6,6 +6,8 @@ Kapsam (PR incelemesi bulguları):
   * Bulgu #2 — olaylar asla çakışmaz (özellik testi, fuzz).
   * Bulgu #6 — render'da pencere içi görünürlük, sonunda gizlenme,
     DUO konuşmacı renkleri ve altyazısız/kapaklı/dikey/SOLO yolları doğrulanır.
+  * 654e23e — Python tepe ölçümü (dBFS), tek FFmpeg analiz geçişi,
+    volumedetect fallback ve pipeline'da istisnada ASS klasör temizliği.
 
 Zamanlama toleransları ölçülebilir: sentetik fikstürde çapalar tam durak
 konumunda olduğundan ortalama hata 0ms'dir; testler 50ms ortalama / 100ms
@@ -20,6 +22,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("GEMINI_API_KEY", "test-only")
@@ -158,6 +161,83 @@ class ZamanlamaTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             yol, _, segs = _sentetik(d, CUMLELER[:1], [0.0])
             self.assertIsNone(altyazi.kelime_zamanlari(segs, yol))
+
+
+class TepeVeTekGecisTests(unittest.TestCase):
+    """654e23e regresyonu: tepe ölçümü (dBFS), tek FFmpeg geçişi, fallback."""
+
+    def test_wav_tepe_db_sessiz_ve_genliklerde_dogrudur(self):
+        with tempfile.TemporaryDirectory() as d:
+            sessiz = Path(d) / "sessiz.wav"
+            _wav(sessiz, [(0.3, False)])
+            self.assertAlmostEqual(altyazi._wav_tepe_db(str(sessiz)), -91.0, places=2,
+                                   msg="dijital sessizlik volumedetect tabanıyla aynı")
+            for tepe in (32767, 16384, 4096, 1000):
+                yol = Path(d) / f"g{tepe}.wav"
+                kare = bytearray()
+                for i in range(200):
+                    kare += (tepe if i % 2 == 0 else -tepe).to_bytes(2, "little", signed=True)
+                with wave.open(str(yol), "wb") as w:
+                    w.setnchannels(1); w.setsampwidth(2); w.setframerate(RATE)
+                    w.writeframes(bytes(kare))
+                beklenen = 20.0 * math.log10(tepe / 32768.0)
+                self.assertAlmostEqual(altyazi._wav_tepe_db(str(yol)), beklenen,
+                                       places=6, msg=f"PCM16 tepe={tepe}")
+            # S16 dışı biçim ölçülemez → None (volumedetect fallback tetiklenir).
+            yari = Path(d) / "yari.wav"
+            with wave.open(str(yari), "wb") as w:
+                w.setnchannels(1); w.setsampwidth(1); w.setframerate(RATE)
+                w.writeframes(bytes(100))
+            self.assertIsNone(altyazi._wav_tepe_db(str(yari)))
+
+    def test_konusma_araliklari_normal_wavda_tek_gecis_yapar(self):
+        with tempfile.TemporaryDirectory() as d:
+            yol = Path(d) / "n.wav"
+            _wav(yol, [(1.0, True), (0.4, False), (1.0, True)])
+            cagirilan = []
+            orijinal = altyazi._ffmpeg_stderr
+
+            def kayit(args, *a, **k):
+                cagirilan.append(" ".join(str(x) for x in args))
+                return orijinal(args, *a, **k)
+
+            with patch.object(altyazi, "_ffmpeg_stderr", side_effect=kayit):
+                kon, ses = altyazi.konusma_araliklari(str(yol), 2.4)
+            self.assertTrue(kon, "konuşma aralıkları ölçülmeli")
+            self.assertTrue(ses, "0.4s durak sessizlik olarak bulunmalı")
+            self.assertEqual(1, len(cagirilan),
+                             f"tek FFmpeg analiz süreci beklenir: {cagirilan}")
+            self.assertIn("silencedetect", cagirilan[0])
+            self.assertFalse(any("volumedetect" in c for c in cagirilan),
+                             "PCM16 WAV'da volumedetect çağrılmamalı")
+
+    def test_wav_okunamazsa_volumedetect_fallback_korunur(self):
+        with tempfile.TemporaryDirectory() as d:
+            bozuk = Path(d) / "bozuk.wav"
+            bozuk.write_bytes(b"bu bir ses dosyasi degil")
+            self.assertIsNone(altyazi._wav_tepe_db(str(bozuk)))
+            # Eski davranış: volumedetect tepe -12.0 dB → eşik = -46.0 dB.
+            ciktilar = {"volumedetect": "max_volume: -12.0 dB\n",
+                        "silencedetect": "silence_start: 0.05\nsilence_end: 0.5\n"}
+            cagirilan = []
+
+            def kayit(args, *a, **k):
+                metin = " ".join(str(x) for x in args)
+                cagirilan.append(metin)
+                for ad, cikti in ciktilar.items():
+                    if ad in metin:
+                        return cikti
+                return ""
+
+            with patch.object(altyazi, "_ffmpeg_stderr", side_effect=kayit):
+                kon, ses = altyazi.konusma_araliklari(str(bozuk), 2.0)
+            self.assertEqual(2, len(cagirilan), f"volumedetect+silencedetect: {cagirilan}")
+            self.assertIn("volumedetect", cagirilan[0])
+            self.assertIn("silencedetect", cagirilan[1])
+            self.assertIn("noise=-46.0dB", cagirilan[1],
+                          "eski eşik formülü korunmalı: max(-55, min(-30, tepe-34))")
+            self.assertEqual([(0.05, 0.5)], ses)
+            self.assertTrue(kon)
 
 
 class BolmeVeAssTests(unittest.TestCase):

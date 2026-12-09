@@ -244,6 +244,46 @@ class PipelineBaglantiTests(unittest.TestCase):
         self.assertIsNone(yakalanan["render"]["kw"].get("dikey_filtre"))
         self.assertIsNone(yakalanan["kapak"]["kare_filtre"])
 
+    def test_altyazi_klasoru_istisnada_temizlenir(self):
+        """654e23e: render istisnasında altyazı klasörü finally ile silinir."""
+        from core import pipeline as pl
+        oncesi = {str(p) for p in Path(tempfile.gettempdir()).glob("altyazi_*")}
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            wav = d / "tts.wav"
+            wav.write_bytes(b"RIFF" + b"0" * 200)
+            orijinal = str(d / "giris.mp4")
+            qa_donus = ({}, "m", {}, {}, True, None, "DUO", str(wav), {}, {},
+                        {"overall": "PASS"}, 0, "m", "m", True)
+            with patch.object(pl, "_resolve_video_duration_strict", return_value=30.0), \
+                 patch.object(pl, "_forensic_analiz_calistir",
+                              side_effect=lambda *a, **k: ({}, "m")), \
+                 patch.object(pl, "_research_calistir", return_value=({}, "m")), \
+                 patch.object(pl, "_editorial_calistir", return_value=({}, "m")), \
+                 patch.object(pl, "_anlatim_modu_arka_planda", return_value=_SahteMod()), \
+                 patch.object(pl, "_qa_regeneration_loop", return_value=qa_donus), \
+                 patch.object(pl, "_kapak_basligini_sec_ve_uygula",
+                              side_effect=lambda *a, **k: {}), \
+                 patch.object(pl, "KAPAK_AKTIF", False), \
+                 patch.object(pl, "video_ve_sesi_birlestir",
+                              side_effect=RuntimeError("beklenmeyen render hatası")), \
+                 patch.object(pl.tempfile, "mkdtemp", wraps=tempfile.mkdtemp) as mk:
+                with self.assertRaises(RuntimeError):
+                    pl.pipeline_calistir(
+                        router=object(), video_bytes=b"ANALIZ", mime_type="video/mp4",
+                        temp_input_video=orijinal, video_analiz_notlari="",
+                        metin_uretim_notlari="", sure_saniye=30, icerik_tonu="dengeli",
+                        secilen_ses_ingilizce="Autonoe", log_ekle=lambda m: None,
+                        dikey_kompozisyon=True,
+                    )
+            acilan = [c for c in mk.call_args_list
+                      if (c.kwargs.get("prefix") or "") == "altyazi_"]
+            self.assertEqual(1, len(acilan),
+                             "istisnadan önce altyazı klasörü açılmalı")
+        kalan = {str(p) for p in Path(tempfile.gettempdir()).glob("altyazi_*")} - oncesi
+        self.assertEqual(set(), kalan,
+                         "istisnada altyazı geçici klasörü kalmamalı")
+
 
 class GeminiKaynakYoluTests(unittest.TestCase):
     """Analiz kaynağının disk yolu pipeline'a geçiyor mu (Files API için)?"""
