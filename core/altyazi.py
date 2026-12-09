@@ -313,8 +313,11 @@ def _interp(dugumler, w):
     return dugumler[-1][1]
 
 
-def kelime_zamanlari(segments, ses_yolu, log=None):
-    """Kelime başına {t, k, bas, bit} listesi; güvenilir zamanlama yoksa None."""
+def _kelime_ve_sure(segments, ses_yolu, log=None, sure=None):
+    """(kelime listesi, toplam süre); güvenilir zamanlama yoksa (None, None).
+
+    `sure` verilirse ffprobe tekrarlanmaz; altyazi_hazirla tek ölçümü paylaşır.
+    """
     def _log(m):
         if callable(log):
             log(m)
@@ -322,19 +325,20 @@ def kelime_zamanlari(segments, ses_yolu, log=None):
     kelimeler = _kelimeleri_cikar(segments)
     if len(kelimeler) < 2:
         _log("ℹ️ Altyazı atlandı: seslendirmede yeterli kelime yok.")
-        return None
-    sure = float(_ffprobe_bilgi_al(str(ses_yolu)).get("duration") or 0.0)
+        return None, None
+    if sure is None:
+        sure = float(_ffprobe_bilgi_al(str(ses_yolu)).get("duration") or 0.0)
     konusma, sessizlik = konusma_araliklari(ses_yolu, sure)
     if not konusma:
         _log("⚠️ Altyazı atlandı: ses dosyasında konuşma aralığı ölçülemedi.")
-        return None
+        return None, None
     eksen = _Eksen(konusma)
     if eksen.toplam < 0.5:
         _log("⚠️ Altyazı atlandı: ölçülen konuşma süresi çok kısa.")
-        return None
+        return None, None
     if konusma[0][0] > 3.0 or sure - konusma[-1][1] > 3.0:
         _log("⚠️ Altyazı atlandı: konuşma başı/sonu beklenenden çok uzakta (ses metinle uyuşmuyor olabilir).")
-        return None
+        return None, None
 
     wkum, toplam_w = [], 0.0
     for k in kelimeler:
@@ -343,7 +347,7 @@ def kelime_zamanlari(segments, ses_yolu, log=None):
     hiz_genel = toplam_w / eksen.toplam
     if not (GLOBAL_HIZ_ARALIK[0] <= hiz_genel <= GLOBAL_HIZ_ARALIK[1]):
         _log(f"⚠️ Altyazı atlandı: konuşma hızı ({hiz_genel:.1f} ağırlık/sn) makul aralık dışında; metin-ses uyuşmuyor olabilir.")
-        return None
+        return None, None
 
     sinirlar = [i for i, k in enumerate(kelimeler) if k["sinir"]]     # sınır kelimenin SONUNDA
     sinir_w = [wkum[i] for i in sinirlar]
@@ -354,7 +358,7 @@ def kelime_zamanlari(segments, ses_yolu, log=None):
     # Tek/sıfır cümle sınırında doğrulanabilir çapa yoktur; tahmin üretilmez.
     if len(sinirlar) < MIN_CAPA_SINIRI:
         _log(f"ℹ️ Altyazı atlandı: doğrulanabilir cümle sınırı yok ({len(sinirlar)} sınır); tahmini zamanlama kullanılmaz.")
-        return None
+        return None, None
 
     def _gecis(cmin):
         # İç boşluklar (baştaki/sondaki sessizlik hariç) ve konuşma-zamanı konumları.
@@ -374,13 +378,13 @@ def kelime_zamanlari(segments, ses_yolu, log=None):
     kullanilabilir = [g for g in gecisler if g[0] is not None]
     if not kullanilabilir:
         _log("⚠️ Altyazı atlandı: son bölümün konuşma hızı tutarsız (ses metinle uyuşmuyor olabilir).")
-        return None
+        return None, None
     eslesme, bosluklar, bosluk_u, esik = max(kullanilabilir, key=lambda g: (len(g[0]), g[3]))
 
     if len(eslesme) / len(sinirlar) < CAPA_ORANI_MIN:
         _log(f"⚠️ Altyazı atlandı: cümle sınırlarının yalnız {len(eslesme)}/{len(sinirlar)}'i sesteki "
              f"duraklarla doğrulanabildi (tahmini zamanlama kullanılmaz).")
-        return None
+        return None, None
 
     dugum = [(0.0, 0.0)] + [(sinir_w[k], bosluk_u[j]) for k, j in eslesme] + [(toplam_w, eksen.toplam)]
     sonuc, onceki_w = [], 0.0
@@ -392,8 +396,13 @@ def kelime_zamanlari(segments, ses_yolu, log=None):
     esik_not = f" | eşik {esik:.2f}s" if esik != CAPA_MIN_BOSLUK else ""
     _log(f"🔤 Altyazı zamanlaması: {len(sonuc)} kelime | konuşma {eksen.toplam:.1f}s/{sure:.1f}s | "
          f"cümle çapası {len(eslesme)}/{len(sinirlar)} | {len(bosluklar)} duraklama{esik_not}")
-    return sonuc
+    return sonuc, sure
 
+
+def kelime_zamanlari(segments, ses_yolu, log=None):
+    """Kelime başına {t, k, bas, bit} listesi; güvenilir zamanlama yoksa None."""
+    kelimeler, _ = _kelime_ve_sure(segments, ses_yolu, log)
+    return kelimeler
 
 # --- Bölme + ASS ------------------------------------------------------------
 
@@ -538,10 +547,9 @@ def altyazi_hazirla(segments, ses_yolu, genislik, yukseklik, log, klasor, duo=Fa
         if not altyazi_destekleniyor_mu():
             log("⚠️ Altyazı atlandı: ffmpeg build'inde libass (subtitles filtresi) veya font dosyası yok.")
             return None
-        kelimeler = kelime_zamanlari(segments, ses_yolu, log)
+        kelimeler, sure = _kelime_ve_sure(segments, ses_yolu, log)
         if not kelimeler:
             return None
-        sure = float(_ffprobe_bilgi_al(str(ses_yolu)).get("duration") or 0.0)
         olaylar = altyazi_olaylari(kelimeler, genislik, yukseklik, sure)
         if not olaylar:
             return None
