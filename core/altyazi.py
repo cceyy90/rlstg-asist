@@ -16,8 +16,12 @@ t=0'da başlar ve atempo WAV'a zaten uygulanmıştır.
 Altyazı render'ı ffmpeg `subtitles` (libass) filtresiyle yapılır; ffmpeg
 build'inde yoksa altyazı atlanır, üretim durmaz.
 """
+import math
 import re
 import subprocess
+import warnings
+import wave
+from array import array
 from pathlib import Path
 
 from core.media import FFMPEG_BIN, _ffprobe_bilgi_al
@@ -143,15 +147,47 @@ def _ffmpeg_stderr(args, zaman_asimi=60):
     return r.stderr or ""
 
 
+def _wav_tepe_db(ses_yolu):
+    """WAV PCM tepe seviyesi (dBFS); volumedetect ile aynı sonuç, yoksa None.
+
+    `wave` + `audioop` (stdlib) tek geçişte ölçer; `audioop` bulunamazsa (Python
+    >= 3.13) saf Python'a düşer. Ölçüm yapılamazsa volumedetect'e düşülür.
+    """
+    try:
+        with wave.open(str(ses_yolu), "rb") as w:
+            if w.getsampwidth() != 2:
+                return None
+            kareler = w.readframes(w.getnframes())
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                import audioop
+            tepe = audioop.max(kareler, 2)
+        except (ImportError, OSError):
+            ornek = array("h")
+            ornek.frombytes(kareler)
+            tepe = max(max(ornek), -min(ornek))
+        if tepe <= 0:
+            return -91.0  # dijital sessizlik: volumedetect ile aynı taban
+        return 20.0 * math.log10(tepe / 32768.0)
+    except Exception:
+        return None
+
+
 def konusma_araliklari(ses_yolu, sure=None):
     """(konuşma aralıkları, sessizlik aralıkları) — saniye cinsinden, WAV'dan ölçülür."""
     if sure is None:
         sure = float(_ffprobe_bilgi_al(str(ses_yolu)).get("duration") or 0.0)
     if sure <= 0:
         return [], []
-    cikti = _ffmpeg_stderr(["-i", str(ses_yolu), "-af", "volumedetect", "-f", "null", "-"])
-    m = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", cikti)
-    tepe = float(m.group(1)) if m else -3.0
+    # Tepe seviye Python'da ölçülür (üretim WAV'ları s16 mono): eşik formülü,
+    # eşik değeri ve silencedetect davranışı değişmez; FFmpeg süreci 2→1 iner.
+    tepe = _wav_tepe_db(ses_yolu)
+    if tepe is None:
+        # WAV olarak okunamadı (farklı kapsayıcı/biçim): volumedetect'e düş.
+        cikti = _ffmpeg_stderr(["-i", str(ses_yolu), "-af", "volumedetect", "-f", "null", "-"])
+        m = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", cikti)
+        tepe = float(m.group(1)) if m else -3.0
     esik = max(-55.0, min(-30.0, tepe - 34.0))
     cikti = _ffmpeg_stderr(["-i", str(ses_yolu), "-af", f"silencedetect=noise={esik:.1f}dB:d={SESSIZLIK_MIN}", "-f", "null", "-"])
     sessizlik, basla = [], None
