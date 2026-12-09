@@ -211,7 +211,7 @@ def medya_raporu(dosya_yolu: str, etiket: str, log_ekle) -> dict:
 def video_suresini_al(video_yolu: str) -> float:
     return float(_ffprobe_bilgi_al(video_yolu).get("duration",0.0))
 
-def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log_ekle, kapak=None, dikey_filtre=None) -> bool:
+def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log_ekle, kapak=None, dikey_filtre=None, altyazi_filtre=None) -> bool:
     if not ses_yolu or not os.path.exists(ses_yolu): return False
     input_bilgi = medya_raporu(video_yolu, "INPUT", log_ekle)
     ses_raporu = medya_raporu(ses_yolu, f"TTS {SES_HIZ_CARPANI:.2f}x SONRASI", log_ekle)
@@ -276,10 +276,16 @@ def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log
 
     output_fps = input_bilgi.get("fps") or 30.0
     if kapak:
-        komut = _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps, kapak)
+        komut = _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps, kapak, altyazi_filtre=altyazi_filtre)
         log_ekle(f"🎬 Kapak sekansı: {KAPAK_DONUK_SANIYE:.1f}s donuk kapak → {KAPAK_GECIS_SANIYE:.1f}s '{KAPAK_GECIS_EFEKTI}' geçişi → video; başlık {KAPAK_YAZI_SANIYE:.1f}s'ye kadar ekranda.")
     else:
+        if altyazi_filtre:
+            # Altyazı zamanları nihai çıktı zaman çizelgesindedir (ses t=0'da başlar);
+            # filtre hız/dikey kompozisyondan SONRA, zincirin sonunda uygulanır.
+            video_filtresi = f"{video_filtresi},{altyazi_filtre}"
         komut = _senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps)
+    if altyazi_filtre:
+        log_ekle("🔤 Altyazı filtresi render'a eklendi.")
     render_baslangic = time.perf_counter()
     try:
         r = subprocess.run(komut, capture_output=True, text=True, timeout=FFMPEG_TIMEOUT)
@@ -441,7 +447,7 @@ def _senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure
     return [FFMPEG_BIN, "-y", "-i", video_yolu, "-i", ses_yolu, "-filter:v", video_filtresi, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", VIDEO_PRESET, "-crf", str(VIDEO_CRF), "-pix_fmt", "yuv420p", "-r", f"{output_fps:.6f}", "-af", "apad", "-c:a", "aac", "-ar", str(FINAL_AUDIO_SAMPLE_RATE), "-ac", str(SES_KANAL), "-b:a", FINAL_AUDIO_BITRATE, "-t", f"{hedef_sure:.6f}", cikti_yolu]
 
 
-def _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps, kapak):
+def _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps, kapak, altyazi_filtre=None):
     """Kapaklı render komutu.
 
     Girdiler: 0=video, 1=ses, 2=kapak JPG (donuk), 3=şeffaf başlık katmanı (PNG).
@@ -458,7 +464,8 @@ def _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, he
         f"[3:v]format=rgba,fade=t=out:st={KAPAK_YAZI_SANIYE:.3f}:d={KAPAK_YAZI_SOLMA_SANIYE:.3f}:alpha=1[ov];"
         f"[vb][ov]overlay=0:0:eof_action=pass,format=yuv420p,setpts=PTS-STARTPTS,fps={fps},settb=AVTB[vt];"
         f"[2:v]scale={w}:{h},setsar=1,fps={fps},format=yuv420p,settb=AVTB[st];"
-        f"[st][vt]xfade=transition={KAPAK_GECIS_EFEKTI}:duration={KAPAK_GECIS_SANIYE:.3f}:offset={KAPAK_DONUK_SANIYE:.3f}[vout]"
+        f"[st][vt]xfade=transition={KAPAK_GECIS_EFEKTI}:duration={KAPAK_GECIS_SANIYE:.3f}:offset={KAPAK_DONUK_SANIYE:.3f}"
+        + (f"[vxf];[vxf]{altyazi_filtre}[vout]" if altyazi_filtre else "[vout]")
     )
     return [
         FFMPEG_BIN, "-y",
