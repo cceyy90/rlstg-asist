@@ -42,9 +42,11 @@ TUTMA = 0.12                # son kelimeden sonra ekranda kalma
 
 # Sessizlik analizi
 SESSIZLIK_MIN = 0.10        # konuşma/sessizlik ayrımı
-CAPA_MIN_BOSLUK = 0.18      # cümle sınırına çapa olabilecek en kısa sessizlik
+CAPA_MIN_BOSLUK = 0.18      # cümle sınırına çapa olabilecek en kısa sessizlik (varsayılan eşik)
+CAPA_MIN_BOSLUK_ESNEK = 0.12  # kısa duraklı sesler (hızlı konuşma/DUO) için ikinci eşik
 # Güvenilirlik kapısı
 CAPA_ORANI_MIN = 0.5
+MIN_CAPA_SINIRI = 1         # 0 sınırlı (tek cümle) oturumda zamanlama doğrulanamaz
 HIZ_ORAN_ARALIK = (0.4, 2.5)
 GLOBAL_HIZ_ARALIK = (6.0, 80.0)
 
@@ -251,6 +253,58 @@ def _capa_esle(sinirlar_u, bosluk_u, tol=1.5, atla_sinir=1.0, atla_bosluk=0.05):
     return sorted(eslesme)
 
 
+def _eslesmeyi_bul(sinir_u, bosluk_u, sinir_w, toplam_w, toplam_u, hiz_genel):
+    """İlk DP + ikinci geçiş + parça hız tutarlılığı (PR ile aynı sıra/sınır).
+
+    Çapa üretilemiyorsa []; hız tutarlılığı reddediyorsa None döner.
+    """
+    if not sinir_u or not bosluk_u:
+        return []
+    eslesme = _capa_esle(sinir_u, bosluk_u)
+    # İkinci geçiş: çapalarla düzeltilmiş tahminle eşleşmeyenleri yeniden dene.
+    for _ in range(2):
+        dugum = sorted({(0.0, 0.0), (toplam_w, toplam_u), *[(sinir_w[k], bosluk_u[j]) for k, j in eslesme]})
+        kullanilan_k = {k for k, _ in eslesme}
+        kullanilan_j = {j for _, j in eslesme}
+        yeni = list(eslesme)
+        for k in range(len(sinir_w)):
+            if k in kullanilan_k:
+                continue
+            tahmin = _interp(dugum, sinir_w[k])
+            sol = max([j for kk, j in yeni if kk < k], default=-1)
+            sag = min([j for kk, j in yeni if kk > k], default=len(bosluk_u))
+            adaylar = [j for j in range(sol + 1, sag) if j not in kullanilan_j and abs(bosluk_u[j] - tahmin) <= 0.6]
+            if adaylar:
+                j = min(adaylar, key=lambda x: abs(bosluk_u[x] - tahmin))
+                yeni.append((k, j))
+                kullanilan_k.add(k)
+                kullanilan_j.add(j)
+        if len(yeni) == len(eslesme):
+            break
+        eslesme = sorted(yeni)
+    # Parça hız tutarlılığı: tutarsız çapa düşürülür; son bölüm tutarsızsa reddet.
+    for _ in range(len(eslesme) + 1):
+        dugum = [(0.0, 0.0)] + [(sinir_w[k], bosluk_u[j]) for k, j in eslesme] + [(toplam_w, toplam_u)]
+        kotu = None
+        for idx in range(1, len(dugum)):
+            dw, du = dugum[idx][0] - dugum[idx - 1][0], dugum[idx][1] - dugum[idx - 1][1]
+            if dw < 20:
+                continue
+            oran = (dw / du) / hiz_genel if du > 0.05 else 99.0
+            if not (HIZ_ORAN_ARALIK[0] <= oran <= HIZ_ORAN_ARALIK[1]):
+                kotu = idx - 1
+                break
+        if kotu is None:
+            break
+        if 0 <= kotu < len(eslesme):
+            eslesme.pop(kotu)
+        else:
+            return None
+    else:
+        return None
+    return eslesme
+
+
 def _interp(dugumler, w):
     """(W, u) düğümleri arasında doğrusal u(W)."""
     for (w0, u0), (w1, u1) in zip(dugumler, dugumler[1:]):
@@ -293,66 +347,39 @@ def kelime_zamanlari(segments, ses_yolu, log=None):
 
     sinirlar = [i for i, k in enumerate(kelimeler) if k["sinir"]]     # sınır kelimenin SONUNDA
     sinir_w = [wkum[i] for i in sinirlar]
-    # İç boşluklar (baştaki/sondaki sessizlik hariç) ve konuşma-zamanındaki konumları.
-    ilk, son = konusma[0][0], konusma[-1][1]
-    bosluklar = []
-    for s, e in sessizlik:
-        if s > ilk + 1e-6 and e < son - 1e-6 and (e - s) >= CAPA_MIN_BOSLUK:
-            bosluklar.append((s, e))
-    # Boşluğun konuşma-zamanı konumu: ondan önceki toplam konuşma süresi.
-    bosluk_u = []
-    for s, _e in bosluklar:
-        u = sum(min(e2, s) - s2 for s2, e2 in konusma if s2 < s)
-        bosluk_u.append(u)
-
     sinir_u = [eksen.toplam * w / toplam_w for w in sinir_w]
-    eslesme = _capa_esle(sinir_u, bosluk_u) if sinirlar and bosluklar else []
-    # İkinci geçiş: çapalarla düzeltilmiş tahminle eşleşmeyenleri yeniden dene.
-    for _ in range(2):
-        dugum = sorted({(0.0, 0.0), (toplam_w, eksen.toplam), *[(sinir_w[k], bosluk_u[j]) for k, j in eslesme]})
-        kullanilan_k = {k for k, _ in eslesme}
-        kullanilan_j = {j for _, j in eslesme}
-        yeni = list(eslesme)
-        for k in range(len(sinirlar)):
-            if k in kullanilan_k:
-                continue
-            tahmin = _interp(dugum, sinir_w[k])
-            sol = max([j for kk, j in yeni if kk < k], default=-1)
-            sag = min([j for kk, j in yeni if kk > k], default=len(bosluk_u))
-            adaylar = [j for j in range(sol + 1, sag) if j not in kullanilan_j and abs(bosluk_u[j] - tahmin) <= 0.6]
-            if adaylar:
-                j = min(adaylar, key=lambda x: abs(bosluk_u[x] - tahmin))
-                yeni.append((k, j))
-                kullanilan_k.add(k)
-                kullanilan_j.add(j)
-        if len(yeni) == len(eslesme):
-            break
-        eslesme = sorted(yeni)
+    ilk, son = konusma[0][0], konusma[-1][1]
 
-    # Parça hız tutarlılığı: tutarsız çapa düşürülür.
-    for _ in range(len(eslesme) + 1):
-        dugum = [(0.0, 0.0)] + [(sinir_w[k], bosluk_u[j]) for k, j in eslesme] + [(toplam_w, eksen.toplam)]
-        kotu = None
-        for idx in range(1, len(dugum)):
-            dw, du = dugum[idx][0] - dugum[idx - 1][0], dugum[idx][1] - dugum[idx - 1][1]
-            if dw < 20:
-                continue
-            oran = (dw / du) / hiz_genel if du > 0.05 else 99.0
-            if not (HIZ_ORAN_ARALIK[0] <= oran <= HIZ_ORAN_ARALIK[1]):
-                kotu = idx - 1
-                break
-        if kotu is None:
-            break
-        if 0 <= kotu < len(eslesme):
-            eslesme.pop(kotu)
-        else:
-            _log("⚠️ Altyazı atlandı: son bölümün konuşma hızı tutarsız (ses metinle uyuşmuyor olabilir).")
-            return None
-    else:
+    # --- Güvenilirlik kapısı (bulgu #1) -------------------------------------
+    # Tek/sıfır cümle sınırında doğrulanabilir çapa yoktur; tahmin üretilmez.
+    if len(sinirlar) < MIN_CAPA_SINIRI:
+        _log(f"ℹ️ Altyazı atlandı: doğrulanabilir cümle sınırı yok ({len(sinirlar)} sınır); tahmini zamanlama kullanılmaz.")
         return None
 
-    if len(sinirlar) >= 2 and len(eslesme) / len(sinirlar) < CAPA_ORANI_MIN:
-        _log(f"⚠️ Altyazı atlandı: cümle sınırlarının yalnız {len(eslesme)}/{len(sinirlar)}'i sesteki duraklarla doğrulanabildi (tahmini zamanlama kullanılmaz).")
+    def _gecis(cmin):
+        # İç boşluklar (baştaki/sondaki sessizlik hariç) ve konuşma-zamanı konumları.
+        bosluklar = [(s, e) for s, e in sessizlik
+                     if s > ilk + 1e-6 and e < son - 1e-6 and (e - s) >= cmin]
+        bosluk_u = [sum(min(e2, s) - s2 for s2, e2 in konusma if s2 < s) for s, _e in bosluklar]
+        es = _eslesmeyi_bul(sinir_u, bosluk_u, sinir_w, toplam_w, eksen.toplam, hiz_genel)
+        return es, bosluklar, bosluk_u
+
+    # İki eşikli çapa arayışı: önce varsayılan eşik (0.18); kısa duraklı sesler
+    # (hızlı konuşma, Gemini DUO) için 0.12 ile tekrar. En çok çapa doğrulayan
+    # geçiş seçilir; eşitlikte daha yüksek (daha güvenli) eşik kazanır.
+    gecisler = []
+    for cmin in (CAPA_MIN_BOSLUK, CAPA_MIN_BOSLUK_ESNEK):
+        es, bosluklar, bosluk_u = _gecis(cmin)
+        gecisler.append((es, bosluklar, bosluk_u, cmin))
+    kullanilabilir = [g for g in gecisler if g[0] is not None]
+    if not kullanilabilir:
+        _log("⚠️ Altyazı atlandı: son bölümün konuşma hızı tutarsız (ses metinle uyuşmuyor olabilir).")
+        return None
+    eslesme, bosluklar, bosluk_u, esik = max(kullanilabilir, key=lambda g: (len(g[0]), g[3]))
+
+    if len(eslesme) / len(sinirlar) < CAPA_ORANI_MIN:
+        _log(f"⚠️ Altyazı atlandı: cümle sınırlarının yalnız {len(eslesme)}/{len(sinirlar)}'i sesteki "
+             f"duraklarla doğrulanabildi (tahmini zamanlama kullanılmaz).")
         return None
 
     dugum = [(0.0, 0.0)] + [(sinir_w[k], bosluk_u[j]) for k, j in eslesme] + [(toplam_w, eksen.toplam)]
@@ -362,8 +389,9 @@ def kelime_zamanlari(segments, ses_yolu, log=None):
         bit = max(bas + 0.05, eksen.t_son(_interp(dugum, w_son)))
         sonuc.append({"t": k["t"], "k": k["k"], "bas": round(bas, 3), "bit": round(min(bit, sure), 3)})
         onceki_w = w_son
+    esik_not = f" | eşik {esik:.2f}s" if esik != CAPA_MIN_BOSLUK else ""
     _log(f"🔤 Altyazı zamanlaması: {len(sonuc)} kelime | konuşma {eksen.toplam:.1f}s/{sure:.1f}s | "
-         f"cümle çapası {len(eslesme)}/{len(sinirlar)} | {len(bosluklar)} duraklama")
+         f"cümle çapası {len(eslesme)}/{len(sinirlar)} | {len(bosluklar)} duraklama{esik_not}")
     return sonuc
 
 
@@ -449,6 +477,11 @@ def altyazi_olaylari(kelimeler, genislik=REF_W, yukseklik=REF_H, sure=None):
             o["bit"] = max(o["bit"], sonraki - 0.02) if sonraki - o["bit"] > 0 else sonraki - 0.02
         o["bit"] = min(o["bit"], sonraki - 0.02 if i + 1 < len(olaylar) else (sure or o["bit"]))
         o["bit"] = max(o["bit"], o["bas"] + 0.1)
+        if i + 1 < len(olaylar):
+            # Bulgu #2: 0.1sn'lik minimum süre uzatması sonraki bloğun başını
+            # geçemecek — çakışan iki altyazı satırı görünürlüğü bozar.
+            ust = sonraki - 0.02 if sonraki - 0.02 > o["bas"] else sonraki
+            o["bit"] = min(o["bit"], ust)
     return olaylar
 
 
