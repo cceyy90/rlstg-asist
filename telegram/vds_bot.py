@@ -176,18 +176,7 @@ def _bot_mesgul():
     return bool(STATE.get("running")) or JOBS.qsize() > 0
 
 
-def _guncelleme_duyurusu():
-    """Açılışta yarım kalmış güncelleme varsa istek sahibine kısa not düşer."""
-    durum = updateflow.read_status() or {}
-    try:
-        chat_id = int(durum.get("chat_id") or os.environ.get("TELEGRAM_CHAT_ID") or 0)
-    except (TypeError, ValueError):
-        chat_id = 0
-    if chat_id and updateflow.update_pending():
-        send(chat_id, "⏳ Bir güncelleme/kurtarma işlemi sürüyor; sonucu buraya yazacağım.")
-
-
-def _checkpoint_yanitla(log_ekle=None):
+def _checkpoint_yanitla():
     """Güncelleyicinin checkpoint isteğini YALNIZCA iş yokken onaylar.
 
     Bot çalışmaya devam eder; onay, servisin kontrollü durdurulmasından önce
@@ -215,15 +204,6 @@ def guncelle_komutu(chat_id, sender_id):
     if not chat_allowed(chat_id):
         # Yetkisiz sohbet: istek dosyasına HİÇ dokunulmaz.
         send(chat_id, "⛔ Bu bot yalnızca yetkili sohbetlerde çalışır.")
-        return
-    # Telegram'da aynı istek iki kez işlenirse ikinci kez iş açılmasın.
-    uid = f"guncelle:{chat_id}:{time.time():.0f}"
-    with PENDING_LOCK:
-        tekrar = any(k.startswith("guncelle:") and time.time() - v["created"] < 120
-                     for k, v in PENDING.items())
-        PENDING[uid] = {"created": time.time()}
-    if tekrar:
-        send(chat_id, "⏳ Bir güncelleme isteği zaten alındı; sonucunu bekleyin.")
         return
     basarili, mesaj, _ = updateflow.enqueue_update(chat_id, sender_id)
     if basarili:
@@ -608,7 +588,7 @@ def _siradaki_is():
     with WORK_LOCK:
         if RESTART_EXIT.is_set():
             return None
-        _checkpoint_yanitla(log)
+        _checkpoint_yanitla()
         if STATE.get("paused"):
             return None
         try:
@@ -633,7 +613,7 @@ def isci():
             with WORK_LOCK:
                 STATE["running"] = False
                 JOBS.task_done()
-                _checkpoint_yanitla(log)
+                _checkpoint_yanitla()
 
 
 def eski_bekleyenleri_temizle():
@@ -715,13 +695,12 @@ def main():
     threading.Thread(target=isci, name="isci", daemon=True).start()
     log("VDS botu başladı (long polling).")
     hazir = False
-    _guncelleme_duyurusu()
     offset = None
     while not RESTART_EXIT.is_set():
         try:
             # Güncelleyici beklerken checkpoint'i onayla/reddet (iş yokken onay).
             try:
-                _checkpoint_yanitla(log)
+                _checkpoint_yanitla()
             except Exception as exc:
                 log(f"Checkpoint hatası: {type(exc).__name__}: {exc}")
             # Güncelleme sonucu Telegram'a gidene kadar periyodik olarak denenir.

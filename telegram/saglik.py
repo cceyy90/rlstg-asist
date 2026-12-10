@@ -25,25 +25,14 @@ import urllib.request
 from pathlib import Path
 
 ZORUNLU_DEGISKENLER = ("TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY")
-OZEL_DOSYA = Path("/etc/rlstg.env")
-
-
-def _kok() -> Path:
-    return Path(__file__).resolve().parent.parent
-
-
-def env_dosyasi_yolu() -> Path:
-    return Path(os.environ.get("RLSTG_ENV_FILE") or OZEL_DOSYA)
-
-
-def env_dosyasini_yukle(yol: Path | None = None, ortam: dict | None = None) -> dict:
+def env_dosyasini_yukle() -> dict:
     """systemd EnvironmentFile biçimindeki dosyayı okur.
 
     Zaten tanımlı ortam değişkenleri EZİLMEZ: servis olarak çalışırken systemd
     ortamı geçerlidir; elle (SSH) çalıştırmada bu dosya okunur.
     """
-    ortam = os.environ if ortam is None else ortam
-    yol = env_dosyasi_yolu() if yol is None else Path(yol)
+    ortam = os.environ
+    yol = Path(os.environ.get("RLSTG_ENV_FILE") or "/etc/rlstg.env")
     try:
         satirlar = yol.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -61,14 +50,6 @@ def env_dosyasini_yukle(yol: Path | None = None, ortam: dict | None = None) -> d
             deger = deger[1:-1]
         ortam.setdefault(anahtar, deger)
     return ortam
-
-
-def veri_dizini() -> Path:
-    return Path(os.environ.get("RLSTG_DATA_DIR") or (_kok() / "data"))
-
-
-def durum_dizini() -> Path:
-    return Path(os.environ.get("RLSTG_UPDATE_STATE_DIR") or "/var/lib/rlstg/update")
 
 
 def _telegram_getme(token: str, zaman_asimi: float = 15.0) -> tuple[bool, str]:
@@ -110,9 +91,9 @@ def _import_kontrolu(modul: str) -> tuple[bool, str]:
         return False, f"{modul}: {type(exc).__name__}: {str(exc)[:160]}"
 
 
-def kontroller(*, ag_kontrolu: bool = True, ortam: dict | None = None) -> list[tuple[bool, str]]:
+def kontroller() -> list[tuple[bool, str]]:
     """Sıralı sağlık kontrolleri; (başarılı, açıklama) listesi döndürür."""
-    ortam = env_dosyasini_yukle(ortam=ortam) if ortam is None else ortam
+    ortam = env_dosyasini_yukle()
     sonuclar: list[tuple[bool, str]] = []
 
     py = sys.version_info
@@ -130,25 +111,21 @@ def kontroller(*, ag_kontrolu: bool = True, ortam: dict | None = None) -> list[t
         # Warn-only: yetki listesi boşsa bot her sohbeti kabul eder (sert hata değil).
         sonuclar.append((True, "UYARI: ALLOWED_CHAT_IDS boş; bot her sohbeti kabul eder"))
 
-    sonuclar.append(_yazilabilirlik(veri_dizini()))
-    sonuclar.append(_yazilabilirlik(durum_dizini()))
+    kok = Path(__file__).resolve().parent.parent
+    sonuclar.append(_yazilabilirlik(Path(ortam.get("RLSTG_DATA_DIR") or kok / "data")))
+    sonuclar.append(_yazilabilirlik(Path(ortam.get("RLSTG_UPDATE_STATE_DIR") or "/var/lib/rlstg/update")))
 
-    if ag_kontrolu:
-        token = str(ortam.get("TELEGRAM_BOT_TOKEN") or "").strip()
-        if token:
-            sonuclar.append(_telegram_getme(token))
-        else:
-            sonuclar.append((False, "getMe atlandı: TELEGRAM_BOT_TOKEN yok"))
+    token = str(ortam.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    sonuclar.append(_telegram_getme(token) if token else (False, "getMe atlandı: TELEGRAM_BOT_TOKEN yok"))
     return sonuclar
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] not in {"--check", "--hazir"}:
-        print("Kullanım: python -m telegram.saglik --check|--hazir", file=sys.stderr)
+    if argv != ["--check"]:
+        print("Kullanım: python -m telegram.saglik --check", file=sys.stderr)
         return 2
-    ag = os.environ.get("RLSTG_CHECK_NETWORK", "1").strip().lower() not in {"0", "false", "no"}
-    sonuclar = kontroller(ag_kontrolu=ag)
+    sonuclar = kontroller()
     for basarili, mesaj in sonuclar:
         print(f"{'✓' if basarili else '✗'} {mesaj}", flush=True)
     if all(b for b, _ in sonuclar):

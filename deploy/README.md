@@ -91,3 +91,11 @@ Tanı: `sudo journalctl -u rlstg-update -u rlstg-bot -n 100`. Günlükleri payla
 ## Testler
 
 `pytest -q`; ortak şifreli yedek testleri de referanstan uyarlanmıştır. Entegrasyon testleri gerçek Git/shell/OpenSSL, sahte systemd/Telegram/pip kullanır. Gerçek `rlstg` kimliğiyle durum yazımı sandbox içinde sınanır. VDS'de kurulum/güncelleme/rollback veya canlı Telegram doğrulaması yapılmış sayılmaz. Test çıktısı/log/medya/anahtarlar Git'e eklenmez.
+
+### PR içi ikinci sadeleştirme denetimi
+
+Referans dosyalar, üretim çağrıları ve test çağrıları birlikte tarandı; sırf önceki revizyonda yazıldığı için katman tutulmadı.
+- `/guncelle` için video/ton `PENDING` listesine yazan ikinci tekrar engeli kaldırıldı; tek otorite ortak flock + request/status protokolüdür. Kullanılmayan açılış duyurusu, checkpoint temizleme API'si ve bildirim taşıma bayrağı silindi.
+- Sağlık adaptöründe tek `--check` komutu kaldı; kullanılmayan `--hazir`, ağ kontrolünü atlama modu ve çağrılmayan parametre/yol sarmalları kaldırıldı. Testler ağı üretim bayrağıyla kapatmak yerine Telegram yanıtını taklit eder.
+- Eski test katmanındaki ikinci checkpoint botu, miras kilit sarmalayıcısı, kilidi silip yeniden yaratma ve ayrı recovery çağrı taklidi kaldırıldı. `test_deploy_review.py` silindi; farklı yarış/izin/geçiş/readiness senaryoları ana akış testlerine taşındı. Yinelenen başarı/veri/rollback senaryoları birleştirildi; gerçekte budama sınamayan test kaldırıldı.
+- Kalan rlstg'ye özgü üretim kodu Bot API bildirim/readiness, video worker checkpoint'i (300 saniye sınırı), büyük veri için akışlı/dizinli yedek ve onaylı eski VDS geçiş adaptörüdür. Üç referans unit dışında servis yoktur.

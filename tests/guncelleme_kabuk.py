@@ -13,9 +13,7 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import textwrap
@@ -46,7 +44,6 @@ def _yaz(yol: Path, icerik: str, mod: int = 0o755) -> None:
 SYSTEMCTL_STUB = """\
 #!/bin/bash
 # Sahte systemctl: servis durumu STATE dosyasında tutulur.
-SERVICE=rlstg-bot.service
 state_file="$STUB_ROOT/service.state"
 restart_count="$STUB_ROOT/restart.count"
 log_file="$STUB_ROOT/systemctl.log"
@@ -59,8 +56,6 @@ case "$cmd" in
   start)
     if [ -f "$STUB_ROOT/fail.start" ]; then touch "$state_file.failed"; exit 1; fi
     echo active > "$state_file"
-    # Kullanıcıya dönük sahte "checkpoint" yanıtı: bot hazır olduğunda onaylar.
-    python3 "$STUB_ROOT/bot_stub.py" respond || exit 1
     exit 0 ;;
   stop)
     echo inactive > "$state_file"
@@ -136,26 +131,6 @@ done
 exec /usr/bin/git "$@"
 """
 
-BOT_STUB = """\
-#!/usr/bin/env python3
-# YALNIZCA TEST: botun checkpoint davranışı (accept / fail / ignore).
-import json, os, pathlib, sys
-root = pathlib.Path(os.environ["STUB_ROOT"])
-state = pathlib.Path(os.environ.get("RLSTG_UPDATE_STATE_DIR", root / "update"))
-request = state / "update-checkpoint-request.json"
-result = state / "update-checkpoint-result.json"
-if len(sys.argv) > 1 and sys.argv[1] == "respond" and request.exists():
-    mode = (root / "checkpoint.mode")
-    value = mode.read_text().strip() if mode.exists() else "accept"
-    if value != "ignore":
-        payload = json.loads(request.read_text())
-        result.write_text(json.dumps(
-            {"request_id": payload["request_id"],
-             "status": "failed" if value == "fail" else "succeeded",
-             "reason": "test"}))
-sys.exit(0)
-"""
-
 SAHTE_TELEGRAM = """\
 # Yalnizca testlerde: Telegram Bot API cagrisini ag olmadan yanitlar.
 import io
@@ -209,7 +184,7 @@ def root_erisimi_var() -> bool:
 class GuncellemeOrtami:
     """Geçici bir APP_DIR / STATE_DIR / release ağacı kurar."""
 
-    def __init__(self, tmp_path: Path, *, app_dir: Path | None = None):
+    def __init__(self, tmp_path: Path):
         self.root = root_erisimi_var()
         # Güncelleyici root çalışır; izin testleri gerçek bir servis kullanıcısıyla
         # yapılsın diye "nobody" kullanılır (rlstg kullanıcısı testte yok).
@@ -230,7 +205,7 @@ class GuncellemeOrtami:
                 yol.chmod(yol.stat().st_mode | 0o055)
             except OSError:
                 pass
-        self.app = app_dir or (tmp_path / "opt" / "rlstg-asist")
+        self.app = tmp_path / "opt" / "rlstg-asist"
         self.state = tmp_path / "state"
         self.data = tmp_path / "data"
         self.stubs = tmp_path / "stubs"
@@ -272,7 +247,6 @@ class GuncellemeOrtami:
         _yaz(self.stubs / "systemd-run", SYSTEMD_RUN_STUB)
         _yaz(self.stubs / "runuser", RUNUSER_STUB)
         _yaz(self.stubs / "git", GIT_STUB)
-        _yaz(self.stub_root / "bot_stub.py", BOT_STUB)
         (self.stub_root / "service.state").write_text("active", encoding="utf-8")
         (self.stub_root / "update.lock").write_text("", encoding="utf-8")
         subprocess.run(self._root_komut("chown", f"root:{self.service_group}", str(self.stub_root / "update.lock")), check=True)
@@ -285,16 +259,13 @@ class GuncellemeOrtami:
                        check=True, capture_output=True)
         subprocess.run(self._root_komut("chown", "root:root", str(self.cert)), check=True)
 
-    def sahte_ag(self, *, panzehir: bool = False):
-        """Telegram getMe çağrısını yerel sahte sunucuya çeviren sitecustomize."""
+    def sahte_ag(self):
+        """Telegram getMe çağrısını ağsız taklit eden sitecustomize."""
         hedef = self.stub_root / "sahte_ag"
-        if panzehir:
-            _yaz(hedef / "sitecustomize.py", "import os\nos.environ['RLSTG_CHECK_NETWORK']='0'\n")
-            return
         _yaz(hedef / "sitecustomize.py", "import sahte_telegram  # noqa: F401\n")
         _yaz(hedef / "sahte_telegram.py", SAHTE_TELEGRAM, mod=0o644)
 
-    def depo_ve_release(self, *, deps_kirik: bool = False, saglik_bozuk: bool = False,
+    def depo_ve_release(self, *, deps_kirik: bool = False,
                         telegram_kirik: bool = False, saglik_import_hatasi: bool = False):
         """Gerçek bir Git deposu + iki release hazırlar (eski etkin, yeni aday)."""
         depo = self.app
@@ -346,14 +317,14 @@ class GuncellemeOrtami:
         yeni = git("rev-parse", "HEAD", cwd=depo)
         # Güncelleyici gerçek ağa çıkmaz: sahte git fetch bu işaretten beslenir.
         (self.stub_root / "origin-main").write_text(yeni + "\n", encoding="utf-8")
-        self.release_kur(yeni, ad="yeni", deps_kirik=deps_kirik, saglik_bozuk=saglik_bozuk,
+        self.release_kur(yeni, ad="yeni", deps_kirik=deps_kirik,
                          telegram_kirik=telegram_kirik)
         # Umask 077 olan ortamlarda da servis kullanıcısı okuyabilsin.
         self._erisim_ayarla(self.app)
         return eski, yeni
 
     def release_kur(self, rev: str, *, ad: str, deps_kirik: bool = False,
-                    saglik_bozuk: bool = False, telegram_kirik: bool = False):
+                    telegram_kirik: bool = False):
         """Aday release'i güncelleyicinin göreceği biçimde (venv dahil) hazırlar."""
         yol = self.app / "releases" / rev
         yol.mkdir(parents=True, exist_ok=True)
@@ -385,23 +356,13 @@ raise SystemExit(0)
             (yol / "data").symlink_to(self.data)
         # Sağlık senaryoları hazırlığı TAMAMLANMIŞ staging'i taklit eder:
         # güncelleyici yalnız ".stage-hazir" damgalı adayı yeniden kullanır.
-        if saglik_bozuk or telegram_kirik:
+        if telegram_kirik:
             (yol / ".stage-hazir").write_text("", encoding="utf-8")
         # telegram.saglik davranışı: gerçek modülün kopyası + test kancası.
         # Kanca main() sarmalar; kontroller aynı gerçek kodla yapılır.
-        if saglik_bozuk or telegram_kirik:
+        if telegram_kirik:
             orijinal = (yol / "telegram" / "saglik.py").read_text(encoding="utf-8")
-            ek = []
-            if saglik_bozuk:
-                ek.append("    import os\n"
-                          "    os.environ['RLSTG_CHECK_NETWORK'] = '0'\n"
-                          "    print('✗ getMe atlandı (test senaryosu)', flush=True)\n"
-                          "    print('SONUC: SAGLIK_HATASI', flush=True)\n"
-                          "    return 1\n")
-            else:
-                ek.append("    os.environ['TELEGRAM_BOT_TOKEN'] = 'bad'\n"
-                          "    os.environ.pop('RLSTG_CHECK_NETWORK', None)\n"
-                          "    return _orijinal_main(argv)\n")
+            ek = "    os.environ['TELEGRAM_BOT_TOKEN'] = 'bad'\n    return _orijinal_main(argv)\n"
             # Kanca `__main__` bloğundan ÖNCE eklenir (blok gerçek main'i çağırır).
             ayrac = '\nif __name__ == "__main__":\n'
             govde, kuyruk = orijinal.split(ayrac, 1)
@@ -409,7 +370,7 @@ raise SystemExit(0)
                 govde
                 + "\n_orijinal_main = main\n"
                 + "def main(argv=None):\n"
-                + "".join(ek)
+                + ek
                 + ayrac
                 + kuyruk,
                 encoding="utf-8")
@@ -490,21 +451,9 @@ raise SystemExit(0)
         env.update({k: str(v) for k, v in ek.items()})
         return env
 
-    def kabuk(self, *komut: str, env: dict | None = None,
-              sarmala: bool = False) -> list[str]:
-        """Komutu (gerekirse `sudo -n env ...` ile) çalıştırılacak biçimde döndürür.
-
-        sarmala=True: bakım kilidini ÖNCEDEN alan bir dış katmanı taklit eder
-        (`exec 9>>kilit; flock 9; exec update.sh`). Gerçek VDS'te güncelleyici
-        tek katmandır; bu mod yalnız kilidin miras alındığı durumun çakışmadığını
-        kanıtlamak için kullanılır.
-        """
+    def kabuk(self, *komut: str, env: dict | None = None) -> list[str]:
+        """Üretim güncelleyicisini gerekirse root köprüsüyle çalıştırır."""
         env = env or self.ortam()
-        if sarmala:
-            kilit = env["RLSTG_UPDATE_LOCK_FILE"]
-            ic = (f'exec 9>>"{kilit}" || exit 1; flock -w 60 9 || exit 1; '
-                  f'exec {shlex.join(komut)}')
-            komut = ("bash", "-c", ic)
         if self.root and os.geteuid() != 0:
             return ["sudo", "-n", "env", *[f"{k}={v}" for k, v in env.items()], *komut]
         return [*komut]
@@ -547,17 +496,14 @@ raise SystemExit(0)
                     pass
             time.sleep(0.05)
 
-    def calistir(self, *, telegram: bool = True, env: dict | None = None,
-                 komut: list[str] | None = None,
-                 sarmala: bool = False) -> subprocess.CompletedProcess:
-        self.kilit_sifirla()
+    def calistir(self, *, telegram: bool = True, env: dict | None = None) -> subprocess.CompletedProcess:
         env = env or self.ortam()
-        komut = komut or ["bash", str(UPDATE_SH)] + (["--telegram"] if telegram else [])
+        komut = ["bash", str(UPDATE_SH)] + (["--telegram"] if telegram else [])
         dur = threading.Event()
         bot = threading.Thread(target=self._bot_taklidi, args=(dur,), daemon=True)
         bot.start()
         try:
-            return subprocess.run(self.kabuk(*komut, env=env, sarmala=sarmala), env=env,
+            return subprocess.run(self.kabuk(*komut, env=env), env=env,
                                   cwd=str(self.app), capture_output=True, text=True,
                                   timeout=600)
         finally:
@@ -585,19 +531,6 @@ raise SystemExit(0)
                 except OSError:
                     pass
 
-    def kilit_sifirla(self):
-        """Yeni bir bakım kilidi: önceki testin kilit FD'si sızmasın."""
-        yol = Path(self.ortam()["RLSTG_UPDATE_LOCK_FILE"])
-        if yol.exists():
-            yol.unlink()
-        yol.write_text("", encoding="utf-8")
-        subprocess.run(self._root_komut("chown", f"root:{self.service_group}", str(yol)), check=True)
-        subprocess.run(self._root_komut("chmod", "0660", str(yol)), check=True)
-
-    def kurtarma_calistir(self, env: dict | None = None) -> subprocess.CompletedProcess:
-        # Same updater performs journal recovery, just like indtkp.
-        return self.calistir(telegram=False, env=env)
-
     # ---- sorgular --------------------------------------------------------
     def aktif_rev(self) -> str:
         return Path(os.path.realpath(self.app / "current")).name
@@ -611,7 +544,3 @@ raise SystemExit(0)
 
 def git_ortami_gerekli() -> bool:
     return shutil.which("git") is not None and hasattr(os, "symlink")
-
-
-def dosya_modu(yol: Path) -> int:
-    return stat.S_IMODE(yol.stat().st_mode)

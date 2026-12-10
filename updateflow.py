@@ -242,22 +242,6 @@ def read_checkpoint_result(request_id: str) -> dict[str, Any] | None:
         return None
 
 
-def clear_checkpoint_request(request_id: str) -> None:
-    """Remove checkpoint artifacts only when they still belong to this request."""
-    request = read_checkpoint_request()
-    if request and request["request_id"] == request_id:
-        try:
-            CHECKPOINT_REQUEST_FILE.unlink()
-        except OSError:
-            pass
-    result = read_checkpoint_result(request_id)
-    if result:
-        try:
-            CHECKPOINT_RESULT_FILE.unlink()
-        except OSError:
-            pass
-
-
 def clear_expired_checkpoint_request() -> None:
     """Remove only stale/malformed checkpoint artifacts after taking the maintenance lock."""
     request = read_checkpoint_request()
@@ -314,10 +298,8 @@ def release_maintenance_lock(lock_fd: int | None) -> None:
         os.close(lock_fd)
 
 
-def enqueue_update(
-    chat_id: int, sender_id: int, *, notify_via_bot_api: bool = False,
-) -> tuple[bool, str, str | None]:
-    """Queue a fixed update and remember the reply transport for its final result."""
+def enqueue_update(chat_id: int, sender_id: int) -> tuple[bool, str, str | None]:
+    """Queue a fixed update for the originating Bot API chat."""
     if not GITHUB_SECRET_FILE.is_file():
         return False, "GitHub erişim sırrı ayarlı değil. SSH ile configure-github-token.sh çalıştırılmalı.", None
     try:
@@ -365,7 +347,6 @@ def enqueue_update(
             "status": "queued",
             "message": "İstek alındı.",
             "notified": False,
-            "notify_via_bot_api": bool(notify_via_bot_api),
         }
         _atomic_json(STATUS_FILE, status_payload)
         try:
