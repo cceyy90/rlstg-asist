@@ -249,7 +249,9 @@ class AnalizKopyasiTests(unittest.TestCase):
             once = _imza(v)
             yol, bilgi = dikey.analiz_kopyasi_olustur(str(v), self.log)
             self.assertIsNone(yol, "dikey ve küçük video için kopya üretilmemeli")
-            self.assertFalse(bilgi["dikey"])
+            # 360x640 tuval (1080x1920) değil → render kompozisyonu şart; ama
+            # analiz kopyası dar kaynak olduğu için üretilmez (Gemini orijinali alır).
+            self.assertTrue(bilgi["dikey"], "portre kaynak tuval değil; kompozisyon şart")
             self.assertFalse(bilgi["gerekli"])
             self.assertEqual("gerek yok", bilgi["neden"])
             self.assertEqual(once, _imza(v))
@@ -369,10 +371,12 @@ class YonOlcumuTests(unittest.TestCase):
                 self.skipTest("ffmpeg -display_rotation desteklenmiyor")
             # Kodlanmış kare 640x360; görünen (döndürülmüş) kare 360x640 olmalı.
             self.assertEqual((360, 640), dikey.gorunen_boyut(donuk))
-            self.assertFalse(dikey.dikey_gerekli(dikey.gorunen_boyut(donuk)))
+            # Görünen boyut tuval (1080x1920) değil → render kompozisyonu şart.
+            self.assertTrue(dikey.dikey_gerekli(dikey.gorunen_boyut(donuk)))
             yol, bilgi = dikey.analiz_kopyasi_olustur(str(donuk), lambda m: None)
+            # Dar kaynak olduğu için analiz kopyası yine üretilmez (Gemini orijinali alır).
             self.assertIsNone(yol)
-            self.assertFalse(bilgi["dikey"])
+            self.assertTrue(bilgi["dikey"])
 
     def test_bozuk_dosyada_kopya_uretilmez(self):
         with tempfile.TemporaryDirectory() as d:
@@ -382,6 +386,224 @@ class YonOlcumuTests(unittest.TestCase):
             self.assertIsNone(yol)
             self.assertEqual("yön ölçülemedi", bilgi["neden"])
             self.assertFalse(bilgi["dikey"])
+
+
+class DikeyGerekliTests(unittest.TestCase):
+    """Kompozisyon kararı: tuval dışındaki HER kaynak 1080x1920 kompozisyonu ister."""
+
+    def test_tuval_disi_her_oran_ve_cozunurluk_kompozisyon_ister(self):
+        ornekler = [
+            ((1920, 1080), "16:9 yatay"),
+            ((640, 360), "16:9 küçük"),
+            ((3840, 2160), "16:9 4K"),
+            ((720, 1350), "8:15"),
+            ((700, 1500), "7:15"),
+            ((1080, 1080), "1:1"),
+            ((720, 1280), "9:16 küçük"),
+            ((1440, 2560), "9:16 büyük"),
+            ((1079, 1919), "9:16 tam olmayan"),
+        ]
+        for boyut, ad in ornekler:
+            with self.subTest(kaynak=ad):
+                self.assertTrue(dikey.dikey_gerekli(boyut),
+                                f"{ad} kaynağı kompozisyon istemeli")
+
+    def test_tuval_kendisi_kompozisyon_istemez(self):
+        self.assertFalse(dikey.dikey_gerekli((1080, 1920)))
+
+    def test_olcum_yoksa_kompozisyon_istemez(self):
+        self.assertFalse(dikey.dikey_gerekli(None))
+
+    def test_analiz_kopyasi_yolu_portrede_korunur(self):
+        """Dar kaynakta kopya yolu değişmez: kompozisyonsuz, genişlik merdiveni."""
+        self.assertTrue(dikey._yatay_mi((1920, 1080)))
+        self.assertTrue(dikey._yatay_mi((1080, 1080)))
+        self.assertFalse(dikey._yatay_mi((720, 1350)))
+        self.assertFalse(dikey._yatay_mi((720, 1280)))
+        self.assertFalse(dikey._yatay_mi((1080, 1920)))
+
+
+@unittest.skipUnless(_ffmpeg_var(), "ffmpeg yok")
+class EvrenselOranRenderTests(unittest.TestCase):
+    """§8: farklı kaynak oranları gerçek FFmpeg render'ıyla 1080x1920 Reels'e dönüşür.
+
+    Her vaka için doğrulanır: çıktı tam 1080x1920, 30 FPS, süre senkronu,
+    ana görüntü esnetilmeden/kırpılmadan ortalanmış, boş alanlar bulanık
+    arka planla dolu, arka plan bulanıklığı ön plana taşmamış.
+    """
+
+    KAYNAKLAR = (
+        ("16:9-1920", "1920x1080"),
+        ("16:9-640", "640x360"),
+        ("8:15", "720x1350"),
+        ("8:15-tuhaf", "717x1350"),      # tek boyutlu fg (odd) ara kare riski
+        ("7:15", "700x1500"),
+        ("1:1", "1080x1080"),
+        ("9:16-720", "720x1280"),
+        ("9:16-1440", "1440x2560"),
+    )
+    VIDEO_SURE, SES_SURE, HIZ = 2.0, 1.5, 30     # hedef = ceil(1.5) = 2.0 → video hızı tam 1.0x
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.d = Path(cls._tmp.name)
+        cls.ses = cls.d / "tts.wav"
+        r = subprocess.run(
+            [str(media.FFMPEG_BIN), "-y", "-f", "lavfi",
+             "-i", f"sine=frequency=440:duration={cls.SES_SURE}",
+             "-ar", "48000", "-ac", "1", str(cls.ses)],
+            capture_output=True, timeout=60,
+        )
+        assert r.returncode == 0, (r.stderr or b"")[-400:]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def _kare(self, video, zaman, etiket):
+        png = self.d / f"{etiket}.png"
+        r = subprocess.run([str(media.FFMPEG_BIN), "-y", "-i", str(video),
+                            "-ss", str(zaman), "-frames:v", "1", str(png)],
+                           capture_output=True, timeout=60)
+        self.assertEqual(0, r.returncode, (r.stderr or b"")[-400:])
+        with Image.open(png) as im:
+            return im.convert("RGB")
+
+    def _maks_gradyan(self, img):
+        """Örneklendi komşuluk farkının maksimumu (yüksek = keskin kenar/doku).
+
+        Bulanık arka plan testsrc2 gibi keskin kaynaklarda bile ölçümde ≤4
+        çıkıyor; keskin kopya 50+ verir — mutlak eşik güvenilir ayırıcı.
+        """
+        g = img.convert("L")
+        w, h = g.size
+        px = g.load()
+        maks = 0
+        for x in range(0, w - 1, 2):
+            for y in range(0, h - 1, 2):
+                maks = max(maks, abs(px[x, y] - px[x + 1, y]),
+                           abs(px[x, y] - px[x, y + 1]))
+        return maks
+
+    def _beklenen_fg(self, kaynak_kare, etiket):
+        """Filtredeki fg ile AYNI formülle ölçeklenmiş beklenen ön plan."""
+        kaynak_png = self.d / f"{etiket}_beklenen_kaynak.png"
+        fg_png = self.d / f"{etiket}_beklenen_fg.png"
+        kaynak_kare.save(kaynak_png)
+        r = subprocess.run(
+            [str(media.FFMPEG_BIN), "-y", "-i", str(kaynak_png),
+             "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease",
+             str(fg_png)],
+            capture_output=True, timeout=60,
+        )
+        self.assertEqual(0, r.returncode, (r.stderr or b"")[-400:])
+        with Image.open(fg_png) as im:
+            return im.convert("RGB")
+
+    def _en_iyi_fark(self, beklenen, cikti, x, y):
+        """(x,y) merkez±1 px aralığında ortalama mutlak fark (min)."""
+        en_iyi = float("inf")
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                x0, y0 = x + dx, y + dy
+                if x0 < 0 or y0 < 0 or x0 + beklenen.width > cikti.width \
+                        or y0 + beklenen.height > cikti.height:
+                    continue
+                crop = cikti.crop((x0, y0, x0 + beklenen.width, y0 + beklenen.height))
+                fark = ImageChops.difference(crop, beklenen)
+                ort = sum(ImageStat.Stat(fark).mean) / len(ImageStat.Stat(fark).mean)
+                en_iyi = min(en_iyi, ort)
+        return en_iyi
+
+    def test_her_oran_kirpmasiz_esnetmesiz_1080x1920e_oturur(self):
+        for ad, boyut in self.KAYNAKLAR:
+            with self.subTest(kaynak=ad):
+                src, out = self.d / f"{ad}.mp4", self.d / f"{ad}_cikti.mp4"
+                if not src.exists():
+                    _uret(src, boyut, self.VIDEO_SURE, self.HIZ)
+                logs = []
+                ok = media.video_ve_sesi_birlestir(
+                    str(src), str(self.ses), str(out), logs.append,
+                    dikey_filtre=dikey.dikey_filtresi(),
+                )
+                self.assertTrue(ok, logs)
+                self.assertTrue(any("1.000x" in m for m in logs),
+                                "video hızı tam 1.0x olmalı (zaman çizelgesi kaymasın)")
+
+                bilgi = media._ffprobe_bilgi_al(str(out))
+                self.assertEqual((1080, 1920), (bilgi["width"], bilgi["height"]),
+                                 "çıktı tam tuval olmalı")
+                self.assertAlmostEqual(self.HIZ, bilgi["fps"], delta=0.5, msg="FPS 30")
+                self.assertAlmostEqual(self.VIDEO_SURE, bilgi["duration"], delta=0.15,
+                                       msg="ses-görüntü süre senkronu")
+
+                kare_cikti = self._kare(out, self.VIDEO_SURE / 2, f"{ad}_out")
+                kare_kaynak = self._kare(src, self.VIDEO_SURE / 2, f"{ad}_src")
+                fg = self._beklenen_fg(kare_kaynak, ad)
+                fw, fh = fg.size
+                self.assertLessEqual(fw, 1080, "fg tuvali aşmamalı (dikey kırpma yok)")
+                self.assertLessEqual(fh, 1920, "fg tuvali aşmamalı (dikey kırpma yok)")
+                x, y = (1080 - fw) // 2, (1920 - fh) // 2
+
+                fark = self._en_iyi_fark(fg, kare_cikti, x, y)
+                self.assertLess(
+                    fark, 12.0,
+                    f"ana görüntü tuvale yanlış oturdu (fark={fark:.1f}): "
+                    "esnetme/kırpma/yanlış ölçek var",
+                )
+
+                # Orana özgü beklenen geometri.
+                if ad.startswith(("16:9", "1:1")):
+                    self.assertEqual(1080, fw, "yatay/kare kaynak tuval genişliğini doldurmalı")
+                if ad.startswith(("7:15", "8:15")):
+                    # Yuvarlama payı ±2 px: kırpma olsa fg 2000+ px olurdu.
+                    self.assertGreaterEqual(fh, 1918,
+                                            "dar dikey kaynak tam yükseklikte görünmeli")
+                if ad.startswith("9:16"):
+                    self.assertEqual((1080, 1920), (fw, fh),
+                                     "9:16 kaynak tuvali tam doldurmalı")
+
+                # Ön plan netliği korunmuş: çıktı ortası, beklenen ölçeklenmiş
+                # kaynakla aynı bölgede keskinliğini kaybetmemiş olmalı.
+                merkez = kare_cikti.crop((390, 810, 690, 1110))       # tuval ortası
+                bek_merkez = fg.crop((390 - x, 810 - y, 690 - x, 1110 - y))
+                self.assertGreater(
+                    self._maks_gradyan(merkez),
+                    0.4 * max(1, self._maks_gradyan(bek_merkez)),
+                    "ön plan netliği kaybolmuş (gereksiz ölçekleme/sıkıştırma)",
+                )
+
+                # Boş alanlar: bulanık arka planla dolu (siyah değil) ve
+                # bulanıklık ön planın keskinliğine taşmamış.
+                if (fw, fh) != (1080, 1920):
+                    if fh < 1920:      # üst/alt boşluk (yatay, kare)
+                        bos = kare_cikti.crop((0, 0, 1080, max(1, y - 8)))
+                    else:              # yan boşluk (dar dikey)
+                        bos = kare_cikti.crop((0, 0, max(1, x - 8), 1920))
+                    parlaklik = sum(ImageStat.Stat(bos.convert("L")).mean)
+                    self.assertGreater(parlaklik, 5, "arka plan siyah kalmış")
+                    self.assertLess(
+                        self._maks_gradyan(bos), 15,
+                        "arka plan bulanık değil (keskin kenar var)",
+                    )
+
+    def test_tuval_kaynagi_filtrasiz_ayni_tuvele_cikar(self):
+        """1080x1920 kaynak kompozisyonsuz işlenir; çıktı yine tam tuvaldir."""
+        src, out = self.d / "canvas.mp4", self.d / "canvas_cikti.mp4"
+        _uret(src, "1080x1920", self.VIDEO_SURE, self.HIZ)
+        logs = []
+        ok = media.video_ve_sesi_birlestir(str(src), str(self.ses), str(out), logs.append)
+        self.assertTrue(ok, logs)
+        bilgi = media._ffprobe_bilgi_al(str(out))
+        self.assertEqual((1080, 1920), (bilgi["width"], bilgi["height"]))
+        self.assertAlmostEqual(self.HIZ, bilgi["fps"], delta=0.5)
+        # Kompozisyon yok → kare doğrudan kaynaktan (yalnızca kodlama farkı).
+        kare_cikti = self._kare(out, self.VIDEO_SURE / 2, "canvas_out")
+        kare_kaynak = self._kare(src, self.VIDEO_SURE / 2, "canvas_src")
+        fark = ImageChops.difference(kare_cikti, kare_kaynak)
+        ort = sum(ImageStat.Stat(fark).mean) / 3
+        self.assertLess(ort, 6.0, f"kaynak kare bozulmuş (fark={ort:.1f})")
 
 
 if __name__ == "__main__":
