@@ -14,7 +14,7 @@ FFMPEG_TIMEOUT = 600
 # Kapak sekansı: donuk kapak karesi → geçiş efekti → video; başlık videonun ilk
 # saniyelerinde kalır, sonra solarak kaybolur. Süreler video zamanı (hız
 # uygulandıktan sonra) cinsindendir.
-KAPAK_DONUK_SANIYE = 0.9       # donuk karenin geçiş başlamadan önceki süresi (= videoya eklenen ek süre)
+KAPAK_DONUK_SANIYE = 0.4       # donuk karenin geçiş başlamadan önceki süresi (= videoya eklenen ek süre)
 KAPAK_GECIS_SANIYE = 0.4       # kapaktan videoya geçiş efekti süresi
 KAPAK_YAZI_SANIYE = 2.4        # başlık videonun bu saniyesine kadar tam görünür (geçişten sonra ~2 sn)
 KAPAK_YAZI_SOLMA_SANIYE = 0.4  # başlığın kaybolma süresi
