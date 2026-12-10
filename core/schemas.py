@@ -220,11 +220,12 @@ KAPAK_KARE_SCHEMA = {
                     "ozne_netligi": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Ana özne (araç) net, bütün ve tanınabilir mi?"},
                     "ust_alan_temizligi": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Karenin üst %20-45 bölgesi (yazı gelecek yer) temiz mi? Logo/yüz/ekran yazısı/önemli detay varsa düşük."},
                     "kompozisyon": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Özne alt-orta bölgede, açı ve ışık çekici mi?"},
-                    "keskinlik": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Odak keskin mi? Hareket bulanıklığı, geçiş/fade karesi, siyah kare düşük."},
+                    "keskinlik": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Odak keskin mi? Hareket bulanıklığı veya geçiş/fade karesi düşük."},
+                    "pozlama": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Ana özne karanlıkta kayboluyor ya da parlak alanlarda detaylar patlıyor mu?"},
                     "baslik_uyumu": {"type": "integer", "minimum": 0, "maximum": 10, "description": "Görsel seçilen başlığın vaadini destekliyor mu?"},
                     "gerekce": {"type": "string"}
                 },
-                "required": ["kare", "ozne_netligi", "ust_alan_temizligi", "kompozisyon", "keskinlik", "baslik_uyumu", "gerekce"]
+                "required": ["kare", "ozne_netligi", "ust_alan_temizligi", "kompozisyon", "keskinlik", "pozlama", "baslik_uyumu", "gerekce"]
             }
         },
         "secilen_kare": {"type": "integer"},

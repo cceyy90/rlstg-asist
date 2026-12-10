@@ -7,13 +7,13 @@ bölgesinde ortalı; ana özne alt-orta bölgede (%45-72) temiz kalır.
     1.08, en çok 2 satır, yumuşak gölge (kalın dış çizgi YOK).
   * Alt başlık: Montserrat SemiBold ~56 px, en çok 2 satır, beyaz; vurgulanan
     ifade sıcak sarı (#FACC15).
-  * Okunurluk: sahneye karışan koyu gradyan + yalnızca gereken yerde hafif koyu
-    yarı saydam şerit (arka plan parlaklığına göre şiddeti ayarlanır).
+  * Okunurluk: yalnızca yazı çevresinde yoğunlaşıp fotoğrafa yumuşakça yayılan
+    koyu gradyan scrim ve ölçülü metin gölgesi; kaynak fotoğraf blur edilmez.
 Düşük çözünürlük/yatay video için ölçek min(w/1080, h/1920) alınır.
 """
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageStat
 
 from core.cover_titles import tr_buyuk, tr_kucuk
 
@@ -90,21 +90,43 @@ def _vurgu_araligi(metin, vurgu):
     return (konum, konum + len(vurgu)) if konum >= 0 else None
 
 
-def _gradyan_katmani(w, h, carpan):
-    """Üst/yazı bölgesine yayılan, sahneye karışan koyu gradyan (RGBA)."""
-    duraklar = [(0.0, 0.35), (0.12, 0.55), (0.30, 0.66), (0.42, 0.50), (0.56, 0.0)]
-    sutun = Image.new("L", (1, h))
-    for y in range(h):
-        oran = y / max(1, h - 1)
-        alfa = 0.0
-        for (o1, a1), (o2, a2) in zip(duraklar, duraklar[1:]):
-            if o1 <= oran <= o2:
-                alfa = a1 + (a2 - a1) * (oran - o1) / (o2 - o1)
-                break
-        sutun.putpixel((0, y), int(max(0.0, min(1.0, alfa * carpan)) * 255))
-    alfa_kanal = sutun.resize((w, h))
+def _gradyan_katmani(w, h, kutu, parlaklik):
+    """Metin kutusunun çevresine odaklanan, yumuşak siyah scrim (RGBA).
+
+    Yalnızca alfa maskesi gradyanlanır; kaynak fotoğraf hiçbir aşamada blur edilmez.
+    Scrim metnin arkasında sabit kalır ve yatay/dikey eksende doğal biçimde söner.
+    """
+    olcek = min(w / REF_W, h / REF_H)
+    x0, y0, x1, y1 = kutu
+    yatay_ped = 38 * olcek
+    dikey_ped = 28 * olcek
+    yatay_sonum = max(1, 135 * olcek)
+    dikey_sonum = max(1, 125 * olcek)
+
+    def _eksen_profili(uzunluk, bas, son, ped, sonum):
+        bas = max(0.0, bas - ped)
+        son = min(float(uzunluk - 1), son + ped)
+        profil = []
+        for konum in range(uzunluk):
+            uzaklik = max(bas - konum, konum - son, 0.0)
+            t = min(1.0, uzaklik / sonum)
+            profil.append(round((1.0 - t * t * (3.0 - 2.0 * t)) * 255))
+        return profil
+
+    yatay = Image.new("L", (w, 1))
+    yatay.putdata(_eksen_profili(w, x0, x1, yatay_ped, yatay_sonum))
+    dikey = Image.new("L", (1, h))
+    dikey.putdata(_eksen_profili(h, y0, y1, dikey_ped, dikey_sonum))
+    alfa = ImageChops.multiply(
+        yatay.resize((w, h), Image.Resampling.NEAREST),
+        dikey.resize((w, h), Image.Resampling.NEAREST),
+    )
+
+    # Parlak sahnede metin altına daha güçlü, koyu sahnede daha hafif scrim.
+    en_yuksek_alfa = min(0.62, max(0.34, 0.34 + (parlaklik - 90.0) / 450.0))
+    alfa = alfa.point(lambda deger: round(deger * en_yuksek_alfa))
     katman = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    katman.putalpha(alfa_kanal)
+    katman.putalpha(alfa)
     return katman
 
 
@@ -114,7 +136,7 @@ def _parlaklik(kare, kutu):
 
 
 def kapak_katmani_olustur(w, h, ust, alt, vurgu="", kare=None, log=None):
-    """Gradyan + şerit + gölge + yazıdan oluşan RGBA katman ve yerleşim bilgisi.
+    """Yerel scrim + ölçülü gölge + yazıdan oluşan RGBA katman ve yerleşim bilgisi.
 
     Dönüş: (katman, bilgi) — bilgi: metin_kutusu (x0,y0,x1,y1), ust_satir, alt_satir,
     ust_boyut, alt_boyut. Katman hem kapak JPG'sine hem videonun ilk saniyelerine
@@ -149,20 +171,9 @@ def kapak_katmani_olustur(w, h, ust, alt, vurgu="", kare=None, log=None):
     en_genis = max(genislikler, default=0)
     kutu = (int((w - en_genis) / 2), int(blok_ust), int((w + en_genis) / 2), int(blok_alt))
 
-    # Arka plan parlaklığına göre şiddet.
+    # Scrim yalnızca başlığın çevresine yayılır; metin dışındaki fotoğraf aydınlık kalır.
     parlak = _parlaklik(kare, (0, int(blok_ust), w, int(max(blok_ust + 1, blok_alt)))) if kare is not None else 110
-    carpan = 0.85 if parlak < 90 else (1.15 if parlak > 150 else 1.0)
-    serit_alfa = 0.08 if parlak < 90 else (0.24 if parlak > 150 else 0.15)
-
-    katman = _gradyan_katmani(w, h, carpan)
-
-    # Yalnızca metin bloğunun arkasına hafif, yumuşak kenarlı yarı saydam şerit.
-    dolgu = 34 * olcek
-    serit = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    ImageDraw.Draw(serit).rounded_rectangle(
-        (kutu[0] - dolgu, kutu[1] - dolgu * 0.8, kutu[2] + dolgu, kutu[3] + dolgu * 0.8),
-        radius=int(40 * olcek), fill=(0, 0, 0, int(serit_alfa * 255)))
-    katman = Image.alpha_composite(katman, serit.filter(ImageFilter.GaussianBlur(16 * olcek)))
+    katman = _gradyan_katmani(w, h, kutu, parlak)
 
     # Yazı katmanı (gölge için ayrı çizilir).
     yazi = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -189,10 +200,10 @@ def kapak_katmani_olustur(w, h, ust, alt, vurgu="", kare=None, log=None):
         y += alt_adim
 
     golge = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    golge.putalpha(yazi.getchannel("A").point(lambda v: int(v * 0.55)))
-    golge = golge.filter(ImageFilter.GaussianBlur(8 * olcek))
+    golge.putalpha(yazi.getchannel("A").point(lambda v: int(v * 0.42)))
+    golge = golge.filter(ImageFilter.GaussianBlur(4 * olcek))
     kaydir = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    kaydir.paste(golge, (0, int(5 * olcek)))
+    kaydir.paste(golge, (0, int(3 * olcek)))
     katman = Image.alpha_composite(katman, kaydir)
     katman = Image.alpha_composite(katman, yazi)
 

@@ -938,7 +938,20 @@ class SmartRouter:
         icerik = []
         for parca in parcalar or []:
             if parca.get("image"):
-                icerik.append(types.Part.from_bytes(data=parca["image"], mime_type=parca.get("mime") or "image/jpeg"))
+                image_kwargs = {"data": parca["image"], "mime_type": parca.get("mime") or "image/jpeg"}
+                resolution = str(parca.get("media_resolution") or "").upper()
+                if resolution in {"HIGH", "MEDIA_RESOLUTION_HIGH"}:
+                    levels = getattr(types, "PartMediaResolutionLevel", None)
+                    image_kwargs["media_resolution"] = getattr(levels, "MEDIA_RESOLUTION_HIGH", "MEDIA_RESOLUTION_HIGH")
+                    try:
+                        image_part = types.Part.from_bytes(**image_kwargs)
+                    except TypeError:
+                        # Eski SDK'larda parametre yoksa, görsel girdisini yine de kullan.
+                        image_kwargs.pop("media_resolution", None)
+                        image_part = types.Part.from_bytes(**image_kwargs)
+                else:
+                    image_part = types.Part.from_bytes(**image_kwargs)
+                icerik.append(image_part)
             elif str(parca.get("text") or "").strip():
                 icerik.append(types.Part.from_text(text=str(parca["text"])))
         if not icerik:

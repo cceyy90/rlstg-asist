@@ -20,6 +20,7 @@ from PIL import Image, ImageFilter, ImageStat
 
 from core.agentic import _istek_profili, _object_state_or_empty, _run_timed
 from core.config import KAPAK_MODELLERI
+from core.dikey import HDR_TO_SDR_FILTER, _kare_olcumu
 from core.media import FFMPEG_BIN
 from core.otv_kilidi import vergi_kilidi_talimati
 from core.prompts import durumu_metne_donustur, kullanici_notu_kurallari, kullanici_notu_temizle
@@ -28,34 +29,38 @@ from core.schemas import KAPAK_KARE_SCHEMA
 ADAY_ADEDI = 16
 GEMINI_ADAY_MAX = 10
 ADAY_MIN_ARALIK = 0.25          # saniye: bu kadar yakın kareler tekrar sayılır
-ADAY_YUKSEKLIK = 720            # Gemini'ye giden küçük karelerin yüksekliği
+ADAY_YUKSEKLIK = 960            # 10 aday × 960 px; ayrıntı ve maliyet arasında sınırlı artış
 IPUCU_BONUSU = 0.15             # yerel seçimde ipucuna yakın kareye bonus
 IPUCU_YAKINLIK = 1.0            # saniye
 
 AGIRLIKLAR = {
-    "ozne_netligi": 0.25,
-    "ust_alan_temizligi": 0.25,
-    "kompozisyon": 0.20,
-    "keskinlik": 0.15,
-    "baslik_uyumu": 0.15,
+    "ozne_netligi": 0.23,
+    "ust_alan_temizligi": 0.22,
+    "kompozisyon": 0.18,
+    "keskinlik": 0.17,
+    "pozlama": 0.10,
+    "baslik_uyumu": 0.10,
 }
-# Kapı: bulanık ya da yazı alanı dolu kare seçilemez.
+# Model, bulanık/aşırı pozlu, öznesi kapanmış veya yazı alanı dolu kareyi seçemez.
 KESKINLIK_ESIGI = 4
 UST_ALAN_ESIGI = 4
+OZNE_NETLIGI_ESIGI = 4
+POZLAMA_ESIGI = 4
 
 KARE_UZMAN_PROMPTU = (
     "Sen Instagram Reels kapak art direktörüsün. Sana bir videodan çıkarılmış ADAY KARELER ve seçilmiş kapak başlığı verilecek. "
     "Başlık bu karenin ÜST kısmına (yaklaşık %22-45 bölgesine) yazılacak; karenin ana öznesi (araç) alt-orta bölgede (%45-72) görünecek. "
     "Görevin: bu başlıkla birlikte telefonda küçük önizlemede en çok tıklanacak kareyi seçmek.\n\n"
     "HER KAREYİ 0-10 PUANLA:\n"
-    "- ozne_netligi: Ana özne bütün, tanınabilir ve ilgi çekici mi? Yarım kesilmiş, uzak, önü engellenmiş özne düşük.\n"
+    "- ozne_netligi: Ana özne bütün, tanınabilir ve görünür mü? Yarım kesilmiş, uzak, kapanmış özne; kişi/yüz varsa kapanmış ya da kadraj dışı yüz düşük.\n"
     "- ust_alan_temizligi: Üst %20-45 bölgesinde logo, yüz, ekran yazısı, önemli detay, parlak ışık kaynağı var mı? Temiz gökyüzü/arka plan yüksek; yazının altında kalacak önemli detay düşük.\n"
     "- kompozisyon: Özne alt-orta bölgede mi, açı çekici mi (3/4 ön açı, yakın plan far/iç mekan gibi dikkat çekici anlar), ışık güzel mi?\n"
-    "- keskinlik: Odak keskin mi? Hareket bulanıklığı, geçiş/fade karesi, siyah veya aşırı parlak kare düşük.\n"
+    "- keskinlik: Ana özne gerçekten odakta mı? Hareket bulanıklığı, netlik kaybı veya geçiş/fade karesi düşük.\n"
+    "- pozlama: Önemli detaylar gölgede kaybolmuş ya da parlak alanlarda patlamış mı? Bariz karanlık/aşırı parlak kare düşük.\n"
     "- baslik_uyumu: Görüntü başlığın vaadini destekliyor mu? (Fiyat başlığına araç net görünmeli; teknoloji başlığına ilgili detay.)\n\n"
     "KURALLAR:\n"
     "- Videoda zaten büyük metin/filigran/altyazı olan kareler, yazı karışacağı için düşük ust_alan_temizligi alır.\n"
-    "- secilen_kare: genel olarak en iyi KARENİN numarası; keskinliği veya üst alan temizliği 4'ün altında olan kare seçilemez.\n"
+    "- secilen_kare: genel olarak en iyi KARENİN numarası; özne_netligi, keskinlik, pozlama veya üst alan temizliği 4'ün altında olan kare seçilemez.\n"
     "- Her karenin gerekçesi tek kısa cümle olsun."
 )
 
@@ -94,10 +99,17 @@ def aday_zamanlari(sure, ipucu=None, adet=ADAY_ADEDI):
     return sonuc
 
 
-def kare_cikar(video_yolu, saniye, hedef_yolu, max_yukseklik=None, zaman_asimi=60, vf=None):
-    """Videodan tek kare (JPG) çıkarır. Başarılıysa True."""
+def kare_cikar(video_yolu, saniye, hedef_yolu, max_yukseklik=None, zaman_asimi=60, vf=None, hdr=False):
+    """Videodan yüksek kaliteli kare çıkarır. Başarılıysa True.
+
+    Final PNG karesi kayıpsız ara kaynak olur; JPEG adaylar 4:4:4/q:v2 yazılır.
+    Final karede ölçek sınırı uygulanmaz. HDR girdiler yalnızca açık PQ/HLG
+    tespitinde SDR'a tone-map edilir; başka durumda çözünürlük kaynakta kalır.
+    """
     komut = [FFMPEG_BIN, "-y", "-ss", f"{float(saniye):.3f}", "-i", str(video_yolu), "-frames:v", "1"]
     filtreler = []
+    if hdr:
+        filtreler.append(HDR_TO_SDR_FILTER)
     if max_yukseklik:
         filtreler.append(f"scale=-2:'min({int(max_yukseklik)},ih)'")
     if vf:
@@ -105,7 +117,10 @@ def kare_cikar(video_yolu, saniye, hedef_yolu, max_yukseklik=None, zaman_asimi=6
         filtreler.append(vf)
     if filtreler:
         komut += ["-vf", ",".join(filtreler)]
-    komut += ["-q:v", "2", str(hedef_yolu)]
+    if Path(hedef_yolu).suffix.lower() == ".png":
+        komut += ["-pix_fmt", "rgb24", str(hedef_yolu)]
+    else:
+        komut += ["-q:v", "2", "-pix_fmt", "yuvj444p", str(hedef_yolu)]
     try:
         sonuc = subprocess.run(komut, capture_output=True, text=True, timeout=zaman_asimi)
     except Exception:
@@ -118,18 +133,40 @@ def kare_cikar(video_yolu, saniye, hedef_yolu, max_yukseklik=None, zaman_asimi=6
 _LAPLACE = ImageFilter.Kernel((3, 3), (0, 1, 0, 1, -4, 1, 0, 1, 0), scale=1, offset=128)
 
 
+def _pozlama_skoru(parlaklik, karanlik_orani, patlak_orani):
+    """0-1 exposure ölçüsü; siyah/beyaz kırpılmayı ortalama parlaklığa ekler."""
+    if parlaklik <= 18 or parlaklik >= 240:
+        return 0.0
+    if parlaklik < 45:
+        ortalama_skoru = (parlaklik - 18) / 27
+    elif parlaklik > 210:
+        ortalama_skoru = (240 - parlaklik) / 30
+    else:
+        ortalama_skoru = 1.0
+    kirpilma_skoru = 1.0 - max(karanlik_orani / 0.85, patlak_orani / 0.55)
+    return round(max(0.0, min(1.0, ortalama_skoru, kirpilma_skoru)), 4)
+
+
 def kare_kalitesi(yol):
-    """Keskinlik (Laplace varyansı), parlaklık, kontrast ve küçük imza."""
+    """Keskinlik, pozlama/kırpılma, kontrast ve küçük imza."""
     with Image.open(yol) as im:
         gri = im.convert("L")
     gri.thumbnail((320, 320))
     istatistik = ImageStat.Stat(gri)
     keskinlik = ImageStat.Stat(gri.filter(_LAPLACE)).var[0]
+    histogram = gri.histogram()
+    piksel_sayisi = max(1, sum(histogram))
+    karanlik_orani = sum(histogram[:16]) / piksel_sayisi
+    patlak_orani = sum(histogram[240:]) / piksel_sayisi
+    parlaklik = float(istatistik.mean[0])
     imza = list(gri.resize((16, 16)).tobytes())
     return {
         "keskinlik": float(keskinlik),
-        "parlaklik": float(istatistik.mean[0]),
+        "parlaklik": parlaklik,
         "kontrast": float(istatistik.stddev[0]),
+        "karanlik_orani": karanlik_orani,
+        "patlak_orani": patlak_orani,
+        "pozlama": _pozlama_skoru(parlaklik, karanlik_orani, patlak_orani),
         "imza": imza,
     }
 
@@ -137,7 +174,7 @@ def kare_kalitesi(yol):
 def yerel_skor(kalite, azami_keskinlik):
     """0-1 arası yerel kalite: göreli keskinlik + pozlama + kontrast."""
     goreli = min(1.0, kalite["keskinlik"] / azami_keskinlik) if azami_keskinlik > 0 else 0.0
-    pozlama = 1.0 if 45 <= kalite["parlaklik"] <= 210 else 0.4
+    pozlama = float(kalite.get("pozlama", 0.4))
     kontrast = min(1.0, kalite["kontrast"] / 60.0)
     return round(0.55 * goreli + 0.25 * pozlama + 0.20 * kontrast, 4)
 
@@ -146,10 +183,11 @@ def _imza_farki(a, b):
     return sum(abs(x - y) for x, y in zip(a, b)) / max(1, len(a))
 
 
-def adaylari_hazirla(video_yolu, sure, ipucu, klasor, log, adet=ADAY_ADEDI):
-    """Küçük aday kareleri çıkarır, eler ve zamana göre sıralı liste döndürür.
+def adaylari_hazirla(video_yolu, sure, ipucu, klasor, log, adet=ADAY_ADEDI, hdr=False):
+    """Aday kareleri 960 px'e kadar çıkarır, kaliteye göre eler ve sıralar.
 
-    Her öğe: {id, saniye, yol, kalite, yerel_skor}.
+    Her öğe: {id, saniye, yol, kalite, yerel_skor}. Kaynak çözünürlük küçükse
+    büyütülmez; HDR kaynakta adaylar da nihai kapakla aynı şekilde tone-map edilir.
     """
     klasor = Path(klasor)
     klasor.mkdir(parents=True, exist_ok=True)
@@ -158,7 +196,7 @@ def adaylari_hazirla(video_yolu, sure, ipucu, klasor, log, adet=ADAY_ADEDI):
     def _cikar(sira_zaman):
         sira, t = sira_zaman
         yol = klasor / f"aday_{sira:02d}.jpg"
-        if not kare_cikar(video_yolu, t, yol, max_yukseklik=ADAY_YUKSEKLIK):
+        if not kare_cikar(video_yolu, t, yol, max_yukseklik=ADAY_YUKSEKLIK, hdr=hdr):
             return None
         try:
             return {"saniye": t, "yol": str(yol), "kalite": kare_kalitesi(yol)}
@@ -170,13 +208,17 @@ def adaylari_hazirla(video_yolu, sure, ipucu, klasor, log, adet=ADAY_ADEDI):
     if not ham:
         return []
 
-    # Siyah / aşırı parlak kareler.
-    pozlu = [x for x in ham if 18 <= x["kalite"]["parlaklik"] <= 240] or ham
-    # Bulanık kareler (medyanın %35'inin altı) — yeterli kare kalıyorsa.
+    # Aşırı karanlık/parlak ve ciddi biçimde kırpılmış kareler; hepsi kötüyse
+    # pipeline durmasın diye en azından en iyi mevcut karelerle devam edilir.
+    pozlu = [x for x in ham if x["kalite"]["pozlama"] >= 0.12] or ham
+    # Medyan eşiğine ek olarak en iyi karenin %15'inden düşük keskinlikleri ele:
+    # sahnelerin çoğu bulanıksa bile birkaç net kare varsa bulanık çoğunluk korunmasın.
     keskinlikler = sorted(x["kalite"]["keskinlik"] for x in pozlu)
     medyan = keskinlikler[len(keskinlikler) // 2]
-    keskin = [x for x in pozlu if x["kalite"]["keskinlik"] >= 0.35 * medyan]
-    adaylar = keskin if len(keskin) >= 4 else pozlu
+    azami_keskinlik = keskinlikler[-1]
+    keskinlik_esigi = max(0.35 * medyan, 0.15 * azami_keskinlik)
+    keskin = [x for x in pozlu if x["kalite"]["keskinlik"] >= keskinlik_esigi]
+    adaylar = keskin or pozlu
     azami = max(x["kalite"]["keskinlik"] for x in adaylar)
     for x in adaylar:
         x["yerel_skor"] = yerel_skor(x["kalite"], azami)
@@ -188,7 +230,7 @@ def adaylari_hazirla(video_yolu, sure, ipucu, klasor, log, adet=ADAY_ADEDI):
     secilen = sorted(secilen[:GEMINI_ADAY_MAX], key=lambda a: a["saniye"])
     for i, x in enumerate(secilen):
         x["id"] = i
-    log(f"🖼️ Kapak adayları: {len(zamanlar)} kare çıkarıldı → {len(secilen)} aday kaldı (bulanık/siyah/tekrar elendi).")
+    log(f"🖼️ Kapak adayları: {len(zamanlar)} kare çıkarıldı → {len(secilen)} aday kaldı (bulanık/aşırı pozlu/siyah/tekrar elendi).")
     return secilen
 
 
@@ -207,7 +249,12 @@ def agirlikli_skor(degerlendirme):
 
 def _kapidan_gecer(d):
     try:
-        return float(d.get("keskinlik")) >= KESKINLIK_ESIGI and float(d.get("ust_alan_temizligi")) >= UST_ALAN_ESIGI
+        return (
+            float(d.get("keskinlik")) >= KESKINLIK_ESIGI
+            and float(d.get("ust_alan_temizligi")) >= UST_ALAN_ESIGI
+            and float(d.get("ozne_netligi")) >= OZNE_NETLIGI_ESIGI
+            and float(d.get("pozlama")) >= POZLAMA_ESIGI
+        )
     except (TypeError, ValueError):
         return False
 
@@ -275,7 +322,11 @@ def _gemini_parcalari(adaylar, baslik, video_state, fact_state, editorial_state)
     parcalar = [{"text": "\n\n".join(durumu_metne_donustur(k, v) for k, v in baglam.items())}]
     for x in adaylar:
         parcalar.append({"text": f"KARE {x['id']} (videonun {x['saniye']:.1f}. saniyesi):"})
-        parcalar.append({"image": Path(x["yol"]).read_bytes(), "mime": "image/jpeg"})
+        parcalar.append({
+            "image": Path(x["yol"]).read_bytes(),
+            "mime": "image/jpeg",
+            "media_resolution": "MEDIA_RESOLUTION_HIGH",
+        })
     parcalar.append({"text": "Yukarıdaki karelerin her birini puanla ve en iyisini seç."})
     return parcalar
 
@@ -310,7 +361,7 @@ def kare_sec_ai(router, adaylar, baslik, video_state, fact_state, editorial_stat
 
 def kapak_karesi_sec(router, video_yolu, sure, baslik, video_state, fact_state, editorial_state, log,
                      klasor, kullanici_notu="", kare_filtre=None):
-    """Kapak karesini seçer ve TAM ÇÖZÜNÜRLÜKLÜ halini `klasor/kapak_kare.jpg` yapar.
+    """Kapak karesini seçer ve TAM ÇÖZÜNÜRLÜKLÜ halini `klasor/kapak_kare.png` yapar.
 
     `kare_filtre` verilirse yalnızca TAM ÇÖZÜNÜRLÜKLÜ kareye uygulanır (teslim
     edilecek kadraj, bkz. core.dikey.dikey_filtresi): kapak görseli videoyla
@@ -323,7 +374,10 @@ def kapak_karesi_sec(router, video_yolu, sure, baslik, video_state, fact_state, 
         ipucu = float(_object_state_or_empty(video_state).get("kapak_ani_saniye"))
     except (TypeError, ValueError):
         ipucu = None
-    adaylar = adaylari_hazirla(video_yolu, sure, ipucu, klasor / "adaylar", log)
+    _boyut, hdr = _kare_olcumu(video_yolu)
+    if hdr:
+        log("🌈 HDR kaynak tespit edildi; aday ve final kapak kareleri SDR'a tone-map edilecek.")
+    adaylar = adaylari_hazirla(video_yolu, sure, ipucu, klasor / "adaylar", log, hdr=hdr)
     rapor = {"kaynak": "orta_nokta", "degerlendirmeler": []}
     if adaylar:
         secilen, rapor = kare_sec_ai(router, adaylar, baslik, video_state, fact_state, editorial_state, log, kullanici_notu, ipucu)
@@ -334,8 +388,8 @@ def kapak_karesi_sec(router, video_yolu, sure, baslik, video_state, fact_state, 
             saniye = ipucu if ipucu is not None and 0 <= ipucu <= float(sure) else float(sure) * 0.3
         except (TypeError, ValueError):
             saniye = 0.5
-    hedef = klasor / "kapak_kare.jpg"
-    if not kare_cikar(video_yolu, saniye, hedef, vf=kare_filtre):
+    hedef = klasor / "kapak_kare.png"
+    if not kare_cikar(video_yolu, saniye, hedef, vf=kare_filtre, hdr=hdr):
         return None
     log(f"🖼️ Kapak karesi seçildi: {saniye:.2f}. saniye ({rapor.get('kaynak')}).")
     return {"saniye": round(float(saniye), 2), "yol": str(hedef), "kaynak": rapor.get("kaynak"), "rapor": rapor}
