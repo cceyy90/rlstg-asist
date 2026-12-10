@@ -227,7 +227,11 @@ Akış (video modu, render adımının içinde; hiçbir adım üretimi bloke etm
 
 ## 3d. Altyazı (`core/altyazi.py`)
 
-Render öncesi, nihai TTS WAV'ından ölçülen zamanlarla ASS altyazı üretilir ve ffmpeg `subtitles` (libass) filtresiyle zincirin SONUNA eklenir (dikey kompozisyon/kapak sonrası). Metin = TTS'e giden segmentler (kelime kaybı yok). Zaman: `silencedetect` ile konuşma/sessizlik ölçülür, kelimeler okunuş uzunluğuyla orantılı dağıtılır, cümle/konuşmacı sınırları ölçülen duraklara çapalanır. Güvenilirlik kapısı (çapa oranı ≥%50, hız tutarlılığı) geçilemezse veya libass/font yoksa altyazı ÜRETİLMEZ; render altyazısız sürer. DUO'da konuşmacı rengi: female pembe, male mavi; SOLO beyaz. `ALTYAZI_AKTIF=0` kapatır. SES_HIZ_CARPANI / senkron mantığına dokunmaz.
+Render öncesi, nihai TTS WAV'ından ölçülen zamanlarla ASS altyazı üretilir ve ffmpeg `subtitles` (libass) filtresiyle zincirin SONUNA eklenir (dikey kompozisyon/kapak sonrası). Metin = TTS'e giden segmentler (kelime kaybı yok). Zaman: `silencedetect` ile konuşma/sessizlik ölçülür, kelimeler okunuş uzunluğuyla orantılı dağıtılır, cümle/konuşmacı sınırları ölçülen duraklara çapalanır. Güvenilirlik kapısı (çapa oranı ≥%50, hız tutarlılığı) geçilemezse veya libass/font yoksa altyazı ÜRETİLMEZ; render altyazısız sürer. DUO'da konuşmacı rengi: female pembe, male mavi; SOLO beyaz. `ALTYAZI_AKTIF=0` kapatır.
+
+Tasarım: her satır kendi metni kadar geniş, yuvarlatılmış yarı saydam zemin; iki satır yapışık tek basamaklı şekil (sıkı satır aralığı). Boyut em pikseliyle (`METIN_EM_PX`) ölçülür; libass Fontsize'ı winAscent+winDescent'e ölçeklediği için ASS Fontsize buradan türetilir. Blok alt kenarı alttan 450 px (Reels/Shorts alt açıklama barı üstü). Kapaklı render'da altyazı, kapak başlığı tamamen kaybolana kadar (`media.kapak_yazi_bitis_saniyesi()`) gösterilmez.
+
+Kapak başlığı: `cover_titles.turkce_karakter_duzelt` ASCII'ye inmiş yaygın kelimeleri (diger→diğer, aracin→aracın) düzeltir; Hook promptu Türkçe karakteri zorunlu kılar. SES_HIZ_CARPANI / senkron mantığına dokunmaz.
 
 ## 4. Ses modu sözleşmesi
 

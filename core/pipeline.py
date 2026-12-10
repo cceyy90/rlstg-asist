@@ -52,7 +52,7 @@ from core.prompts import (
     kullanici_notu_icerik, kullanici_notu_kurallari, kullanici_notu_temizle,
 )
 from core.media import (
-    gecici_dosya_yolu, video_ve_sesi_birlestir,
+    gecici_dosya_yolu, kapak_yazi_bitis_saniyesi, video_ve_sesi_birlestir,
     medya_raporu, video_suresini_al,
 )
 from core.kapak import kapak_hazirla
@@ -1476,7 +1476,7 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
                 if boyut:
                     altyazi = _run_timed(
                         log_ekle, "Altyazı zamanlama + ASS",
-                        lambda: altyazi_hazirla((duo_script or {}).get('segments') or [], ses_dosyasi, boyut[0], boyut[1], log_ekle, altyazi_klasoru, duo=(ses_modu == 'DUO')),
+                        lambda: altyazi_hazirla((duo_script or {}).get('segments') or [], ses_dosyasi, boyut[0], boyut[1], log_ekle, altyazi_klasoru, duo=(ses_modu == 'DUO'), baslangic=(kapak_yazi_bitis_saniyesi() if kapak else 0.0)),
                     )
                 else:
                     log_ekle('⚠️ Altyazı atlandı: görüntü boyutu okunamadı.')

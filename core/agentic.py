@@ -527,6 +527,8 @@ KAPAK_FORMAT_KURALI = (
     "Her alternatif farklı açı/duygu/formül kullansın (şok rakam, efsane çürütme, negatif uyarı, Türkiye mağduriyeti, ters köşe). "
     "Üst ve alt aynı cümleyi tekrar etmesin; marka adını tek başına başlık yapma; 'YENİ VİDEO' gibi boş kalıplar yasak.\n"
     "Her alternatifte vurgu alanına alt başlıktan BİREBİR 1-3 kelimelik en önemli ifadeyi yaz (rakam, isim veya sonuç); kapakta altın sarısı vurgulanır.\n"
+    "TÜRKÇE KARAKTER ZORUNLU: ç, ğ, ı, İ, ö, ş, ü harflerini eksiksiz kullan; 'diger', 'aracin', 'ozellik' gibi ASCII yazım YASAK "
+    "(doğrusu: 'diğer', 'aracın', 'özellik'). Bu kural üst, alt ve vurgu alanlarının hepsi için geçerli.\n"
     "kapak_metni alanına en güçlü alternatifin ust değerini aynen yaz.\n"
     "Örnek: ust='BU SUV NORMAL DEĞİL' / alt='Aile arabası gibi duruyor ama değil'."
 )

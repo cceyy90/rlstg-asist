@@ -163,9 +163,52 @@ def _cumle_duzeni(metin: str) -> str:
     return " ".join(cikti)
 
 
+# Model bazen başlığı ASCII'ye indirip yazıyor ("diger aracin"). Yalnızca
+# Türkçede ASCII hâli başka bir kelime OLMAYAN, sık geçen kelimeler düzeltilir
+# (belirsiz olanlara dokunulmaz: "araci", "fiyat" gibi). Ek almış biçimler kök
+# eşleşmesiyle değil tam kelimeyle düzeltilir.
+_ASCII_DUZELTME = {
+    "diger": "diğer", "digeri": "diğeri", "digerleri": "diğerleri", "diğer": "diğer",
+    "aracin": "aracın", "aracini": "aracını", "araclar": "araçlar", "araclari": "araçları",
+    "arac": "araç", "aractan": "araçtan", "aracta": "araçta",
+    "turkiye": "Türkiye", "turkiyede": "Türkiye'de", "turk": "Türk",
+    "fiyati": "fiyatı", "fiyatini": "fiyatını", "fiyatlari": "fiyatları",
+    "ozellik": "özellik", "ozellikleri": "özellikleri", "ozelligi": "özelliği",
+    "guc": "güç", "gucu": "gücü", "hiz": "hız", "hizi": "hızı", "hizli": "hızlı",
+    "sasirtti": "şaşırttı", "sasirtici": "şaşırtıcı", "soyledi": "söyledi",
+    "simdi": "şimdi", "cok": "çok", "gibi": "gibi", "degil": "değil", "degisti": "değişti",
+    "yeni": "yeni", "icin": "için", "ustunde": "üstünde", "uzerinde": "üzerinde",
+    "goruyor": "görüyor", "gordu": "gördü", "ogren": "öğren", "dogru": "doğru",
+    "yapay": "yapay", "zekasi": "zekâsı", "surucu": "sürücü", "surucusuz": "sürücüsüz",
+    "suruyor": "sürüyor", "surus": "sürüş", "sarj": "şarj", "otomobil": "otomobil",
+    "musteri": "müşteri", "ucuz": "ucuz", "pahali": "pahalı", "kisa": "kısa", "uzun": "uzun",
+    "niyetini": "niyetini", "okuyor": "okuyor", "basladi": "başladı", "buyuk": "büyük",
+    "kucuk": "küçük", "guzel": "güzel", "gercek": "gerçek", "gercekten": "gerçekten",
+    "kotu": "kötü", "ilk": "ilk", "once": "önce", "sonra": "sonra", "boyle": "böyle",
+    "soyle": "şöyle", "tum": "tüm", "butun": "bütün", "acikladi": "açıkladı",
+}
+
+
+def turkce_karakter_duzelt(metin: str) -> str:
+    """ASCII'ye indirilmiş yaygın Türkçe kelimeleri düzeltir (büyük/küçük harf korunur)."""
+    def _degistir(m):
+        soz = m.group(0)
+        if not soz.isascii():
+            return soz  # zaten Türkçe karakter taşıyor: dokunma
+        hedef = _ASCII_DUZELTME.get(soz.lower())
+        if not hedef or hedef == soz.lower():
+            return soz
+        if soz == tr_buyuk(soz) and len(soz) > 1:
+            return tr_buyuk(hedef)
+        if soz[:1] == tr_buyuk(soz[:1]):
+            return tr_buyuk(hedef[:1]) + hedef[1:]
+        return hedef
+    return re.sub(r"[A-Za-zÇĞİÖŞÜçğıöşüâîû]+", _degistir, str(metin or ""))
+
+
 def ust_baslik_duzenle(metin: str) -> str:
     """ÜST BAŞLIK: 2-4 kelime, TAMAMI BÜYÜK HARF; noktalama sadeleştirilir."""
-    metin = _temizle(metin).rstrip(".…:;,!")
+    metin = turkce_karakter_duzelt(_temizle(metin)).rstrip(".…:;,!")
     if not metin:
         return ""
     if kelime_sayisi(metin) > UST_MAX_KELIME:
@@ -193,7 +236,7 @@ def _kirpik_sonu_temizle(metin: str) -> str:
 
 def alt_baslik_duzenle(metin: str) -> str:
     """Alt başlık: 4-7 kelime, cümle düzeni (yalnızca ilk harf büyük)."""
-    metin = _cumle_duzeni(metin)
+    metin = _cumle_duzeni(turkce_karakter_duzelt(metin))
     if not metin:
         return ""
     if kelime_sayisi(metin) > ALT_MAX_KELIME:
@@ -240,7 +283,7 @@ def vurgu_coz(alt: str, aday: str = "") -> str:
     """Ajanın verdiği vurgu alt başlıkta BİREBİR geçiyorsa (büyük/küçük harf
     farkı önemsiz, 1-4 kelime) onu; yoksa yerel yedeği döndürür."""
     alt = str(alt or "")
-    aday = _temizle(aday).strip(" ,.;:!?")
+    aday = turkce_karakter_duzelt(_temizle(aday)).strip(" ,.;:!?")
     if aday and 1 <= kelime_sayisi(aday) <= 4:
         konum = tr_kucuk(alt).find(tr_kucuk(aday))
         if konum >= 0:

@@ -33,10 +33,26 @@ FONT_DOSYASI = FONT_KLASORU / "Montserrat-ExtraBold.ttf"
 # Referans tuval 1080x1920 (kapakla aynı güvenli alanlar).
 REF_W, REF_H = 1080, 1920
 YAN_BOSLUK = 130            # sağ aksiyon sütunu + kenar güvenli payı
-ALT_BOSLUK = 540            # Reels alt arayüzü (≥480) üstünde
-FONT_PX = 60
-PLAKA_YAN, PLAKA_DIKEY = 26, 14
-PLAKA_ALFA = 0x66           # 0=opak, FF=şeffaf; ~%60 koyu plaka
+# Blok alt kenarı ile görüntü altı arası. Reels'te kullanıcı adı + açıklama +
+# ses satırı, Shorts'ta başlık + kanal + abone düğmesi alttan ~%20-23'ü
+# (≈380-440 px) kaplar; 450 px bu barın hemen üstüdür (eski 540 metni
+# görüntünün ortasına fazla yaklaştırıyordu).
+ALT_BOSLUK = 450
+# Metin boyutu "em" (harf gövdesi) piksel olarak verilir. libass ASS Fontsize'ı
+# winAscent+winDescent toplamına ölçekler (Montserrat'ta 1.562 em); eski kod
+# Fontsize=60 verip plakayı 60 px'lik em ile ölçtüğü için plaka metinden çok
+# büyük, satır aralığı 1.56 em (çok açık) çıkıyordu. Artık ölçüm ve render aynı
+# em değerini kullanır.
+METIN_EM_PX = 40
+# Plaka (satır başına, metni saran yuvarlatılmış koyu zemin) — em oranları.
+PLAKA_YAN_EM = 0.34         # yatay iç boşluk
+PLAKA_UST_EM = 0.20         # büyük harf üstü iç boşluk (Ğ/İ/Ö noktaları ~bu payda)
+PLAKA_ALT_EM = 0.06         # kuyruklu harf (g, ç, ş) altı iç boşluk
+PLAKA_KOSE_EM = 0.24        # köşe yarıçapı
+PLAKA_ALFA = 0x5C           # 0=opak, FF=şeffaf; ~%64 koyu
+# İki satırın genişlik farkı bundan küçükse plaka tek dikdörtgen olur
+# (anlamsız küçük basamak oluşmasın).
+PLAKA_BASAMAK_MIN_EM = 0.9
 MAKS_SATIR = 2
 MAKS_KELIME = 5
 MAKS_KARAKTER = 40
@@ -442,9 +458,46 @@ def kelime_zamanlari(segments, ses_yolu, log=None):
 
 # --- Bölme + ASS ------------------------------------------------------------
 
+_metrik_onbellek = {}
+
+
+def _font_metrikleri():
+    """(unitsPerEm, winAscent, winDescent, capHeight, descender) — em oranları için.
+
+    libass satır kutusunu OS/2 winAscent/winDescent ile kurar; plaka ve satır
+    konumları bu değerlerden hesaplanır ki metin plakanın tam ortasında dursun.
+    """
+    if "v" not in _metrik_onbellek:
+        import struct
+        veri = FONT_DOSYASI.read_bytes()
+        tablolar = {}
+        for i in range(struct.unpack(">H", veri[4:6])[0]):
+            etiket, _cs, ofset, _uz = struct.unpack(">4sIII", veri[12 + 16 * i:28 + 16 * i])
+            tablolar[etiket] = ofset
+        upem = struct.unpack(">H", veri[tablolar[b"head"] + 18:tablolar[b"head"] + 20])[0]
+        os2 = tablolar[b"OS/2"]
+        win_asc, win_desc = struct.unpack(">HH", veri[os2 + 74:os2 + 78])
+        from PIL import ImageFont
+        f = ImageFont.truetype(str(FONT_DOSYASI), 1000)
+        cap = -f.getbbox("H", anchor="ls")[1] / 1000.0
+        desc = f.getbbox("gjpqyÇŞ", anchor="ls")[3] / 1000.0
+        _metrik_onbellek["v"] = (upem, win_asc / upem, win_desc / upem, cap, desc)
+    return _metrik_onbellek["v"]
+
+
+def _em_px(olcek):
+    return METIN_EM_PX * olcek
+
+
+def _ass_fontsize(em_px):
+    """İstenen em pikselini veren ASS Fontsize (libass: Fontsize = winAsc+winDesc)."""
+    _u, win_asc, win_desc, _c, _d = _font_metrikleri()
+    return em_px * (win_asc + win_desc)
+
+
 def _olcer(px):
     from PIL import ImageFont
-    font = ImageFont.truetype(str(FONT_DOSYASI), int(round(px)))
+    font = ImageFont.truetype(str(FONT_DOSYASI), max(1, int(round(px))))
     return font, font.getlength
 
 
@@ -469,9 +522,9 @@ def _temiz(tok):
 def altyazi_olaylari(kelimeler, genislik=REF_W, yukseklik=REF_H, sure=None):
     """Kelimeleri okunur altyazı bloklarına böler: [{bas, bit, satirlar, konusmaci}]."""
     olcek = min(genislik / REF_W, yukseklik / REF_H)
-    px = FONT_PX * olcek
+    px = _em_px(olcek)
     _font, olc = _olcer(px)
-    azami = genislik - 2 * YAN_BOSLUK * olcek - 2 * PLAKA_YAN * olcek
+    azami = genislik - 2 * YAN_BOSLUK * olcek - 2 * PLAKA_YAN_EM * px
     bloklar, mevcut = [], []
 
     def _kapat():
@@ -536,20 +589,82 @@ def _ass_zaman(sn):
     return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
 
 
+def _yuvarlak_cokgen(noktalar, r):
+    """Dik açılı çokgeni köşeleri yuvarlatılmış ASS çizim komutuna çevirir."""
+    n = len(noktalar)
+    parcalar = []
+    for i in range(n):
+        ax, ay = noktalar[i - 1]
+        px, py = noktalar[i]
+        bx, by = noktalar[(i + 1) % n]
+        da = math.hypot(ax - px, ay - py)
+        db = math.hypot(bx - px, by - py)
+        rr = min(r, da / 2, db / 2)
+        p1 = (px + (ax - px) * rr / da, py + (ay - py) * rr / da)
+        p2 = (px + (bx - px) * rr / db, py + (by - py) * rr / db)
+        c1 = (p1[0] + (px - p1[0]) * 0.55, p1[1] + (py - p1[1]) * 0.55)
+        c2 = (p2[0] + (px - p2[0]) * 0.55, p2[1] + (py - p2[1]) * 0.55)
+        komut = "m" if i == 0 else "l"
+        parcalar.append(f"{komut} {p1[0]:.1f} {p1[1]:.1f}")
+        parcalar.append(f"b {c1[0]:.1f} {c1[1]:.1f} {c2[0]:.1f} {c2[1]:.1f} {p2[0]:.1f} {p2[1]:.1f}")
+    return " ".join(parcalar)
+
+
+def plaka_cokgeni(cx, ust_y, satir_h, genislikler, basamak_min):
+    """Satır başına genişlikte, birbirine yapışık satır zeminlerinin dış hattı.
+
+    İki satır tek parça (basamaklı) şekil olur: yarı saydam zeminler üst üste
+    binip koyu bant oluşturmaz. Genişlik farkı küçükse tek dikdörtgene eşitlenir.
+    """
+    gen = list(genislikler)
+    if len(gen) == 2 and abs(gen[0] - gen[1]) < basamak_min:
+        gen = [max(gen)] * 2
+    sag, sol = [], []
+    for i, w in enumerate(gen):
+        y0, y1 = ust_y + i * satir_h, ust_y + (i + 1) * satir_h
+        sag += [(cx + w / 2, y0), (cx + w / 2, y1)]
+        sol += [(cx - w / 2, y0), (cx - w / 2, y1)]
+    noktalar = sag + list(reversed(sol))
+    # Ardışık aynı noktaları ve aynı doğrudaki ara noktaları at.
+    temiz = []
+    for nk in noktalar:
+        if not temiz or (abs(nk[0] - temiz[-1][0]) > 0.05 or abs(nk[1] - temiz[-1][1]) > 0.05):
+            temiz.append(nk)
+    if len(temiz) > 1 and abs(temiz[0][0] - temiz[-1][0]) < 0.05 and abs(temiz[0][1] - temiz[-1][1]) < 0.05:
+        temiz.pop()
+    sade = []
+    n = len(temiz)
+    for i in range(n):
+        a, b, c = temiz[i - 1], temiz[i], temiz[(i + 1) % n]
+        if (abs(a[0] - b[0]) < 0.05 and abs(b[0] - c[0]) < 0.05) or (abs(a[1] - b[1]) < 0.05 and abs(b[1] - c[1]) < 0.05):
+            continue
+        sade.append(b)
+    return sade
+
+
 def ass_olustur(olaylar, genislik=REF_W, yukseklik=REF_H, duo=False):
-    """Plaka (yarı saydam koyu dikdörtgen) + konuşmacı renkli metin; PlayRes = çıktı boyutu."""
+    """Satırı saran yuvarlatılmış koyu zemin + konuşmacı renkli metin; PlayRes = çıktı boyutu.
+
+    Her satır kendi metni kadar geniş, kendi zeminine sahip; satırlar birbirine
+    yapışık (sıkı satır aralığı). Metin libass satır metriklerine göre
+    zeminin tam ortasına oturtulur.
+    """
     olcek = min(genislik / REF_W, yukseklik / REF_H)
-    px = FONT_PX * olcek
-    font, olc = _olcer(px)
-    asc, desc = font.getmetrics()
-    satir_h = asc + desc
-    yan, dikey = PLAKA_YAN * olcek, PLAKA_DIKEY * olcek
-    alt_y = yukseklik - ALT_BOSLUK * olcek               # blok alt kenarı
+    em = _em_px(olcek)
+    _font, olc = _olcer(em)
+    _u, win_asc, _wd, cap, desc = _font_metrikleri()
+    fs = _ass_fontsize(em)
+    pad_x = PLAKA_YAN_EM * em
+    ust_pay = (cap + PLAKA_UST_EM) * em            # taban çizgisinden zemin üstüne
+    alt_pay = (desc + PLAKA_ALT_EM) * em           # taban çizgisinden zemin altına
+    satir_h = ust_pay + alt_pay
+    alt_y = yukseklik - ALT_BOSLUK * olcek          # blok alt kenarı
+    cx = genislik / 2
     stiller = ["Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"]
     for ad, renk in (("solo", RENKLER["solo"]), ("female", RENKLER["female"]), ("male", RENKLER["male"])):
         stiller.append(
-            f"Style: {ad},{FONT_ADI},{int(round(px))},{renk},{renk},&H00101014,&H80000000,0,0,0,0,100,100,0,0,1,"
-            f"{max(1, round(3 * olcek))},{max(0, round(2 * olcek))},5,0,0,0,1"
+            f"Style: {ad},{FONT_ADI},{fs:.2f},{renk},{renk},&H00101014,&H80000000,0,0,0,0,100,100,0,0,1,"
+            f"{max(1, round(1.5 * olcek))},0,8,0,0,0,1"
         )
     stiller.append("Style: plaka,Arial,20,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1")
     satirlar = [
@@ -559,26 +674,57 @@ def ass_olustur(olaylar, genislik=REF_W, yukseklik=REF_H, duo=False):
         "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
     for o in olaylar:
-        w = max(olc(s) for s in o["satirlar"]) + 2 * yan
-        h = len(o["satirlar"]) * satir_h + 2 * dikey
-        x0, y0 = (genislik - w) / 2, alt_y - h
+        n = len(o["satirlar"])
+        ust_y = alt_y - n * satir_h
+        genislikler = [olc(t) + 2 * pad_x for t in o["satirlar"]]
+        cizim = _yuvarlak_cokgen(
+            plaka_cokgeni(cx, ust_y, satir_h, genislikler, PLAKA_BASAMAK_MIN_EM * em),
+            PLAKA_KOSE_EM * em,
+        )
         bas, bit = _ass_zaman(o["bas"]), _ass_zaman(o["bit"])
         satirlar.append(
             f"Dialogue: 0,{bas},{bit},plaka,,0,0,0,,"
-            f"{{\\pos({x0:.1f},{y0:.1f})\\an7\\1c&H000000&\\1a&H{PLAKA_ALFA:02X}&\\bord0\\shad0\\p1}}"
-            f"m 0 0 l {w:.0f} 0 {w:.0f} {h:.0f} 0 {h:.0f}{{\\p0}}"
+            f"{{\\pos(0,0)\\an7\\1c&H000000&\\1a&H{PLAKA_ALFA:02X}&\\bord0\\shad0\\p1}}"
+            f"{cizim}{{\\p0}}"
         )
         stil = o["konusmaci"] if (duo and o["konusmaci"] in ("female", "male")) else "solo"
-        metin = "\\N".join(o["satirlar"])
-        satirlar.append(
-            f"Dialogue: 1,{bas},{bit},{stil},,0,0,0,,"
-            f"{{\\an5\\pos({genislik / 2:.1f},{y0 + h / 2:.1f})}}{metin}"
-        )
+        for i, metin in enumerate(o["satirlar"]):
+            taban = ust_y + i * satir_h + ust_pay
+            # \an8: y = libass satır kutusunun üstü; taban = üst + winAscent.
+            satirlar.append(
+                f"Dialogue: 1,{bas},{bit},{stil},,0,0,0,,"
+                f"{{\\an8\\pos({cx:.1f},{taban - win_asc * em:.1f})}}{metin}"
+            )
     return "\n".join(satirlar) + "\n"
 
 
-def altyazi_hazirla(segments, ses_yolu, genislik, yukseklik, log, klasor, duo=False):
-    """Render için {'ass_yolu','fontsdir','olay_sayisi'} veya None (altyazısız devam)."""
+def kapak_sonrasina_kaydir(olaylar, baslangic, min_sure=0.4):
+    """Kapak başlığı ekrandayken altyazı gösterilmez.
+
+    `baslangic` (sn) öncesinde biten bloklar atılır; içinden geçen blok
+    `baslangic`tan başlatılır (kalan görünür süresi min_sure'dan kısaysa atılır).
+    """
+    try:
+        baslangic = float(baslangic or 0.0)
+    except (TypeError, ValueError):
+        baslangic = 0.0
+    if baslangic <= 0:
+        return list(olaylar)
+    sonuc = []
+    for o in olaylar:
+        if o["bit"] - max(o["bas"], baslangic) < min_sure:
+            continue
+        yeni = dict(o)
+        yeni["bas"] = max(o["bas"], baslangic)
+        sonuc.append(yeni)
+    return sonuc
+
+
+def altyazi_hazirla(segments, ses_yolu, genislik, yukseklik, log, klasor, duo=False, baslangic=0.0):
+    """Render için {'ass_yolu','fontsdir','olay_sayisi'} veya None (altyazısız devam).
+
+    baslangic: bu saniyeden önce altyazı gösterilmez (kapak başlığı ekrandayken).
+    """
     try:
         if not altyazi_destekleniyor_mu():
             log("⚠️ Altyazı atlandı: ffmpeg build'inde libass (subtitles filtresi) veya font dosyası yok.")
@@ -587,6 +733,10 @@ def altyazi_hazirla(segments, ses_yolu, genislik, yukseklik, log, klasor, duo=Fa
         if not kelimeler:
             return None
         olaylar = altyazi_olaylari(kelimeler, genislik, yukseklik, sure)
+        if baslangic and baslangic > 0:
+            once = len(olaylar)
+            olaylar = kapak_sonrasina_kaydir(olaylar, baslangic)
+            log(f"🔤 Altyazı kapak başlığından sonra başlıyor: {float(baslangic):.1f}s ({once - len(olaylar)} blok kapak süresinde kaldı).")
         if not olaylar:
             return None
         ass = Path(klasor) / "altyazi.ass"
