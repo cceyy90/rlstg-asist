@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("GEMINI_API_KEY", "test-only")
@@ -215,6 +216,38 @@ class FfmpegKareTests(unittest.TestCase):
         self.assertIsNone(kapak_kare.kapak_karesi_sec(
             SimpleNamespace(), self.kok / "yok.mp4", 6.0, {}, {}, {}, {}, lambda m: None, self.kok / "k"))
 
+    def test_hdr_filtreleri_yoksa_kapak_yanlis_renkli_kare_uretmeden_atlanir(self):
+        logs = []
+        with (
+            patch.object(kapak_kare, "_kare_olcumu", return_value=((360, 640), True)),
+            patch.object(kapak_kare, "_eksik_hdr_filtreleri", return_value=("zscale",)),
+            patch.object(kapak_kare, "adaylari_hazirla") as prepare,
+        ):
+            sonuc = kapak_kare.kapak_karesi_sec(
+                SimpleNamespace(), self.video, 6.0, {"ust": "HDR test"}, {}, {}, {},
+                logs.append, self.kok / "hdr_cover",
+            )
+
+        self.assertIsNone(sonuc)
+        prepare.assert_not_called()
+        self.assertIn("kapak atlanıyor", " ".join(logs))
+        self.assertIn("zscale", " ".join(logs))
+
+    def test_hdr_durumu_ve_boyut_okunamazsa_kapak_atlanir(self):
+        logs = []
+        with (
+            patch.object(kapak_kare, "_kare_olcumu", return_value=(None, False)),
+            patch.object(kapak_kare, "adaylari_hazirla") as prepare,
+        ):
+            sonuc = kapak_kare.kapak_karesi_sec(
+                SimpleNamespace(), self.video, 6.0, {"ust": "Test"}, {}, {}, {},
+                logs.append, self.kok / "unreadable_cover",
+            )
+
+        self.assertIsNone(sonuc)
+        prepare.assert_not_called()
+        self.assertIn("HDR durumu doğrulanamadı", " ".join(logs))
+
 
 class RenderTests(unittest.TestCase):
     def test_local_scrim_kontrast_saglar_fotografin_kalanini_degistirmez(self):
@@ -338,6 +371,62 @@ class RouterGorselTests(unittest.TestCase):
         self.assertEqual(2, len(yakalanan["icerik"]))
         self.assertEqual("uzun_metin", yakalanan["kw"]["profil"])
         self.assertEqual("MEDIA_RESOLUTION_HIGH", yakalanan["icerik"][1].media_resolution.level.value)
+
+    def test_eski_sdk_media_resolution_yoksa_uyariyla_standart_gorsel_fallbacki(self):
+        from google.genai import types
+
+        router = SmartRouter.__new__(SmartRouter)
+        yakalanan, girisler, loglar = {}, [], []
+
+        def sahte_istek(modeller, icerik, config, log, **kw):
+            yakalanan["icerik"] = icerik
+            kw["response_validator"](SimpleNamespace(text='{"ok": true}'))
+            return SimpleNamespace(text='{"ok": true}'), "fake"
+
+        router._make_request = sahte_istek
+        standart_from_bytes = types.Part.from_bytes
+
+        def eski_sdk_from_bytes(**kwargs):
+            girisler.append(dict(kwargs))
+            if "media_resolution" in kwargs:
+                raise TypeError("unexpected keyword argument 'media_resolution'")
+            return standart_from_bytes(**kwargs)
+
+        sema = {"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}}
+        with patch.object(types.Part, "from_bytes", side_effect=eski_sdk_from_bytes):
+            sonuc, _info = router.gorsel_analiz_et(
+                [
+                    {"image": b"image-a", "mime": "image/jpeg", "media_resolution": "MEDIA_RESOLUTION_HIGH"},
+                    {"image": b"image-b", "mime": "image/jpeg", "media_resolution": "MEDIA_RESOLUTION_HIGH"},
+                ],
+                "prompt", sema, loglar.append, model_listesi=["m"],
+            )
+
+        self.assertEqual({"ok": True}, sonuc)
+        self.assertEqual([True, False, False], ["media_resolution" in item for item in girisler])
+        self.assertEqual(2, len(yakalanan["icerik"]))
+        self.assertTrue(all(part.media_resolution is None for part in yakalanan["icerik"]))
+        self.assertEqual(1, sum("media_resolution" in line and "desteklemiyor" in line for line in loglar))
+
+    def test_standart_gorsel_gonderimi_high_resolution_olmadan_surur(self):
+        router = SmartRouter.__new__(SmartRouter)
+        yakalanan, loglar = {}, []
+
+        def sahte_istek(modeller, icerik, config, log, **kw):
+            yakalanan["icerik"] = icerik
+            kw["response_validator"](SimpleNamespace(text='{"ok": true}'))
+            return SimpleNamespace(text='{"ok": true}'), "fake"
+
+        router._make_request = sahte_istek
+        sema = {"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}}
+        sonuc, _info = router.gorsel_analiz_et(
+            [{"image": b"image", "mime": "image/jpeg"}], "prompt", sema,
+            loglar.append, model_listesi=["m"],
+        )
+
+        self.assertEqual({"ok": True}, sonuc)
+        self.assertIsNone(yakalanan["icerik"][0].media_resolution)
+        self.assertEqual([], loglar)
 
     def test_bos_icerik_hata(self):
         router = SmartRouter.__new__(SmartRouter)

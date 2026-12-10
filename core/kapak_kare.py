@@ -20,7 +20,7 @@ from PIL import Image, ImageFilter, ImageStat
 
 from core.agentic import _istek_profili, _object_state_or_empty, _run_timed
 from core.config import KAPAK_MODELLERI
-from core.dikey import HDR_TO_SDR_FILTER, _kare_olcumu
+from core.dikey import HDR_TO_SDR_FILTER, _eksik_hdr_filtreleri, _kare_olcumu
 from core.media import FFMPEG_BIN
 from core.otv_kilidi import vergi_kilidi_talimati
 from core.prompts import durumu_metne_donustur, kullanici_notu_kurallari, kullanici_notu_temizle
@@ -375,7 +375,17 @@ def kapak_karesi_sec(router, video_yolu, sure, baslik, video_state, fact_state, 
     except (TypeError, ValueError):
         ipucu = None
     _boyut, hdr = _kare_olcumu(video_yolu)
+    if _boyut is None and not hdr:
+        log("⚠️ Kaynak boyutu/HDR durumu doğrulanamadı; yanlış renk riski nedeniyle kapak seçimi atlandı.")
+        return None
     if hdr:
+        eksik = _eksik_hdr_filtreleri()
+        if eksik:
+            log(
+                "⚠️ HDR kapak dönüşümü için gerekli FFmpeg filtreleri kullanılamıyor "
+                f"({', '.join(eksik)}); renkleri yanlış gösterebilecek kare yerine kapak atlanıyor."
+            )
+            return None
         log("🌈 HDR kaynak tespit edildi; aday ve final kapak kareleri SDR'a tone-map edilecek.")
     adaylar = adaylari_hazirla(video_yolu, sure, ipucu, klasor / "adaylar", log, hdr=hdr)
     rapor = {"kaynak": "orta_nokta", "degerlendirmeler": []}
@@ -390,6 +400,8 @@ def kapak_karesi_sec(router, video_yolu, sure, baslik, video_state, fact_state, 
             saniye = 0.5
     hedef = klasor / "kapak_kare.png"
     if not kare_cikar(video_yolu, saniye, hedef, vf=kare_filtre, hdr=hdr):
+        if hdr:
+            log("⚠️ HDR kapak karesinin tone mapping'i başarısız; yanlış renkli SDR kapak üretmemek için kapak atlandı.")
         return None
     log(f"🖼️ Kapak karesi seçildi: {saniye:.2f}. saniye ({rapor.get('kaynak')}).")
     return {"saniye": round(float(saniye), 2), "yol": str(hedef), "kaynak": rapor.get("kaynak"), "rapor": rapor}

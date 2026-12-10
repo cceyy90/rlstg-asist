@@ -76,6 +76,43 @@ class HDRDetectionTests(unittest.TestCase):
         self.assertIn("tonemap=tonemap=hable", dikey.HDR_TO_SDR_FILTER)
         self.assertIn("transfer=bt709", dikey.HDR_TO_SDR_FILTER)
 
+    def test_ffmpeg_filtre_listesinde_eksik_hdr_filtreleri_bulunur(self):
+        sonuc = subprocess.CompletedProcess(
+            [str(media.FFMPEG_BIN), "-filters"], 0,
+            stdout="Filters:" + chr(10) + " .SC zscale V->V colorspace conversion",
+            stderr="",
+        )
+        with patch.object(dikey.subprocess, "run", return_value=sonuc):
+            self.assertEqual(("tonemap",), dikey._eksik_hdr_filtreleri())
+
+    def test_kare_olcum_basarisiz_olsa_da_ffmpeg_ciktisindaki_hdr_korunur(self):
+        with tempfile.TemporaryDirectory() as d:
+            kare = Path(d) / "probe.jpg"
+            hata = subprocess.CompletedProcess(
+                [str(media.FFMPEG_BIN), "-i", "hdr.mp4"], 1, stdout="",
+                stderr="Stream #0:0: Video: hevc, yuv420p10le(tv, bt2020nc/bt2020/smpte2084, progressive)",
+            )
+            with (
+                patch.object(dikey, "gecici_dosya_yolu", return_value=str(kare)),
+                patch.object(dikey.subprocess, "run", return_value=hata),
+            ):
+                self.assertEqual((None, True), dikey._kare_olcumu("hdr.mp4"))
+
+    def test_kare_dosyasi_okunamazsa_da_hdr_bilgisi_korunur(self):
+        with tempfile.TemporaryDirectory() as d:
+            kare = Path(d) / "probe.jpg"
+            hdr_log = "Stream #0:0: Video: hevc, yuv420p10le(tv, bt2020nc/bt2020/smpte2084, progressive)"
+
+            def sahte_run(komut, *args, **kwargs):
+                Path(komut[-1]).write_bytes(b"invalid image")
+                return subprocess.CompletedProcess(komut, 0, stdout="", stderr=hdr_log)
+
+            with (
+                patch.object(dikey, "gecici_dosya_yolu", return_value=str(kare)),
+                patch.object(dikey.subprocess, "run", side_effect=sahte_run),
+            ):
+                self.assertEqual((None, True), dikey._kare_olcumu("hdr.mp4"))
+
 
 @unittest.skipUnless(_ffmpeg_var(), "ffmpeg yok")
 class HDRToneMapTests(unittest.TestCase):
@@ -111,6 +148,72 @@ class HDRToneMapTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=30,
             )
             self.assertFalse(dikey._hdr_mi(probe.stderr), "analiz kopyası SDR transferinde olmalı")
+
+
+class HDRFilterFallbackTests(unittest.TestCase):
+    def test_hdr_filtreleri_eksikse_yanlis_renkli_sdr_kopya_yerine_orijinal_kullanilir(self):
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "hdr.mp4"
+            video.write_bytes(b"test hdr input")
+            log = _Log()
+            with (
+                patch.object(dikey, "_kare_olcumu", return_value=((1920, 1080), True)),
+                patch.object(dikey, "_eksik_hdr_filtreleri", return_value=("zscale", "tonemap")),
+                patch.object(dikey, "_kopya_kodla") as encode,
+            ):
+                yol, bilgi = dikey.analiz_kopyasi_olustur(str(video), log)
+
+            self.assertIsNone(yol, "filtre eksikken bozuk/yanlış renkli SDR kopya dönmemeli")
+            self.assertEqual("HDR tone-map filtreleri kullanılamıyor", bilgi["neden"])
+            encode.assert_not_called()
+            self.assertIn("orijinal HDR video verilecek", log.metin())
+            self.assertIn("yanlış renkli SDR kopya üretilmeyecek", log.metin())
+
+    def test_hdr_kodlama_hatasinda_tonemapsiz_sdr_geri_donus_yapilmaz(self):
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "hdr.mp4"
+            video.write_bytes(b"test hdr input")
+            log = _Log()
+            with (
+                patch.object(dikey, "_kare_olcumu", return_value=((1920, 1080), True)),
+                patch.object(dikey, "_eksik_hdr_filtreleri", return_value=()),
+                patch.object(dikey, "_ffprobe_bilgi_al", return_value={"duration": 3.0}),
+                patch.object(dikey, "_kopya_kodla", return_value=False) as encode,
+            ):
+                yol, bilgi = dikey.analiz_kopyasi_olustur(str(video), log, maks_mb=1.0)
+
+            self.assertIsNone(yol)
+            self.assertEqual("kopya üretilemedi", bilgi["neden"])
+            self.assertGreater(encode.call_count, 0)
+            self.assertTrue(all(c.args[5] is True for c in encode.call_args_list),
+                            "HDR kodlama hatasında hdr=False ile SDR taklidi yapılmamalı")
+            self.assertIn("yanlış renkli SDR kopya üretilmedi", log.metin())
+            self.assertIn("orijinal HDR video verilecek", log.metin())
+
+    def test_sdr_analiz_ve_kapak_karelerinde_hdr_filtreleri_uygulanmaz(self):
+        with tempfile.TemporaryDirectory() as d:
+            video = Path(d) / "sdr.mp4"
+            cover_frame = Path(d) / "cover.jpg"
+            analysis_copy = Path(d) / "analysis.mp4"
+            komutlar = []
+
+            def sahte_ffmpeg(komut, *args, **kwargs):
+                komutlar.append(komut)
+                Path(komut[-1]).write_bytes(b"x" * 2048)
+                return subprocess.CompletedProcess(komut, 0, stdout="", stderr="")
+
+            with patch.object(dikey.subprocess, "run", side_effect=sahte_ffmpeg):
+                self.assertTrue(dikey._kopya_kodla(
+                    video, analysis_copy, zaten_dikey=True, genislik=None, kbps=1000,
+                    hdr=False, ses_kopyala=False, zaman_asimi=30,
+                ))
+                self.assertTrue(kapak_kare.kare_cikar(video, 0, cover_frame, hdr=False))
+
+            self.assertEqual(2, len(komutlar))
+            for komut in komutlar:
+                filtre = komut[komut.index("-vf") + 1] if "-vf" in komut else ""
+                self.assertNotIn("zscale", filtre)
+                self.assertNotIn("tonemap", filtre)
 
 
 @unittest.skipUnless(_ffmpeg_var(), "ffmpeg yok")

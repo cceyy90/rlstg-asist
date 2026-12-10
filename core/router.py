@@ -936,19 +936,30 @@ class SmartRouter:
         """
         model_listesi = model_listesi or VIDEO_ANALIZ_MODELLERI
         icerik = []
+        high_resolution_supported = True
+        high_resolution_warning_logged = False
         for parca in parcalar or []:
             if parca.get("image"):
                 image_kwargs = {"data": parca["image"], "mime_type": parca.get("mime") or "image/jpeg"}
                 resolution = str(parca.get("media_resolution") or "").upper()
-                if resolution in {"HIGH", "MEDIA_RESOLUTION_HIGH"}:
+                if resolution in {"HIGH", "MEDIA_RESOLUTION_HIGH"} and high_resolution_supported:
                     levels = getattr(types, "PartMediaResolutionLevel", None)
                     image_kwargs["media_resolution"] = getattr(levels, "MEDIA_RESOLUTION_HIGH", "MEDIA_RESOLUTION_HIGH")
                     try:
                         image_part = types.Part.from_bytes(**image_kwargs)
-                    except TypeError:
-                        # Eski SDK'larda parametre yoksa, görsel girdisini yine de kullan.
+                    except TypeError as exc:
+                        if "media_resolution" not in str(exc).lower():
+                            raise
+                        # Eski SDK: açık uyarıyla bir kez standart görsel moduna dön.
                         image_kwargs.pop("media_resolution", None)
                         image_part = types.Part.from_bytes(**image_kwargs)
+                        high_resolution_supported = False
+                        if not high_resolution_warning_logged and callable(log_ekle):
+                            log_ekle(
+                                "⚠️ Kurulu google-genai SDK'sı media_resolution parametresini "
+                                "desteklemiyor; bu analizde görseller standart çözünürlükte gönderilecek."
+                            )
+                            high_resolution_warning_logged = True
                 else:
                     image_part = types.Part.from_bytes(**image_kwargs)
                 icerik.append(image_part)

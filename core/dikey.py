@@ -44,6 +44,27 @@ HDR_TO_SDR_FILTER = (
     "tonemap=tonemap=hable:desat=0,"
     "zscale=primaries=bt709:transfer=bt709:matrix=bt709:range=tv"
 )
+_HDR_TONE_MAP_FILTLERI = ("zscale", "tonemap")
+
+
+def _eksik_hdr_filtreleri():
+    """HDR→SDR zincirinin gerekli FFmpeg filtreleri yoksa isimlerini döndürür."""
+    try:
+        sonuc = subprocess.run(
+            [FFMPEG_BIN, "-hide_banner", "-filters"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if sonuc.returncode != 0:
+            return _HDR_TONE_MAP_FILTLERI
+        bulunanlar = set()
+        for satir in (sonuc.stdout or "").splitlines():
+            sutunlar = satir.split()
+            if len(sutunlar) >= 2:
+                bulunanlar.add(sutunlar[1])
+        return tuple(ad for ad in _HDR_TONE_MAP_FILTLERI if ad not in bulunanlar)
+    except Exception:
+        # Filtre listesini doğrulayamadıysak HDR'ı sessizce SDR saymak güvenli değil.
+        return _HDR_TONE_MAP_FILTLERI
 
 
 def _mb(yol):
@@ -78,19 +99,21 @@ def _hdr_mi(ffmpeg_ciktisi):
 def _kare_olcumu(video_yolu):
     """(görünen boyut, hdr_mi). Boyut, döndürme etiketi uygulanmış İLK kareden ölçülür."""
     kare = gecici_dosya_yolu("dikey_kontrol", "jpg")
+    hdr = False
     try:
         r = subprocess.run(
             [FFMPEG_BIN, "-hide_banner", "-y", "-i", str(video_yolu), "-frames:v", "1", "-q:v", "5", kare],
             capture_output=True, text=True, timeout=60,
         )
+        hdr = _hdr_mi(r.stderr or "")
         if r.returncode != 0 or not os.path.exists(kare):
-            return None, False
+            return None, hdr
         from PIL import Image
         with Image.open(kare) as im:
             boyut = im.size
-        return boyut, _hdr_mi(r.stderr or "")
+        return boyut, hdr
     except Exception:
-        return None, False
+        return None, hdr
     finally:
         temp_dosya_temizle(kare)
 
@@ -186,7 +209,13 @@ def analiz_kopyasi_olustur(video_yolu, log, maks_mb=None, zaman_asimi=None):
         boyut, hdr = _kare_olcumu(video_yolu)
         if not boyut:
             bilgi["neden"] = "yön ölçülemedi"
-            log("⚠️ Video yönü ölçülemedi; Gemini'ye orijinal video gönderilecek.")
+            if hdr:
+                log(
+                    "⚠️ HDR videonun yönü ölçülemedi; dönüştürülmüş kopya üretilmeden "
+                    "Gemini'ye orijinal HDR video verilecek."
+                )
+            else:
+                log("⚠️ Video yönü ölçülemedi; Gemini'ye orijinal video gönderilecek.")
             return None, bilgi
         bilgi["boyut"] = boyut
         bilgi["dikey"] = dikey_gerekli(boyut)     # True → render'da 9:16 kompozisyon şart
@@ -200,6 +229,16 @@ def analiz_kopyasi_olustur(video_yolu, log, maks_mb=None, zaman_asimi=None):
             return None, bilgi
 
         bilgi["gerekli"] = True
+        if hdr:
+            eksik = _eksik_hdr_filtreleri()
+            if eksik:
+                bilgi["neden"] = "HDR tone-map filtreleri kullanılamıyor"
+                log(
+                    "⚠️ HDR→SDR filtreleri doğrulanamadı/eksik "
+                    f"({', '.join(eksik)}); yanlış renkli SDR kopya üretilmeyecek, "
+                    "Gemini'ye orijinal HDR video verilecek."
+                )
+                return None, bilgi
         prob = _ffprobe_bilgi_al(str(video_yolu))
         sure = float(prob.get("duration") or 0.0)
         ses_kopyala, ses_kbps = _ses_ayarlari(prob)
@@ -251,7 +290,13 @@ def analiz_kopyasi_olustur(video_yolu, log, maks_mb=None, zaman_asimi=None):
 
         if not en_iyi:
             bilgi["neden"] = "kopya üretilemedi"
-            log("⚠️ Analiz kopyası üretilemedi; Gemini'ye orijinal video gönderilecek.")
+            if hdr:
+                log(
+                    "⚠️ HDR→SDR dönüşümü tüm analiz kademelerinde başarısız; "
+                    "yanlış renkli SDR kopya üretilmedi. Gemini'ye orijinal HDR video verilecek."
+                )
+            else:
+                log("⚠️ Analiz kopyası üretilemedi; Gemini'ye orijinal video gönderilecek.")
             return None, bilgi
 
         if en_iyi[1] > maks_mb:
