@@ -18,6 +18,16 @@ KAPAK_DONUK_SANIYE = 0.9       # donuk karenin geçiş başlamadan önceki süre
 KAPAK_GECIS_SANIYE = 0.4       # kapaktan videoya geçiş efekti süresi
 KAPAK_YAZI_SANIYE = 2.4        # başlık videonun bu saniyesine kadar tam görünür (geçişten sonra ~2 sn)
 KAPAK_YAZI_SOLMA_SANIYE = 0.4  # başlığın kaybolma süresi
+def kapak_yazi_bitis_saniyesi() -> float:
+    """Kapaklı render'da başlık katmanının TAMAMEN kaybolduğu çıktı saniyesi.
+
+    Video, KAPAK_DONUK_SANIYE'de xfade ile başlar; başlık videonun
+    KAPAK_YAZI_SANIYE'sinde solmaya başlar ve KAPAK_YAZI_SOLMA_SANIYE sürer.
+    Altyazı bu andan önce gösterilmez (başlıkla üst üste binmesin).
+    """
+    return KAPAK_DONUK_SANIYE + KAPAK_YAZI_SANIYE + KAPAK_YAZI_SOLMA_SANIYE
+
+
 KAPAK_GECIS_EFEKTI = os.environ.get("KAPAK_GECIS_EFEKTI", "fade").strip() or "fade"
 FINAL_AUDIO_SAMPLE_RATE = 48000
 FINAL_AUDIO_BITRATE = "192k"
