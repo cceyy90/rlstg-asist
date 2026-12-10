@@ -36,6 +36,35 @@ ANALIZ_CRF = 26
 KUCULTME_GENISLIKLERI = (1080, 720, 540)
 _SES_KOPYALANABILIR = {"aac", "mp3", "alac"}
 _HDR_TRC = ("arib-std-b67", "smpte2084")
+# PQ/HLG girişini gerçek HDR→SDR tone mapping ile Rec.709'a indirir.
+# zscale önce sahne ışığını lineerleştirir, tonemap vurguları sıkıştırır;
+# son zscale Rec.709 primaries/transfer/matrix üretir.
+HDR_TO_SDR_FILTER = (
+    "zscale=transfer=linear:npl=100,format=gbrpf32le,"
+    "tonemap=tonemap=hable:desat=0,"
+    "zscale=primaries=bt709:transfer=bt709:matrix=bt709:range=tv"
+)
+_HDR_TONE_MAP_FILTLERI = ("zscale", "tonemap")
+
+
+def _eksik_hdr_filtreleri():
+    """HDR→SDR zincirinin gerekli FFmpeg filtreleri yoksa isimlerini döndürür."""
+    try:
+        sonuc = subprocess.run(
+            [FFMPEG_BIN, "-hide_banner", "-filters"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if sonuc.returncode != 0:
+            return _HDR_TONE_MAP_FILTLERI
+        bulunanlar = set()
+        for satir in (sonuc.stdout or "").splitlines():
+            sutunlar = satir.split()
+            if len(sutunlar) >= 2:
+                bulunanlar.add(sutunlar[1])
+        return tuple(ad for ad in _HDR_TONE_MAP_FILTLERI if ad not in bulunanlar)
+    except Exception:
+        # Filtre listesini doğrulayamadıysak HDR'ı sessizce SDR saymak güvenli değil.
+        return _HDR_TONE_MAP_FILTLERI
 
 
 def _mb(yol):
@@ -52,39 +81,39 @@ def _boyutlar(genislik):
 
 
 def _hdr_mi(ffmpeg_ciktisi):
-    """`ffmpeg -i` çıktısındaki akış satırından 10/12-bit veya HDR bilgisini okur."""
-    for satir in (ffmpeg_ciktisi or "").splitlines():
+    """Yalnızca açık HDR transferi/metadata varsa True döndürür.
+
+    10-bit ve BT.2020, SDR içerikte de kullanılabildiğinden tek başına HDR kanıtı
+    değildir; bu nedenle SDR renk/parlaklığını yanlışlıkla tone-map etmeyiz.
+    """
+    cikti = ffmpeg_ciktisi or ""
+    for satir in cikti.splitlines():
         if " Video:" not in satir:
             continue
-        pix = re.search(r",\s*([a-z0-9_]+)\((?:tv|pc),", satir)
-        renk = re.search(r"\((?:tv|pc),\s*([^/,)]+)/([^/,)]+)/([^/,)]+)", satir)
-        pix_fmt = pix.group(1) if pix else ""
-        renk_uzayi, transfer, primaries = renk.groups() if renk else ("", "", "")
-        if any(etiket in pix_fmt for etiket in ("p10", "p12", "p16")):
+        satir = satir.lower()
+        if any(re.search(rf"\b{re.escape(transfer)}\b", satir) for transfer in _HDR_TRC):
             return True
-        if transfer in _HDR_TRC:
-            return True
-        if "bt2020" in renk_uzayi or "bt2020" in primaries:
-            return True
-    return False
+    return bool(re.search(r"(?:mastering display|content light level) metadata", cikti, re.I))
 
 
 def _kare_olcumu(video_yolu):
     """(görünen boyut, hdr_mi). Boyut, döndürme etiketi uygulanmış İLK kareden ölçülür."""
     kare = gecici_dosya_yolu("dikey_kontrol", "jpg")
+    hdr = False
     try:
         r = subprocess.run(
             [FFMPEG_BIN, "-hide_banner", "-y", "-i", str(video_yolu), "-frames:v", "1", "-q:v", "5", kare],
             capture_output=True, text=True, timeout=60,
         )
+        hdr = _hdr_mi(r.stderr or "")
         if r.returncode != 0 or not os.path.exists(kare):
-            return None, False
+            return None, hdr
         from PIL import Image
         with Image.open(kare) as im:
             boyut = im.size
-        return boyut, _hdr_mi(r.stderr or "")
+        return boyut, hdr
     except Exception:
-        return None, False
+        return None, hdr
     finally:
         temp_dosya_temizle(kare)
 
@@ -135,8 +164,9 @@ def _video_kbps(maks_mb, sure, ses_kbps):
 def _kopya_kodla(video_yolu, cikti, zaten_dikey, genislik, kbps, hdr, ses_kopyala, zaman_asimi):
     filtreler = []
     if hdr:
-        # Renk dönüşümü YALNIZCA analiz kopyasında; orijinale/render kaynağına uygulanmaz.
-        filtreler.append("colorspace=all=bt709:iall=bt2020:fast=1")
+        # Yalnızca analiz kopyasına uygulanır; color tag değiştirmek yerine
+        # PQ/HLG lineerleştirilir, tone-map edilir ve Rec.709'a dönüştürülür.
+        filtreler.append(HDR_TO_SDR_FILTER)
     if zaten_dikey:
         if genislik:
             filtreler.append(f"scale={int(genislik)}:-2,setsar=1")
@@ -179,7 +209,13 @@ def analiz_kopyasi_olustur(video_yolu, log, maks_mb=None, zaman_asimi=None):
         boyut, hdr = _kare_olcumu(video_yolu)
         if not boyut:
             bilgi["neden"] = "yön ölçülemedi"
-            log("⚠️ Video yönü ölçülemedi; Gemini'ye orijinal video gönderilecek.")
+            if hdr:
+                log(
+                    "⚠️ HDR videonun yönü ölçülemedi; dönüştürülmüş kopya üretilmeden "
+                    "Gemini'ye orijinal HDR video verilecek."
+                )
+            else:
+                log("⚠️ Video yönü ölçülemedi; Gemini'ye orijinal video gönderilecek.")
             return None, bilgi
         bilgi["boyut"] = boyut
         bilgi["dikey"] = dikey_gerekli(boyut)     # True → render'da 9:16 kompozisyon şart
@@ -193,13 +229,22 @@ def analiz_kopyasi_olustur(video_yolu, log, maks_mb=None, zaman_asimi=None):
             return None, bilgi
 
         bilgi["gerekli"] = True
+        if hdr:
+            eksik = _eksik_hdr_filtreleri()
+            if eksik:
+                bilgi["neden"] = "HDR tone-map filtreleri kullanılamıyor"
+                log(
+                    "⚠️ HDR→SDR filtreleri doğrulanamadı/eksik "
+                    f"({', '.join(eksik)}); yanlış renkli SDR kopya üretilmeyecek, "
+                    "Gemini'ye orijinal HDR video verilecek."
+                )
+                return None, bilgi
         prob = _ffprobe_bilgi_al(str(video_yolu))
         sure = float(prob.get("duration") or 0.0)
         ses_kopyala, ses_kbps = _ses_ayarlari(prob)
         kbps = _video_kbps(maks_mb, sure, ses_kbps)
         # Dikey videoda ilk adım çözünürlüğü korur (yalnızca bitrate sınırlanır).
         genislikler = (None,) + KUCULTME_GENISLIKLERI[1:] if zaten_dikey else KUCULTME_GENISLIKLERI
-        hdr_dusuruldu = False
         bitis = time.monotonic() + zaman_asimi
 
         denemeler = 0
@@ -213,16 +258,11 @@ def analiz_kopyasi_olustur(video_yolu, log, maks_mb=None, zaman_asimi=None):
                 break
             cikti = gecici_dosya_yolu("analiz", "mp4")
             ok = _kopya_kodla(video_yolu, cikti, zaten_dikey, genislik, kbps,
-                              hdr and not hdr_dusuruldu, ses_kopyala, kalan)
-            if not ok and hdr and not hdr_dusuruldu:
-                hdr_dusuruldu = True
-                temp_dosya_temizle(cikti)
-                ok = _kopya_kodla(video_yolu, cikti, zaten_dikey, genislik, kbps,
-                                  False, ses_kopyala, max(20.0, bitis - time.monotonic()))
+                              hdr, ses_kopyala, kalan)
             if not ok:
                 temp_dosya_temizle(cikti)
-                log(f"⚠️ Analiz kopyası adımı başarısız ({genislik or 'orijinal'} genişlik); "
-                    "bir sonraki kademe denenecek.")
+                log(f"⚠️ Analiz kopyası adımı başarısız ({genislik or 'orijinal'} genişlik; "
+                    f"HDR tone mapping={'aktif' if hdr else 'gereksiz'}); bir sonraki kademe denenecek.")
                 i += 1
                 continue
 
@@ -250,7 +290,13 @@ def analiz_kopyasi_olustur(video_yolu, log, maks_mb=None, zaman_asimi=None):
 
         if not en_iyi:
             bilgi["neden"] = "kopya üretilemedi"
-            log("⚠️ Analiz kopyası üretilemedi; Gemini'ye orijinal video gönderilecek.")
+            if hdr:
+                log(
+                    "⚠️ HDR→SDR dönüşümü tüm analiz kademelerinde başarısız; "
+                    "yanlış renkli SDR kopya üretilmedi. Gemini'ye orijinal HDR video verilecek."
+                )
+            else:
+                log("⚠️ Analiz kopyası üretilemedi; Gemini'ye orijinal video gönderilecek.")
             return None, bilgi
 
         if en_iyi[1] > maks_mb:

@@ -204,6 +204,7 @@ class PipelineBaglantiTests(unittest.TestCase):
             orijinal = str(d / "giris.mp4")
 
             def sahte_kapak(*a, **k):
+                yakalanan["kapak_args"] = a
                 yakalanan["kapak"] = k
                 return None
 
@@ -235,6 +236,7 @@ class PipelineBaglantiTests(unittest.TestCase):
     def test_kompozisyon_aktifken_render_ve_kapak_orijinali_kullanir(self):
         yakalanan, orijinal = self._akisi_calistir(True)
         self.assertEqual(orijinal, yakalanan["render"]["args"][0], "render orijinali okumalı")
+        self.assertEqual(orijinal, yakalanan["kapak_args"][1], "kapak analysis copy yerine orijinali okumalı")
         self.assertEqual(dikey.dikey_filtresi(), yakalanan["render"]["kw"]["dikey_filtre"])
         self.assertEqual(dikey.dikey_filtresi(), yakalanan["kapak"]["kare_filtre"])
 
