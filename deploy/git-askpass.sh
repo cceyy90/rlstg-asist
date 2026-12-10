@@ -1,6 +1,6 @@
 #!/bin/sh
-# Git HTTPS istem aracı: token yalnız güncelleyici ortamından okunur; URL'ye,
-# komut argümanına veya Git çıktısına asla yazılmaz.
+# Git's HTTPS prompt adapter. The token is read from the updater process environment;
+# it is never placed in the remote URL, command arguments, or Git output.
 set -eu
 prompt=${1:-}
 case "$prompt" in

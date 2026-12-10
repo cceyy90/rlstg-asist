@@ -1,23 +1,9 @@
-"""rlstg-asist: ayrıcalıksız (bot) taraf ile root güncelleyici arasındaki protokol.
-
-Bu modül bilinçli olarak yalnızca standart kütüphane kullanır: hem bot süreci
-hem de root güncelleyici (`deploy/update.sh`) aynı kodu çalıştırabilir.
-
-Akış (indtkp-asist'te kanıtlanmış düzen):
-  1. Bot, yetkili sohbetten gelen `/guncelle` için ATOMİK ve doğrulanmış bir
-     istek dosyası yazar (`request.json`).
-  2. systemd `.path` birimi dosyanın belirmesini görür ve root oneshot
-     `rlstg-update.service`'i tetikler.
-  3. Güncelleyici durumu (`status.json`) yazar; bot bu dosyayı okuyup sonucu
-     Telegram'a bildirir (bildirilene kadar yeniden dener).
-  4. Güncelleme sırasında bot çalışmaya devam eder. Güncelleyici, servisi
-     durdurmadan önce checkpoint isteği yazar; bot yalnızca hiçbir iş
-     çalışmıyorken onaylar.
-"""
+"""Unprivileged Telegram side of the root-owned, path-triggered updater."""
 from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import math
 import os
 import re
@@ -30,40 +16,146 @@ from pathlib import Path
 from typing import Any, Callable
 
 STATE_DIR = Path(os.environ.get("RLSTG_UPDATE_STATE_DIR", "/var/lib/rlstg/update"))
-REQUEST_FILE = STATE_DIR / "bot" / "request.json"
-PROCESSING_FILE = STATE_DIR / "request.processing.json"
-TRANSACTION_FILE = STATE_DIR / "transaction.json"
-STATUS_FILE = STATE_DIR / "bot" / "status.json"
-CHECKPOINT_REQUEST_FILE = STATE_DIR / "checkpoint-request.json"
-CHECKPOINT_RESULT_FILE = STATE_DIR / "bot" / "checkpoint-result.json"
+REQUEST_FILE = STATE_DIR / "update-request.json"
+PROCESSING_FILE = STATE_DIR / "update-request.processing.json"
+TRANSACTION_FILE = STATE_DIR / "update-transaction.json"
+STATUS_FILE = STATE_DIR / "update-status.json"
+CHECKPOINT_REQUEST_FILE = STATE_DIR / "update-checkpoint-request.json"
+CHECKPOINT_RESULT_FILE = STATE_DIR / "update-checkpoint-result.json"
 LOCK_FILE = Path(os.environ.get("RLSTG_UPDATE_LOCK_FILE", "/run/lock/rlstg/update.lock"))
-NOTIFY_LOCK = STATE_DIR / "bot" / "notify.lock"
+NOTIFY_LOCK = STATE_DIR / "update-notify.lock"
 GITHUB_SECRET_FILE = Path(os.environ.get("RLSTG_GITHUB_SECRET_FILE", "/etc/rlstg.github.env"))
-UPDATE_PATH_UNIT = Path(os.environ.get(
-    "RLSTG_UPDATE_PATH_UNIT", "/etc/systemd/system/rlstg-update.path"))
-SERVICE = os.environ.get("RLSTG_SERVICE", "rlstg-bot.service")
+UPDATE_PATH_UNIT = Path(os.environ.get("RLSTG_UPDATE_PATH_UNIT", "/etc/systemd/system/rlstg-update.path"))
 TERMINAL_STATES = {"succeeded", "failed"}
 MAX_STATUS_MESSAGE = 3400
+log = logging.getLogger(__name__)
+
+
 PREFLIGHT_DIAGNOSTIC_POLICY = "root:root 0700"
-_REQUEST_ID_RE = re.compile(r"[0-9a-f]{32}\Z")
-_REV_RE = re.compile(r"[0-9a-f]{40}\Z")
 
 
-# --------------------------------------------------------------------------
-# Atomik dosya yazımı
-# --------------------------------------------------------------------------
+def _assert_private_diagnostic_dir(directory: Path) -> None:
+    """Reject anything that is not a real root:root 0700 directory."""
+    directory_stat = directory.lstat()
+    if (not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != 0
+            or directory_stat.st_gid != 0 or stat.S_IMODE(directory_stat.st_mode) != 0o700):
+        raise PermissionError(
+            f"preflight diagnostic directory must be {PREFLIGHT_DIAGNOSTIC_POLICY}"
+        )
 
-def _state_owner() -> tuple[int, int] | None:
-    """Durum dizininin sahibi: root yazarken dosyalar bot kullanıcısına devredilir."""
+
+def ensure_preflight_diagnostic_dir(path: str | Path) -> Path:
+    """Create/verify a root-only directory for preflight captures."""
+    if os.geteuid() != 0:
+        raise PermissionError("preflight diagnostics must be initialized by root")
+    directory = Path(path)
     try:
-        info = STATE_DIR.stat()
-    except OSError:
-        return None
-    return info.st_uid, info.st_gid
+        directory.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    # Some consumers (systemd's LogsDirectory, the installer, an older release)
+    # may have created the directory with another owner or mode. sudo in this
+    # service keeps CAP_CHOWN/CAP_DAC_OVERRIDE, so normalize it to the single
+    # accepted policy instead of trusting whatever was found on disk.
+    directory_stat = directory.lstat()
+    if not stat.S_ISDIR(directory_stat.st_mode):
+        raise PermissionError(
+            f"preflight diagnostic directory must be {PREFLIGHT_DIAGNOSTIC_POLICY}"
+        )
+    if (directory_stat.st_uid, directory_stat.st_gid) != (0, 0):
+        os.chown(directory, 0, 0, follow_symlinks=False)
+    if stat.S_IMODE(directory.lstat().st_mode) != 0o700:
+        os.chmod(directory, 0o700, follow_symlinks=False)
+    _assert_private_diagnostic_dir(directory)
+    return directory
+
+
+def ensure_writable_preflight_diagnostic_dir(path: str | Path) -> Path:
+    """Secure the directory and prove this process can really write into it."""
+    directory = ensure_preflight_diagnostic_dir(path)
+    probe = directory / f".write-probe-{secrets.token_hex(6)}"
+    try:
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except OSError as exc:
+        # Ownership and mode can look correct while the mount is read-only,
+        # which is exactly what an older updater unit looks like.
+        raise PermissionError(
+            f"preflight diagnostic directory is not writable: {directory}"
+        ) from exc
+    try:
+        os.write(fd, b"probe\n")
+    finally:
+        os.close(fd)
+        try:
+            os.unlink(probe)
+        except OSError:
+            pass
+    return directory
+
+
+def retain_preflight_log(source: str | Path, directory: str | Path, release_rev: str) -> Path:
+    """Keep a failed preflight capture as a root-only file; successful logs are discarded."""
+    source_path = Path(source)
+    directory = Path(directory)
+    _assert_private_diagnostic_dir(directory)
+    if source_path.parent != directory:
+        raise ValueError("preflight capture must be inside its private directory")
+    source_stat = source_path.lstat()
+    if not stat.S_ISREG(source_stat.st_mode):
+        raise ValueError("preflight capture is not a regular file")
+    if not re.fullmatch(r"[0-9a-f]{40}", str(release_rev)):
+        raise ValueError("invalid release revision")
+
+    # The capture is created by the root updater in this same directory. Set
+    # ownership/mode before linking it under its durable diagnostic name.
+    os.chmod(source_path, 0o600, follow_symlinks=False)
+    if os.geteuid() == 0:
+        os.chown(source_path, 0, 0, follow_symlinks=False)
+    for _ in range(5):
+        name = f"update-preflight-failure-{release_rev}-{secrets.token_hex(6)}.log"
+        destination = directory / name
+        try:
+            os.link(source_path, destination, follow_symlinks=False)
+        except FileExistsError:
+            continue
+        os.unlink(source_path)
+        return destination
+    raise FileExistsError("could not allocate unique preflight diagnostic name")
+
+
+def preflight_failure_details(
+    output: str, *, diagnostic_path: str | Path | None = None, exit_code: int | None = None,
+) -> str:
+    """Return safe Telegram text; never forward traceback or arbitrary process output."""
+    text = str(output or "")
+    path_hint = f" Güvenli tanı kaydı: {diagnostic_path}." if diagnostic_path else ""
+    if "Traceback (most recent call last)" in text:
+        return (
+            "Ön kontrol beklenmeyen bir Python hatasıyla durdu; traceback Telegram'a aktarılmadı."
+            f"{path_hint}"
+        )
+
+    problems: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("✗ "):
+            problem = stripped[2:].strip()
+            if problem and problem not in problems:
+                problems.append(problem)
+    if problems:
+        detail = "Ön kontrol sorunları:\n" + "\n".join(f"• {item}" for item in problems)
+        if diagnostic_path:
+            detail += f"\nAyrıntılı kayıt (yalnızca root): {diagnostic_path}"
+        return detail[:MAX_STATUS_MESSAGE]
+
+    if not text.strip():
+        code = f" (çıkış kodu {exit_code})" if exit_code is not None else ""
+        return f"Ön kontrol{code} çıktı üretmeden başarısız oldu.{path_hint}"
+    code = f" (çıkış kodu {exit_code})" if exit_code is not None else ""
+    return f"Ön kontrol{code} doğrulama hata satırı üretmeden başarısız oldu.{path_hint}"
 
 
 def _atomic_json(path: Path, data: dict[str, Any]) -> None:
-    """Dosyayı fsync + os.replace ile atomik yayınlar; yarım JSON kalmaz."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
@@ -74,12 +166,12 @@ def _atomic_json(path: Path, data: dict[str, Any]) -> None:
             os.fsync(handle.fileno())
         os.chmod(temp_name, 0o640)
         if os.geteuid() == 0:
-            owner = _state_owner()
-            if owner is not None:
-                try:
-                    os.chown(temp_name, owner[0], owner[1])
-                except OSError:
-                    pass
+            try:
+                import grp
+                group = grp.getgrnam(os.environ.get("RLSTG_SERVICE_GROUP", "rlstg"))
+                os.chown(temp_name, 0, group.gr_gid)
+            except (KeyError, OSError):
+                pass
         os.replace(temp_name, path)
         try:
             dir_fd = os.open(path.parent, os.O_RDONLY)
@@ -96,48 +188,35 @@ def _atomic_json(path: Path, data: dict[str, Any]) -> None:
             pass
 
 
-def _read_json(path: Path) -> dict[str, Any] | None:
+def read_status() -> dict[str, Any] | None:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "r", encoding="utf-8") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
-                return None
-            value = json.loads(handle.read(65537))
+        value = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
     except (OSError, ValueError, TypeError):
         return None
-    return value if isinstance(value, dict) else None
-
-
-# --------------------------------------------------------------------------
-# Durum ve checkpoint
-# --------------------------------------------------------------------------
-
-def read_status() -> dict[str, Any] | None:
-    return _read_json(STATUS_FILE)
 
 
 def read_checkpoint_request() -> dict[str, Any] | None:
-    """Yalnızca iyi biçimli ve süresi dolmamış checkpoint isteğini döndürür."""
-    value = _read_json(CHECKPOINT_REQUEST_FILE)
-    if not value:
-        return None
-    request_id = str(value.get("request_id", ""))
+    """Read only a well-formed, expiring updater checkpoint request."""
     try:
+        value = json.loads(CHECKPOINT_REQUEST_FILE.read_text(encoding="utf-8"))
+        request_id = str(value.get("request_id", ""))
         expires_at = float(value.get("expires_at", 0))
-    except (TypeError, ValueError):
+        if (not isinstance(value, dict) or not re.fullmatch(r"[0-9a-f]{32}", request_id)
+                or not math.isfinite(expires_at) or expires_at <= 0):
+            return None
+        return {**value, "request_id": request_id, "expires_at": expires_at}
+    except (OSError, ValueError, TypeError, AttributeError):
         return None
-    if not _REQUEST_ID_RE.fullmatch(request_id) or not math.isfinite(expires_at) or expires_at <= time.time():
-        return None
-    return {**value, "request_id": request_id, "expires_at": expires_at}
 
 
 def write_checkpoint_result(request_id: str, status: str, reason: str = "") -> bool:
-    """Diskteki TAM o checkpoint isteğini kalıcı olarak yanıtlar."""
-    if status not in TERMINAL_STATES or not _REQUEST_ID_RE.fullmatch(str(request_id or "")):
+    """Durably acknowledge only the exact checkpoint request currently on disk."""
+    if status not in {"succeeded", "failed"} or not re.fullmatch(r"[0-9a-f]{32}", request_id):
         return False
     request = read_checkpoint_request()
-    if not request or request["request_id"] != request_id or time.time() >= request["expires_at"]:
+    if (not request or request["request_id"] != request_id
+            or time.time() >= float(request["expires_at"])):
         return False
     try:
         _atomic_json(CHECKPOINT_RESULT_FILE, {
@@ -152,75 +231,69 @@ def write_checkpoint_result(request_id: str, status: str, reason: str = "") -> b
 
 
 def read_checkpoint_result(request_id: str) -> dict[str, Any] | None:
-    """Yanıtı yalnızca nonce eşleşiyorsa döndürür."""
-    value = _read_json(CHECKPOINT_RESULT_FILE)
-    if (not value or value.get("request_id") != request_id
-            or value.get("status") not in TERMINAL_STATES):
+    """Return an acknowledgement only when its nonce matches this operation."""
+    try:
+        value = json.loads(CHECKPOINT_RESULT_FILE.read_text(encoding="utf-8"))
+        if (not isinstance(value, dict) or value.get("request_id") != request_id
+                or value.get("status") not in {"succeeded", "failed"}):
+            return None
+        return value
+    except (OSError, ValueError, TypeError):
         return None
-    return value
 
 
-def wait_checkpoint_result(request_id: str, seconds: float = 300) -> str:
-    """Monotonic, toplam en fazla 5 dakika; polling maliyeti süreye dahildir."""
-    deadline = time.monotonic() + min(300, max(0, seconds))
-    while time.monotonic() < deadline:
-        result = read_checkpoint_result(request_id)
-        if result:
-            return result["status"]
-        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
-    return ""
+def clear_checkpoint_request(request_id: str) -> None:
+    """Remove checkpoint artifacts only when they still belong to this request."""
+    request = read_checkpoint_request()
+    if request and request["request_id"] == request_id:
+        try:
+            CHECKPOINT_REQUEST_FILE.unlink()
+        except OSError:
+            pass
+    result = read_checkpoint_result(request_id)
+    if result:
+        try:
+            CHECKPOINT_RESULT_FILE.unlink()
+        except OSError:
+            pass
 
 
 def clear_expired_checkpoint_request() -> None:
-    """Bayat/bozuk checkpoint dosyalarını temizler (kilit altında çağrılır)."""
+    """Remove only stale/malformed checkpoint artifacts after taking the maintenance lock."""
     request = read_checkpoint_request()
-    if request and request["expires_at"] > time.time():
+    if request and float(request["expires_at"]) > time.time():
         return
-    for path in (CHECKPOINT_REQUEST_FILE, CHECKPOINT_RESULT_FILE):
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return
-
-
-def update_pending() -> bool:
-    """Bir güncelleme isteği/kilidi/checkpoint'i sürüyor mu? (bot poll aralığı)"""
     try:
-        return any(path.exists() for path in (
-            REQUEST_FILE, PROCESSING_FILE, TRANSACTION_FILE, CHECKPOINT_REQUEST_FILE))
+        CHECKPOINT_REQUEST_FILE.unlink()
+    except FileNotFoundError:
+        pass
     except OSError:
-        return False
+        return
+    try:
+        CHECKPOINT_RESULT_FILE.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
 
-
-def update_running() -> bool:
-    status = read_status() or {}
-    return status.get("status") in {"queued", "running"} or update_pending()
-
-
-# --------------------------------------------------------------------------
-# Ortak bakım kilidi
-# --------------------------------------------------------------------------
 
 def try_acquire_maintenance_lock() -> tuple[int | None, str | None]:
-    """Güncelleme/yeniden başlatma kilidini BEKLEMEDEN alır."""
-    lock_fd = None
+    """Claim the shared update/restart/token-rotation lock without waiting."""
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         lock_fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o660)
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        if lock_fd is not None:
+        try:
             os.close(lock_fd)
-        return None, "Başka bir bakım işlemi (güncelleme/yeniden başlatma) çalışıyor."
+        except (UnboundLocalError, OSError):
+            pass
+        return None, "Başka bir bakım işlemi (güncelleme, yeniden başlatma veya token yenileme) çalışıyor."
     except OSError:
-        if lock_fd is not None:
-            os.close(lock_fd)
-        return None, "Bakım kilidine erişilemiyor; VPS kullanıcı/izinlerini denetleyin."
+        return None, "Bakım kilidine erişilemiyor; VPS izinlerini kontrol edin."
     clear_expired_checkpoint_request()
-    if any(path.exists() for path in (
-            REQUEST_FILE, PROCESSING_FILE, TRANSACTION_FILE, CHECKPOINT_REQUEST_FILE)):
+    if (REQUEST_FILE.exists() or PROCESSING_FILE.exists() or TRANSACTION_FILE.exists()
+            or CHECKPOINT_REQUEST_FILE.exists()):
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
         return None, "Güncelleme isteği sırada veya kurtarma bekliyor. Önce tamamlanmasını bekleyin."
@@ -237,29 +310,24 @@ def release_maintenance_lock(lock_fd: int | None) -> None:
         return
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
     finally:
         os.close(lock_fd)
 
 
-# --------------------------------------------------------------------------
-# İstek oluşturma (bot tarafı)
-# --------------------------------------------------------------------------
-
-def enqueue_update(chat_id: int, sender_id: int) -> tuple[bool, str, str | None]:
-    """Yetkili sohbetten gelen sabit güncelleme isteğini atomik olarak kuyruğa alır."""
+def enqueue_update(
+    chat_id: int, sender_id: int, *, notify_via_bot_api: bool = False,
+) -> tuple[bool, str, str | None]:
+    """Queue a fixed update and remember the reply transport for its final result."""
     if not GITHUB_SECRET_FILE.is_file():
-        return False, ("GitHub erişim sırrı ayarlı değil (root:root 0600 "
-                       "/etc/rlstg.github.env). VDS'de deploy/configure-github-token.sh çalıştırın."), None
+        return False, "GitHub erişim sırrı ayarlı değil. SSH ile configure-github-token.sh çalıştırılmalı.", None
     try:
         secret_stat = GITHUB_SECRET_FILE.stat()
     except OSError:
-        return False, "GitHub erişim sırrı okunamıyor; root dosya izinlerini denetleyin.", None
+        return False, "GitHub erişim sırrı okunamıyor; root dosya izinlerini kontrol edin.", None
     if secret_stat.st_mode & 0o077:
         return False, "GitHub token dosya izinleri güvenli değil; SSH ile configure-github-token.sh --replace çalıştırın.", None
     if not UPDATE_PATH_UNIT.is_file():
-        return False, "VPS güncelleme servisi kurulu değil; deploy/install.sh kurulumu tamamlanmalı.", None
+        return False, "VPS güncelleme servisi kurulu değil; install.sh kurulumu tamamlanmalı.", None
     try:
         chat = int(chat_id)
         sender = int(sender_id)
@@ -272,15 +340,15 @@ def enqueue_update(chat_id: int, sender_id: int) -> tuple[bool, str, str | None]
     try:
         lock_fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o660)
     except OSError:
-        return False, "Güncelleme kilidine erişilemiyor; VPS yapılandırmasını denetleyin.", None
+        return False, "Güncelleme kilidine erişilemiyor; VPS yapılandırmasını kontrol edin.", None
     try:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return False, "Başka bir güncelleme zaten çalışıyor. Tamamlanmasını bekleyin.", None
         clear_expired_checkpoint_request()
-        if any(path.exists() for path in (
-                REQUEST_FILE, PROCESSING_FILE, TRANSACTION_FILE, CHECKPOINT_REQUEST_FILE)):
+        if (REQUEST_FILE.exists() or PROCESSING_FILE.exists() or TRANSACTION_FILE.exists()
+                or CHECKPOINT_REQUEST_FILE.exists()):
             return False, "Bir güncelleme isteği zaten sırada veya kurtarma bekliyor. Lütfen bekleyin.", None
         previous = read_status() or {}
         if previous.get("status") in {"queued", "running"}:
@@ -297,10 +365,10 @@ def enqueue_update(chat_id: int, sender_id: int) -> tuple[bool, str, str | None]
             "status": "queued",
             "message": "İstek alındı.",
             "notified": False,
+            "notify_via_bot_api": bool(notify_via_bot_api),
         }
         _atomic_json(STATUS_FILE, status_payload)
         try:
-            # İstek EN SON yazılır: .path birimi ancak her şey hazırken tetiklenir.
             _atomic_json(REQUEST_FILE, payload)
         except OSError:
             _atomic_json(STATUS_FILE, {
@@ -320,9 +388,42 @@ def enqueue_update(chat_id: int, sender_id: int) -> tuple[bool, str, str | None]
             os.close(lock_fd)
 
 
-# --------------------------------------------------------------------------
-# Bildirim (bot tarafı)
-# --------------------------------------------------------------------------
+def update_status_from_cli() -> int:
+    """Small, argument-safe state writer for the privileged updater script."""
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("status", choices=("running", "succeeded", "failed"))
+    parser.add_argument("--message", required=True)
+    parser.add_argument("--old-rev", default="")
+    parser.add_argument("--new-rev", default="")
+    parser.add_argument("--request-id", default="")
+    args = parser.parse_args()
+    previous = read_status() or {}
+    if not args.request_id or previous.get("request_id") != args.request_id:
+        # Manual SSH updates do not alter Telegram notification state.
+        return 0
+    if args.status == "running" and previous.get("status") not in {"queued", "running"}:
+        return 0
+    updated = dict(previous)
+    updated.update({
+        "status": args.status,
+        "message": args.message[:MAX_STATUS_MESSAGE],
+        "updated_at": int(time.time()),
+        "old_rev": args.old_rev[:40],
+        "new_rev": args.new_rev[:40],
+    })
+    try:
+        _atomic_json(STATUS_FILE, updated)
+    except OSError:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(update_status_from_cli())
+
+
 
 def notify_pending(send_fn: Callable[[int, str], Any]) -> bool:
     """Sonuç bildirilene kadar yeniden dener; bildirim yapıldıysa True döner."""
@@ -379,138 +480,17 @@ def notify_pending(send_fn: Callable[[int, str], Any]) -> bool:
         os.close(lock_fd)
 
 
-# --------------------------------------------------------------------------
-# Sağlık kontrolü (preflight) yardımcıları
-# --------------------------------------------------------------------------
 
-def _assert_private_diagnostic_dir(directory: Path) -> None:
-    """Yalnızca gerçek root:root 0700 dizinini kabul eder."""
-    info = directory.lstat()
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
-            or stat.S_IMODE(info.st_mode) != 0o700):
-        raise PermissionError(f"tanı dizini {PREFLIGHT_DIAGNOSTIC_POLICY} olmalı")
+def update_pending() -> bool:
+    return any(p.exists() for p in (REQUEST_FILE, PROCESSING_FILE, TRANSACTION_FILE, CHECKPOINT_REQUEST_FILE))
 
 
-def ensure_writable_preflight_diagnostic_dir(path: str | Path) -> Path:
-    """Tanı dizinini güvenli hale getirir ve gerçekten yazılabildiğini kanıtlar."""
-    if os.geteuid() != 0:
-        raise PermissionError("tanı dizini root tarafından hazırlanmalı")
-    directory = Path(path)
-    try:
-        directory.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
-    info = directory.lstat()
-    if not stat.S_ISDIR(info.st_mode):
-        raise PermissionError(f"tanı dizini {PREFLIGHT_DIAGNOSTIC_POLICY} olmalı")
-    if (info.st_uid, info.st_gid) != (0, 0):
-        os.chown(directory, 0, 0, follow_symlinks=False)
-    if stat.S_IMODE(directory.lstat().st_mode) != 0o700:
-        os.chmod(directory, 0o700, follow_symlinks=False)
-    _assert_private_diagnostic_dir(directory)
-    probe = directory / f".write-probe-{secrets.token_hex(6)}"
-    try:
-        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except OSError as exc:
-        raise PermissionError(f"tanı dizinine yazılamıyor: {directory}") from exc
-    try:
-        os.write(fd, b"probe\n")
-    finally:
-        os.close(fd)
-        try:
-            os.unlink(probe)
-        except OSError:
-            pass
-    return directory
-
-
-def retain_preflight_log(source: str | Path, directory: str | Path, release_rev: str) -> Path:
-    """Başarısız ön kontrol çıktısını yalnız-root okuyabilir kalıcı bir dosyaya taşır."""
-    source_path = Path(source)
-    directory = Path(directory)
-    _assert_private_diagnostic_dir(directory)
-    if source_path.parent != directory:
-        raise ValueError("ön kontrol kaydı kendi özel dizininde olmalı")
-    if not stat.S_ISREG(source_path.lstat().st_mode):
-        raise ValueError("ön kontrol kaydı normal dosya değil")
-    if not _REV_RE.fullmatch(str(release_rev)):
-        raise ValueError("geçersiz release revizyonu")
-    os.chmod(source_path, 0o600, follow_symlinks=False)
-    if os.geteuid() == 0:
-        os.chown(source_path, 0, 0, follow_symlinks=False)
-    for _ in range(5):
-        hedef = directory / f"update-preflight-failure-{release_rev}-{secrets.token_hex(6)}.log"
-        try:
-            os.link(source_path, hedef, follow_symlinks=False)
-        except FileExistsError:
-            continue
-        os.unlink(source_path)
-        return hedef
-    raise FileExistsError("benzersiz tanı adı ayrılamadı")
-
-
-def preflight_failure_details(
-    output: str, *, diagnostic_path: str | Path | None = None, exit_code: int | None = None,
-) -> str:
-    """Telegram'a güvenli metin döndürür; traceback/rastgele çıktı aktarılmaz."""
-    metin = str(output or "")
-    yol = f" Tanı kaydı (yalnızca root): {diagnostic_path}." if diagnostic_path else ""
-    if "Traceback (most recent call last)" in metin:
-        return ("Ön kontrol beklenmeyen bir Python hatasıyla durdu; traceback Telegram'a "
-                f"aktarılmadı.{yol}")
-    problemler: list[str] = []
-    for satir in metin.splitlines():
-        temiz = satir.strip()
-        if temiz.startswith("✗ "):
-            problem = temiz[2:].strip()
-            if problem and problem not in problemler:
-                problemler.append(problem)
-    if problemler:
-        detay = "Ön kontrol sorunları:\n" + "\n".join(f"• {p}" for p in problemler)
-        if diagnostic_path:
-            detay += f"\nAyrıntılı kayıt (yalnızca root): {diagnostic_path}"
-        return detay[:MAX_STATUS_MESSAGE]
-    kod = f" (çıkış kodu {exit_code})" if exit_code is not None else ""
-    if not metin.strip():
-        return f"Ön kontrol{kod} çıktı üretmeden başarısız oldu.{yol}"
-    return f"Ön kontrol{kod} doğrulama satırı üretmeden başarısız oldu.{yol}"
-
-
-# --------------------------------------------------------------------------
-# Root güncelleyicinin durum yazıcısı (CLI)
-# --------------------------------------------------------------------------
-
-def update_status_from_cli() -> int:
-    """Root güncelleyici için dar, argüman güvenli durum yazıcısı."""
-    import argparse
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("status", choices=("running", "succeeded", "failed"))
-    parser.add_argument("--message", required=True)
-    parser.add_argument("--old-rev", default="")
-    parser.add_argument("--new-rev", default="")
-    parser.add_argument("--request-id", default="")
-    args = parser.parse_args()
-    previous = read_status() or {}
-    if not args.request_id or previous.get("request_id") != args.request_id:
-        # Elle (SSH) yapılan güncellemeler Telegram bildirim durumunu değiştirmez.
-        return 0
-    if args.status == "running" and previous.get("status") not in {"queued", "running"}:
-        return 0
-    updated = dict(previous)
-    updated.update({
-        "status": args.status,
-        "message": args.message[:MAX_STATUS_MESSAGE],
-        "updated_at": int(time.time()),
-        "old_rev": args.old_rev[:40],
-        "new_rev": args.new_rev[:40],
-    })
-    try:
-        _atomic_json(STATUS_FILE, updated)
-    except OSError:
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(update_status_from_cli())
+def wait_checkpoint_result(request_id: str, seconds: float = 300) -> str:
+    """Monotonic, toplam en fazla 5 dakika; polling maliyeti süreye dahildir."""
+    deadline = time.monotonic() + min(300, max(0, seconds))
+    while time.monotonic() < deadline:
+        result = read_checkpoint_result(request_id)
+        if result:
+            return result["status"]
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    return ""

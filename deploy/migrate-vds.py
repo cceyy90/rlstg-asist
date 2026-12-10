@@ -10,8 +10,7 @@ import tempfile
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 
-UNITS = ("rlstg-bot.service", "rlstg-update.service", "rlstg-update.path",
-         "rlstg-recovery.service")
+UNITS = ("rlstg-bot.service", "rlstg-update.service", "rlstg-update.path")
 
 
 def run(*args, **kwargs):

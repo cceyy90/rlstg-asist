@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""RLSTG: etkin ve ondan önceki iki release'i korur (en fazla 3).
+# Adapted from cceyy90/indtkp-asist @ 1f97a815b848a2d7f7f9b548239a2805ecb2f665.
+"""Conservatively retain the active and two most recent prior releases.
 
 This runs only at the updater's terminal success point. Any layout or ordering
 ambiguity is a no-op; cleanup must never make an update fail.

@@ -1,7 +1,5 @@
-# Telegram /guncelle isteğini uygulayan ROOT oneshot güncelleyici.
-# rlstg-update.path, /var/lib/rlstg/update/bot/request.json belirdiğinde tetikler.
 [Unit]
-Description=rlstg-asist güvenli güncelleme (GitHub main -> release -> health -> rollback)
+Description=Apply a validated rlstg update requested by an authorized Telegram admin
 After=network-online.target
 Wants=network-online.target
 ConditionPathExists=/opt/rlstg-asist/.git
@@ -12,22 +10,13 @@ User=root
 Group=root
 WorkingDirectory=/opt/rlstg-asist
 Environment=PYTHONUNBUFFERED=1
-Environment=PYTHONDONTWRITEBYTECODE=1
-Environment=RLSTG_APP_DIR=/opt/rlstg-asist
 Environment=RLSTG_UPDATE_STATE_DIR=/var/lib/rlstg/update
-Environment=RLSTG_DATA_DIR=/var/lib/rlstg/data
-Environment=RLSTG_ENV_FILE=/etc/rlstg.env
-Environment=RLSTG_GITHUB_SECRET_FILE=/etc/rlstg.github.env
-Environment=RLSTG_SERVICE=rlstg-bot.service
-Environment=RLSTG_SERVICE_USER=rlstg
-Environment=RLSTG_KURTARICI=/usr/local/libexec/rlstg/surum_kurtarma.py
-Environment=RLSTG_DIAGNOSTIC_DIR=/var/log/rlstg-update
 ExecStart=/bin/bash /opt/rlstg-asist/current/deploy/update.sh --telegram
-# Bağımlılık kurulumu + ön kontrol + readiness + rollback için üst sınır.
 TimeoutStartSec=40min
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectHome=true
 ProtectSystem=strict
 ProtectKernelTunables=true
@@ -37,8 +26,21 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-# systemd-run ile servis kullanıcısına geçiş (setuid/setgid/setgroups) ve
-# release ağacının sahiplik/izin düzenlemesi için gerekli asgari yetenekler.
-CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID CAP_DAC_READ_SEARCH CAP_FOWNER CAP_KILL
+# CAP_SETUID/CAP_SETGID are required by validate_release_access(): runuser
+# drops to the service account via setuid(2)/setgid(2)/setgroups(2), and a
+# bounding set alone is insufficient under this sandbox; ambient capabilities
+# make them effective across exec. NoNewPrivileges and everything else stay unchanged.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID
 AmbientCapabilities=CAP_SETUID CAP_SETGID
-ReadWritePaths=/opt/rlstg-asist /var/lib/rlstg /run/lock/rlstg /var/log/rlstg-update
+# Encrypted persistent-data backups (Phase 2) live in a root-only directory the
+# bot user can neither read nor write. The "-" keeps an upgrade from failing when
+# the directory does not exist yet; the updater then falls back to another
+# root-owned path and that backup is still verified before any release switch.
+ReadWritePaths=/opt/rlstg-asist /var/lib/rlstg /run/lock/rlstg -/var/backups/rlstg
+# Root-only tmpfs for the short-lived plaintext archive during one backup.
+RuntimeDirectory=rlstg-update
+RuntimeDirectoryMode=0700
+# systemd creates this root:root 0700 directory when missing and mounts it
+# writable; the bot user never gets access to the preflight captures.
+LogsDirectory=rlstg-update
+LogsDirectoryMode=0700

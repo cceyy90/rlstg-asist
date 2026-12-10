@@ -3,7 +3,7 @@
 Description=rlstg-asist güncelleme isteğini izle
 
 [Path]
-PathExists=/var/lib/rlstg/update/bot/request.json
+PathExists=/var/lib/rlstg/update/update-request.json
 Unit=rlstg-update.service
 
 [Install]

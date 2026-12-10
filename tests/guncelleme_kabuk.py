@@ -1,6 +1,6 @@
 """Güncelleme akışı test koşum takımı (kabuk).
 
-Gerçek `deploy/update.sh` ve `deploy/surum_kurtarma.py` dosyalarını geçici bir
+Referanstan uyarlanan gerçek `deploy/update.sh` dosyasını geçici bir
 kök dizinde, SAHTE `systemctl`/`runuser`/`systemd-run` araçlarıyla çalıştırır.
 Böylece release hazırlama, ön kontrol, atomik geçiş, readiness beklemesi,
 otomatik rollback, drain checkpoint'i ve kesinti kurtarması üretim kodunun
@@ -25,12 +25,11 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 UPDATE_SH = REPO / "deploy" / "update.sh"
-KURTARMA_PY = REPO / "deploy" / "surum_kurtarma.py"
 # Test release'i: gerçek saglik modülü + import edilebilir minimal modüller.
 RELEASE_FILES = ("requirements.txt", "updateflow.py", "core/__init__.py",
                  "core/config.py", "telegram/__init__.py", "telegram/vds_bot.py",
                  "telegram/telegram_pipeline_worker.py", "telegram/saglik.py",
-                 "deploy/prune-releases.py", "deploy/surum_kurtarma.py")
+                 "deploy/prune-releases.py", "backup.py")
 
 
 def git(*args, cwd):
@@ -143,8 +142,8 @@ BOT_STUB = """\
 import json, os, pathlib, sys
 root = pathlib.Path(os.environ["STUB_ROOT"])
 state = pathlib.Path(os.environ.get("RLSTG_UPDATE_STATE_DIR", root / "update"))
-request = state / "checkpoint-request.json"
-result = state / "bot" / "checkpoint-result.json"
+request = state / "update-checkpoint-request.json"
+result = state / "update-checkpoint-result.json"
 if len(sys.argv) > 1 and sys.argv[1] == "respond" and request.exists():
     mode = (root / "checkpoint.mode")
     value = mode.read_text().strip() if mode.exists() else "accept"
@@ -235,7 +234,6 @@ class GuncellemeOrtami:
         self.state = tmp_path / "state"
         self.data = tmp_path / "data"
         self.stubs = tmp_path / "stubs"
-        self.helper = tmp_path / "libexec" / "surum_kurtarma.py"
         self.diag = tmp_path / "diag"
         self.env_file = tmp_path / "rlstg.env"
         self.token_file = tmp_path / "rlstg.github.env"
@@ -243,7 +241,6 @@ class GuncellemeOrtami:
         self.app.mkdir(parents=True, exist_ok=True)
         self.data.mkdir(parents=True, exist_ok=True)
         self.state.mkdir(parents=True, exist_ok=True)
-        (self.state / "bot").mkdir(exist_ok=True)
         self.stubs.mkdir(parents=True, exist_ok=True)
         self.stub_root.mkdir(parents=True, exist_ok=True)
         self.diag.mkdir(parents=True, exist_ok=True)
@@ -278,11 +275,15 @@ class GuncellemeOrtami:
         _yaz(self.stub_root / "bot_stub.py", BOT_STUB)
         (self.stub_root / "service.state").write_text("active", encoding="utf-8")
         (self.stub_root / "update.lock").write_text("", encoding="utf-8")
-        (self.stub_root / "update.lock").chmod(0o666)
+        subprocess.run(self._root_komut("chown", f"root:{self.service_group}", str(self.stub_root / "update.lock")), check=True)
+        subprocess.run(self._root_komut("chmod", "0660", str(self.stub_root / "update.lock")), check=True)
         (self.stub_root / "checkpoint.mode").write_text("accept", encoding="utf-8")
-        self.helper.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(KURTARMA_PY, self.helper)
-        self.helper.chmod(0o644)
+        self.cert = self.tmp / "recipient.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-days", "1", "-subj", "/CN=rlstg-test", "-keyout",
+                        str(self.tmp / "test-key.pem"), "-out", str(self.cert)],
+                       check=True, capture_output=True)
+        subprocess.run(self._root_komut("chown", "root:root", str(self.cert)), check=True)
 
     def sahte_ag(self, *, panzehir: bool = False):
         """Telegram getMe çağrısını yerel sahte sunucuya çeviren sitecustomize."""
@@ -315,8 +316,8 @@ class GuncellemeOrtami:
             elif rel == "deploy/prune-releases.py":
                 shutil.copy2(REPO / "deploy" / "prune-releases.py", hedef)
                 hedef.chmod(0o755)
-            elif rel == "deploy/surum_kurtarma.py":
-                shutil.copy2(REPO / "deploy" / "surum_kurtarma.py", hedef)
+            elif rel == "backup.py":
+                shutil.copy2(REPO / "backup.py", hedef)
             elif rel.endswith("__init__.py"):
                 hedef.write_text("", encoding="utf-8")
             elif rel == "core/config.py":
@@ -325,7 +326,7 @@ class GuncellemeOrtami:
                 hedef.write_text("# test sürümü\n", encoding="utf-8")
             else:
                 hedef.write_text("# eski sürüm\n", encoding="utf-8")
-        (depo / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+        (depo / ".gitignore").write_text(".venv/\n/releases/\n/current\n", encoding="utf-8")
         shutil.copy2(UPDATE_SH, depo / "deploy" / "update.sh")
         shutil.copy2(REPO / "deploy" / "git-askpass.sh", depo / "deploy" / "git-askpass.sh")
         (depo / "deploy" / "git-askpass.sh").chmod(0o755)
@@ -442,11 +443,11 @@ raise SystemExit(0)
 
     # ---- istek / durum ---------------------------------------------------
     def istek_yaz(self, request_id: str = "a" * 32, chat_id: int = 42) -> Path:
-        istek = self.state / "bot" / "request.json"
+        istek = self.state / "update-request.json"
         istek.write_text(json.dumps({
             "request_id": request_id, "chat_id": chat_id, "requested_by": chat_id,
             "created_at": 1}), encoding="utf-8")
-        (self.state / "bot" / "status.json").write_text(json.dumps({
+        (self.state / "update-status.json").write_text(json.dumps({
             "request_id": request_id, "chat_id": chat_id, "requested_by": chat_id,
             "status": "queued", "message": "İstek alındı.", "notified": False}),
             encoding="utf-8")
@@ -454,7 +455,10 @@ raise SystemExit(0)
 
     def durum(self) -> dict:
         try:
-            return json.loads((self.state / "bot" / "status.json").read_text(encoding="utf-8"))
+            return json.loads((self.state / "update-status.json").read_text(encoding="utf-8"))
+        except PermissionError:
+            return json.loads(subprocess.check_output(
+                self._root_komut("cat", str(self.state / "update-status.json")), text=True))
         except (OSError, ValueError):
             return {}
 
@@ -473,11 +477,12 @@ raise SystemExit(0)
             "RLSTG_SERVICE_USER": self.service_user,
             "RLSTG_SERVICE_GROUP": self.service_group,
             "STUB_SERVICE_USER": self.service_user,
-            "RLSTG_KURTARICI": str(self.helper),
+            "RLSTG_BACKUP_RECIPIENT": str(self.cert),
+            "RLSTG_BACKUP_DIR": str(self.tmp / "backups"),
+            "RLSTG_BACKUP_WORK_DIR": str(self.tmp / "backup-work"),
             "RLSTG_DIAGNOSTIC_DIR": str(self.diag),
             "RLSTG_UPDATE_LOCK_FILE": str(self.stub_root / "update.lock"),
             "RLSTG_CHECKPOINT_WAIT_SECONDS": "5",
-            "RLSTG_PYTHON": sys.executable,
             "RLSTG_PIP_CMD": f"{sys.executable} {self.stub_root / 'pip-sarmalayici.py'}",
             "STUB_DEPS_KIRIK": str(self.stub_root / "deps.kirik"),
             "GIT_CONFIG_NOSYSTEM": "1",
@@ -506,8 +511,8 @@ raise SystemExit(0)
 
     def _bot_taklidi(self, dur: "threading.Event"):
         """Çalışan botun checkpoint davranışını taklit eder (poll döngüsü gibi)."""
-        istek_yolu = Path(self.ortam()["RLSTG_UPDATE_STATE_DIR"]) / "checkpoint-request.json"
-        cevap_yolu = Path(self.ortam()["RLSTG_UPDATE_STATE_DIR"]) / "bot" / "checkpoint-result.json"
+        istek_yolu = Path(self.ortam()["RLSTG_UPDATE_STATE_DIR"]) / "update-checkpoint-request.json"
+        cevap_yolu = Path(self.ortam()["RLSTG_UPDATE_STATE_DIR"]) / "update-checkpoint-result.json"
         gorulen = None
         while not dur.is_set():
             # İstek dosyası root tarafından 0640 root:<servis grubu> yazılır.
@@ -586,24 +591,22 @@ raise SystemExit(0)
         if yol.exists():
             yol.unlink()
         yol.write_text("", encoding="utf-8")
-        yol.chmod(0o666)
+        subprocess.run(self._root_komut("chown", f"root:{self.service_group}", str(yol)), check=True)
+        subprocess.run(self._root_komut("chmod", "0660", str(yol)), check=True)
 
-    def kurtarma_calistir(self, env: dict | None = None, *, servissiz: bool = False) -> subprocess.CompletedProcess:
-        self.kilit_sifirla()
-        env = env or self.ortam()
-        return subprocess.run(self.kabuk(sys.executable, str(self.helper), *(["--servissiz"] if servissiz else []), env=env),
-                              env=env, cwd=str(self.app), capture_output=True,
-                              text=True, timeout=300)
+    def kurtarma_calistir(self, env: dict | None = None) -> subprocess.CompletedProcess:
+        # Same updater performs journal recovery, just like indtkp.
+        return self.calistir(telegram=False, env=env)
 
     # ---- sorgular --------------------------------------------------------
     def aktif_rev(self) -> str:
         return Path(os.path.realpath(self.app / "current")).name
 
     def istek_var(self) -> bool:
-        return (self.state / "bot" / "request.json").exists()
+        return (self.state / "update-request.json").exists()
 
     def journal_var(self) -> bool:
-        return (self.state / "transaction.json").exists()
+        return (self.state / "update-transaction.json").exists()
 
 
 def git_ortami_gerekli() -> bool:

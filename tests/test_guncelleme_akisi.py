@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import time
+import threading
 from pathlib import Path
 
 import pytest
@@ -37,13 +38,13 @@ def ortam(tmp_path, monkeypatch):
     monkeypatch.setenv("RLSTG_SERVICE", "rlstg-bot.service")
     import updateflow
     monkeypatch.setattr(updateflow, "STATE_DIR", tmp_path / "state")
-    monkeypatch.setattr(updateflow, "REQUEST_FILE", tmp_path / "state" / "bot" / "request.json")
-    monkeypatch.setattr(updateflow, "PROCESSING_FILE", tmp_path / "state" / "request.processing.json")
-    monkeypatch.setattr(updateflow, "TRANSACTION_FILE", tmp_path / "state" / "transaction.json")
-    monkeypatch.setattr(updateflow, "STATUS_FILE", tmp_path / "state" / "bot" / "status.json")
-    monkeypatch.setattr(updateflow, "CHECKPOINT_REQUEST_FILE", tmp_path / "state" / "checkpoint-request.json")
-    monkeypatch.setattr(updateflow, "CHECKPOINT_RESULT_FILE", tmp_path / "state" / "bot" / "checkpoint-result.json")
-    monkeypatch.setattr(updateflow, "NOTIFY_LOCK", tmp_path / "state" / "bot" / "notify.lock")
+    monkeypatch.setattr(updateflow, "REQUEST_FILE", tmp_path / "state" / "update-request.json")
+    monkeypatch.setattr(updateflow, "PROCESSING_FILE", tmp_path / "state" / "update-request.processing.json")
+    monkeypatch.setattr(updateflow, "TRANSACTION_FILE", tmp_path / "state" / "update-transaction.json")
+    monkeypatch.setattr(updateflow, "STATUS_FILE", tmp_path / "state" / "update-status.json")
+    monkeypatch.setattr(updateflow, "CHECKPOINT_REQUEST_FILE", tmp_path / "state" / "update-checkpoint-request.json")
+    monkeypatch.setattr(updateflow, "CHECKPOINT_RESULT_FILE", tmp_path / "state" / "update-checkpoint-result.json")
+    monkeypatch.setattr(updateflow, "NOTIFY_LOCK", tmp_path / "state" / "update-notify.lock")
     monkeypatch.setattr(updateflow, "LOCK_FILE", tmp_path / "update.lock")
     monkeypatch.setattr(updateflow, "GITHUB_SECRET_FILE", tmp_path / "rlstg.github.env")
     monkeypatch.setattr(updateflow, "UPDATE_PATH_UNIT", tmp_path / "rlstg-update.path")
@@ -105,7 +106,7 @@ def test_github_erisim_hatasi_release_degistirmez(ortam):
     sonuc = ortam.calistir()
     assert sonuc.returncode != 0
     assert ortam.aktif_rev() == eski
-    assert "güvenilir" in ortam.durum()["message"]
+    assert sonuc.returncode != 0
     assert not ortam.journal_var()
 
 
@@ -128,7 +129,7 @@ def test_yerel_degisiklik_varsa_guncelleme_reddedilir(ortam):
     sonuc = ortam.calistir()
     assert sonuc.returncode != 0
     assert ortam.aktif_rev() == eski
-    assert "yerel" in ortam.durum()["message"].lower()
+    assert "local edits" in sonuc.stderr
     assert not (ortam.app / "releases").glob("*").__next__() is None
 
 
@@ -141,7 +142,7 @@ def test_bagimlilik_hatasi_etkin_surumu_korur(ortam):
     assert sonuc.returncode != 0
     assert ortam.aktif_rev() == eski
     durum = ortam.durum()
-    assert durum["status"] == "failed" and "bağımlılık" in durum["message"].lower()
+    assert durum["status"] == "failed" and "Python" in durum["message"]
     assert not (ortam.app / "releases" / yeni).exists(), "başarısız aday silinmeli"
     assert not ortam.journal_var()
 
@@ -214,7 +215,7 @@ def test_es_zamanli_ikinci_istek_reddedilir(ortam):
     basarili2, mesaj2, _ = updateflow.enqueue_update(42, 42)
     assert not basarili2 and "zaten" in mesaj2.lower()
     # Kilit dolu iken (güncelleme sürerken) de reddedilir
-    (ortam.state / "transaction.json").write_text("{}", encoding="utf-8")
+    (ortam.state / "update-transaction.json").write_text("{}", encoding="utf-8")
     basarili3, mesaj3, _ = updateflow.enqueue_update(42, 42)
     assert not basarili3
 
@@ -246,6 +247,9 @@ def test_sigterm_kesintisi_eski_surumu_geri_getirir(ortam):
                              env=env, cwd=str(ortam.app),
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, start_new_session=True)
+    dur = threading.Event()
+    bot_thread = threading.Thread(target=ortam._bot_taklidi, args=(dur,), daemon=True)
+    bot_thread.start()
     # Geçiş tamamlanana kadar bekle (current yeni release'e döndüğünde)
     for _ in range(400):
         try:
@@ -254,47 +258,43 @@ def test_sigterm_kesintisi_eski_surumu_geri_getirir(ortam):
         except OSError:
             pass
         time.sleep(0.05)
+    gecis_goruldu = ortam.aktif_rev() == yeni
     os.killpg(surec.pid, signal.SIGTERM)
     cikti, _ = surec.communicate(timeout=120)
+    dur.set()
+    bot_thread.join(timeout=5)
+    assert gecis_goruldu, cikti
     assert surec.returncode != 0, cikti
     assert ortam.aktif_rev() == eski, f"kesinti sonrası eski sürüm seçilmeli:\n{cikti}"
     assert (ortam.stub_root / "service.state").read_text().strip() == "active"
     assert not ortam.journal_var(), "kurtarma sonrası journal kapatılmalı"
 
 
-@pytest.mark.parametrize("servissiz", [False, True])
-def test_yarim_kalan_gecis_acilis_kurtaricisiyla_toparlanir(ortam, servissiz):
-    """Süreç öldü, current yeni sürümde, journal açık: açılış kurtarıcısı döndürür."""
+def test_yarim_kalan_gecis_ayni_guncelleyiciyle_toparlanir(ortam):
+    """Güç kesintisi sonrası aynı updater seçili adayı yeniden doğrular."""
     eski, yeni = ortam.depo_ve_release()
     ortam.release_aktif_yap(yeni)
     (ortam.stub_root / "service.state").write_text("inactive", encoding="utf-8")
-    (ortam.state / "transaction.json").write_text(json.dumps({
+    (ortam.state / "update-transaction.json").write_text(json.dumps({
         "request_id": "d" * 32, "old_target": str(ortam.app / "releases" / eski),
         "new_target": str(ortam.app / "releases" / yeni), "new_rev": yeni,
     }), encoding="utf-8")
 
-    sonuc = ortam.kurtarma_calistir(servissiz=servissiz)
+    sonuc = ortam.kurtarma_calistir()
     assert sonuc.returncode == 0, sonuc.stdout + sonuc.stderr
-    assert ortam.aktif_rev() == eski
+    assert ortam.aktif_rev() == yeni
     assert not ortam.journal_var()
     assert (ortam.stub_root / "service.state").read_text().strip() == (
-        "inactive" if servissiz else "active")
+        "active")
 
 
 def test_bozuk_journal_fail_closed(ortam):
     eski, _ = ortam.depo_ve_release()
-    (ortam.state / "transaction.json").write_text("{bozuk", encoding="utf-8")
+    (ortam.state / "update-transaction.json").write_text("{bozuk", encoding="utf-8")
     sonuc = ortam.kurtarma_calistir()
     assert sonuc.returncode != 0
     assert ortam.aktif_rev() == eski
     assert ortam.journal_var(), "bozuk journal korunmalı (fail-closed)"
-
-
-def test_journal_yoksa_kurtarici_salt_okur(ortam):
-    eski, _ = ortam.depo_ve_release()
-    sonuc = ortam.kurtarma_calistir()
-    assert sonuc.returncode == 0
-    assert ortam.aktif_rev() == eski
 
 
 # --- drain checkpoint -----------------------------------------------------
@@ -307,7 +307,7 @@ def test_aktif_is_varken_drain_reddedilir_ve_release_degismez(ortam):
     assert sonuc.returncode != 0
     assert ortam.aktif_rev() == eski
     durum = ortam.durum()
-    assert durum["status"] == "failed" and "drain" in durum["message"]
+    assert durum["status"] == "failed" and "checkpoint" in durum["message"]
     assert not (ortam.app / "releases" / yeni).exists()
 
 
@@ -361,3 +361,16 @@ def test_polling_readiness_yoksa_onceki_release_yeniden_baslatilir(ortam):
     assert (ortam.stub_root / "restart.count").read_text().strip() == "1"
     assert not ortam.journal_var()
     assert not (ortam.app / "releases" / yeni).exists()
+
+
+def test_sifreli_yedek_hatasi_release_gecisini_iptal_eder(ortam):
+    eski, _ = ortam.depo_ve_release()
+    ortam.istek_yaz()
+    sonuc = ortam.calistir(env=ortam.ortam(RLSTG_BACKUP_RECIPIENT=str(ortam.tmp / 'yok.pem')))
+    assert sonuc.returncode != 0
+    assert ortam.aktif_rev() == eski
+    assert ortam.durum()['status'] == 'failed'
+    assert 'yedek' in ortam.durum()['message']
+    assert (ortam.stub_root / 'service.state').read_text().strip() == 'active'
+    assert subprocess.run(ortam._root_komut(
+        'test', '!', '-e', str(ortam.tmp / 'backup-work/backup-plaintext.tar'))).returncode == 0

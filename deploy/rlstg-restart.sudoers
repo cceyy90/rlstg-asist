@@ -1,2 +1,0 @@
-# Parametreler sabittir; shell, başka unit, update veya başka systemctl işlemi yok.
-rlstg ALL=(root) NOPASSWD: /usr/bin/systemctl --no-block restart rlstg-bot.service

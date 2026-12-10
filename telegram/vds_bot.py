@@ -61,6 +61,8 @@ PENDING_LOCK = threading.Lock()
 JOBS = queue.Queue()
 STATE = {"running": False, "paused": False}
 WORK_LOCK = threading.RLock()
+RESTART_EXIT = threading.Event()
+MAINTENANCE_FD = None
 
 
 def _token():
@@ -232,29 +234,24 @@ def guncelle_komutu(chat_id, sender_id):
 
 
 def restart_komutu(chat_id):
-    """/restart: yalnızca servisi yeniden başlatır; güncelleme YAPMAZ."""
+    """indtkp standardı: güvenli çıkış; systemd Restart=always devralır."""
+    global MAINTENANCE_FD
     if not chat_allowed(chat_id):
         send(chat_id, "⛔ Bu bot yalnızca yetkili sohbetlerde çalışır.")
         return
-    kilit, hata = updateflow.try_acquire_maintenance_lock()
-    if kilit is None:
-        send(chat_id, f"⛔ Yeniden başlatılamadı: {hata}")
+    fd, error = updateflow.try_acquire_maintenance_lock()
+    if fd is None:
+        send(chat_id, f"⛔ Yeniden başlatılamadı: {error}")
         return
-    try:
-        with WORK_LOCK:
-            if _bot_mesgul():
-                send(chat_id, "⏳ Şu an bir video işi çalışıyor; yarıda kesmemek için "
-                              "yeniden başlatma yapılmadı. İş bitince tekrar dene.")
-                return
-            send(chat_id, "🔄 Bot yeniden başlatılıyor (güncelleme yapılmaz)...")
-            sonuc = subprocess.run(
-                ["sudo", "-n", "/usr/bin/systemctl", "--no-block", "restart", "rlstg-bot.service"],
-                capture_output=True, text=True, timeout=60,
-            )
-            if sonuc.returncode != 0:
-                send(chat_id, "❌ Bot yeniden başlatılamadı; sunucu günlüklerini denetleyin.")
-    finally:
-        updateflow.release_maintenance_lock(kilit)
+    with WORK_LOCK:
+        if _bot_mesgul():
+            updateflow.release_maintenance_lock(fd)
+            send(chat_id, "⏳ Video işi/kuyruk bitmeden restart yapılmadı; iş bitince tekrar dene.")
+            return
+        send(chat_id, "🔄 Bot yeniden başlatılıyor (güncelleme yapılmaz)...")
+        STATE["paused"] = True
+        MAINTENANCE_FD = fd  # indtkp gibi süreç çıkana kadar flock tutulur.
+        RESTART_EXIT.set()
 
 
 def komut_isle(message, chat_id):
@@ -609,6 +606,8 @@ def job_calistir(job):
 def _siradaki_is():
     """Checkpoint onayı ile dequeue/running geçişi tek kritik bölgedir."""
     with WORK_LOCK:
+        if RESTART_EXIT.is_set():
+            return None
         _checkpoint_yanitla(log)
         if STATE.get("paused"):
             return None
@@ -718,7 +717,7 @@ def main():
     hazir = False
     _guncelleme_duyurusu()
     offset = None
-    while True:
+    while not RESTART_EXIT.is_set():
         try:
             # Güncelleyici beklerken checkpoint'i onayla/reddet (iş yokken onay).
             try:
@@ -742,6 +741,8 @@ def main():
                 _systemd_bildir("READY=1\nSTATUS=Telegram getUpdates bağlantısı doğrulandı")
                 hazir = True
             for update in updates:
+                if RESTART_EXIT.is_set():
+                    break
                 with WORK_LOCK:
                     # Checkpoint onayıyla yeni işi kuyruğa koyma da yarışamaz.
                     # İşlenmeyen Telegram update offset'i ilerletilmez.

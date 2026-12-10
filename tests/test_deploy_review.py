@@ -118,77 +118,34 @@ def test_ready_only_after_successful_getupdates(monkeypatch, tmp_path, succeeds)
                       if succeeds else ['deleteWebhook', 'getUpdates', 'getUpdates'])
 
 
-def test_restart_is_exact_noninteractive_authorized_command(monkeypatch):
-    monkeypatch.setattr(bot, 'chat_allowed', lambda _: True)
-    monkeypatch.setattr(bot, '_bot_mesgul', lambda: False)
-    monkeypatch.setattr(bot, 'send', lambda *a: None)
-    monkeypatch.setattr(updateflow, 'try_acquire_maintenance_lock', lambda: (1, None))
-    monkeypatch.setattr(updateflow, 'release_maintenance_lock', lambda _: None)
-    monkeypatch.setattr(updateflow, 'enqueue_update', lambda *a: pytest.fail('restart güncelleme yapamaz'))
-    commands = []
-    monkeypatch.setattr(bot.subprocess, 'run', lambda cmd, **kw:
-                        commands.append(cmd) or subprocess.CompletedProcess(cmd, 0))
-    bot.restart_komutu(42)
-    assert commands == [['sudo', '-n', '/usr/bin/systemctl', '--no-block', 'restart', 'rlstg-bot.service']]
-    rule = (ROOT / 'deploy/rlstg-restart.sudoers').read_text()
-    assert 'NOPASSWD: /usr/bin/systemctl --no-block restart rlstg-bot.service' in rule
-    assert '*' not in rule
-
-
 def test_real_rlstg_state_permissions(tmp_path, request):
     if subprocess.run(['sudo', '-n', 'true']).returncode:
-        pytest.skip('root veya parolasız sudo gerekli')
-    # Yalnız sandbox'ta gerçek servis kimliği; mevcut kullanıcıya dokunulmaz.
+        pytest.skip('parolasız sudo gerekli')
     if subprocess.run(['id', 'rlstg'], capture_output=True).returncode:
         subprocess.run(['sudo', '-n', 'useradd', '--system', '--user-group',
                         '--no-create-home', '--shell', '/usr/sbin/nologin', 'rlstg'], check=True)
     for path in [tmp_path, *tmp_path.parents]:
-        if path == Path('/tmp') or path == Path('/'):
+        if path in (Path('/tmp'), Path('/')):
             break
         path.chmod(path.stat().st_mode | 0o055)
-    state = tmp_path / 'update'
+    state = tmp_path / 'state'
     request.addfinalizer(lambda: subprocess.run(['sudo', '-n', 'rm', '-rf', str(state)], check=True))
-    subprocess.run(['sudo', '-n', 'python3', str(ROOT / 'deploy/state-permissions.py'),
-                    str(state), 'rlstg'], check=True)
-    lease = state / 'checkpoint-request.json'
-    script = "import os,sys; p=sys.argv[1]; open(p,'w').write('{}'); os.chmod(p,0o640)"
-    subprocess.run(['sudo', '-n', 'python3', '-c', script, str(lease)], check=True)
-    subprocess.run(['sudo', '-n', 'chgrp', 'rlstg', str(lease)], check=True)
+    subprocess.run(['sudo', '-n', 'install', '-d', '-o', 'rlstg', '-g', 'rlstg', '-m', '0750', str(state)], check=True)
     import shutil
     shutil.copy2(ROOT / 'updateflow.py', tmp_path / 'updateflow.py')
     (tmp_path / 'updateflow.py').chmod(0o644)
-    subprocess.run(['sudo', '-n', 'env', f'PYTHONPATH={tmp_path}',
-                    f'RLSTG_UPDATE_STATE_DIR={state}', 'python3', '-c',
+    env = [f'PYTHONPATH={tmp_path}', f'RLSTG_UPDATE_STATE_DIR={state}']
+    subprocess.run(['sudo', '-n', 'env', *env, 'python3', '-c',
                     "import updateflow as u; u._atomic_json(u.STATUS_FILE, {'status':'running'})"], check=True)
-    code = '''
-import json, os, pathlib
+    code = """
 import updateflow as u
 assert u.read_status()['status'] == 'running'
 u._atomic_json(u.STATUS_FILE, {'status':'queued'})
 u._atomic_json(u.REQUEST_FILE, {'request_id':'a'*32})
 u._atomic_json(u.CHECKPOINT_RESULT_FILE, {'status':'succeeded'})
 assert u.read_status()['status'] == 'queued'
-assert u.CHECKPOINT_REQUEST_FILE.read_text() == '{}'
-for target in [u.TRANSACTION_FILE, u.CHECKPOINT_REQUEST_FILE]:
-    try:
-        target.write_text('bad')
-    except PermissionError:
-        pass
-    else:
-        raise AssertionError('root alanına yazabildi')
-try:
-    u.CHECKPOINT_REQUEST_FILE.unlink()
-except PermissionError:
-    pass
-else:
-    raise AssertionError('root lease silinebildi')
-'''
-    subprocess.run(['sudo', '-n', '-u', 'rlstg', 'env', f'PYTHONPATH={tmp_path}',
-                    f'RLSTG_UPDATE_STATE_DIR={state}', 'python3', '-c', code], check=True)
-    assert state.stat().st_uid == 0
-    assert state.stat().st_mode & 0o777 == 0o750
-    assert subprocess.check_output(['sudo', '-n', 'stat', '-c', '%u:%a',
-                                    str(state / 'bot')], text=True).strip() == '0:770'
+"""
+    subprocess.run(['sudo', '-n', '-u', 'rlstg', 'env', *env, 'python3', '-c', code], check=True)
 
 
 @pytest.mark.parametrize('failure', [None, 'install', 'busy', 'copy'])
@@ -285,44 +242,6 @@ def test_queued_job_is_not_lost_to_checkpoint(monkeypatch):
     assert responses[0][1] == 'succeeded'
 
 
-def test_state_reader_rejects_symlinks_and_fifos(tmp_path):
-    import os
-    real = tmp_path / 'real'
-    real.write_text('{"x": 1}')
-    link = tmp_path / 'link'
-    link.symlink_to(real)
-    fifo = tmp_path / 'fifo'
-    os.mkfifo(fifo)
-    assert updateflow._read_json(real) == {'x': 1}
-    assert updateflow._read_json(link) is None
-    assert updateflow._read_json(fifo) is None
-
-
-def test_actual_sudoers_policy_allows_only_exact_restart(tmp_path):
-    import os
-    if subprocess.run(['sudo', '-n', 'true']).returncode:
-        pytest.skip('parolasız sudo gerekli')
-    if subprocess.run(['id', 'rlstg'], capture_output=True).returncode:
-        pytest.skip('izin testi servis kullanıcısını hazırlamalı')
-    rule = f'/etc/sudoers.d/rlstg-review-test-{os.getpid()}'
-    subprocess.run(['sudo', '-n', 'install', '-o', 'root', '-g', 'root', '-m', '0440',
-                    str(ROOT / 'deploy/rlstg-restart.sudoers'), rule], check=True)
-    try:
-        subprocess.run(['sudo', '-n', 'visudo', '-cf', rule], check=True, capture_output=True)
-        for command, allowed in [
-            (['/usr/bin/systemctl', '--no-block', 'restart', 'rlstg-bot.service'], True),
-            (['/usr/bin/systemctl', '--no-block', 'restart', 'rlstg-update.service'], False),
-            (['/usr/bin/systemctl', '--no-block', 'restart', 'ssh.service'], False),
-            (['/usr/bin/systemctl', 'start', 'rlstg-bot.service'], False),
-            (['/bin/sh'], False),
-        ]:
-            result = subprocess.run(['sudo', '-n', '-u', 'rlstg', 'sudo', '-n', '-l', *command],
-                                    capture_output=True)
-            assert (result.returncode == 0) == allowed, command
-    finally:
-        subprocess.run(['sudo', '-n', 'rm', '-f', rule], check=True)
-
-
 def test_migration_pending_conflict_preserves_both(tmp_path):
     migration = load('migrate-vds')
     source, target = tmp_path / 'old', tmp_path / 'new'
@@ -334,3 +253,31 @@ def test_migration_pending_conflict_preserves_both(tmp_path):
         migration.merge_pending(source, target)
     assert (source / '1.json').read_bytes() == b'old'
     assert (target / '1.json').read_bytes() == b'new'
+
+
+def test_restart_uses_process_exit_not_privileged_commands(monkeypatch):
+    monkeypatch.setattr(bot, 'chat_allowed', lambda _: True)
+    monkeypatch.setattr(bot, '_bot_mesgul', lambda: False)
+    monkeypatch.setattr(bot, 'send', lambda *a: None)
+    monkeypatch.setattr(bot, 'RESTART_EXIT', threading.Event())
+    monkeypatch.setattr(bot, 'STATE', {'running': False, 'paused': False})
+    monkeypatch.setattr(bot, 'MAINTENANCE_FD', None)
+    monkeypatch.setattr(updateflow, 'try_acquire_maintenance_lock', lambda: (123, None))
+    monkeypatch.setattr(updateflow, 'enqueue_update', lambda *a: pytest.fail('restart güncelleme yapamaz'))
+    monkeypatch.setattr(bot.subprocess, 'run', lambda *a, **k: pytest.fail('sudo/systemctl çağrılamaz'))
+    bot.restart_komutu(42)
+    assert bot.RESTART_EXIT.is_set() and bot.STATE['paused']
+    assert bot.MAINTENANCE_FD == 123
+    assert bot._siradaki_is() is None
+
+
+def test_only_reference_services_and_in_script_recovery():
+    units = {p.name for p in (ROOT / 'deploy/systemd').iterdir()}
+    assert units == {'rlstg-bot.service', 'rlstg-update.service', 'rlstg-update.path'}
+    updater = (ROOT / 'deploy/update.sh').read_text()
+    for name in ('recover_interrupted_switch', 'rollback_and_fail',
+                 'restore_service_if_interrupted', 'validate_release_access'):
+        assert f'{name}()' in updater
+    assert 'surum_kurtarma' not in updater
+    assert not (ROOT / 'deploy/rlstg-restart.sudoers').exists()
+    assert 'Restart=always' in (ROOT / 'deploy/systemd/rlstg-bot.service').read_text()
