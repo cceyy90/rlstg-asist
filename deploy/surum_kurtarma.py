@@ -39,7 +39,7 @@ SERVICE = os.environ.get("RLSTG_SERVICE", "rlstg-bot.service")
 LOCK_FILE = Path(os.environ.get("RLSTG_UPDATE_LOCK_FILE", "/run/lock/rlstg/update.lock"))
 TRANSACTION_FILE = STATE_DIR / "transaction.json"
 CHECKPOINT_REQUEST = STATE_DIR / "checkpoint-request.json"
-CHECKPOINT_RESULT = STATE_DIR / "checkpoint-result.json"
+CHECKPOINT_RESULT = STATE_DIR / "bot" / "checkpoint-result.json"
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")

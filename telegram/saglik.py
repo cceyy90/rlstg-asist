@@ -68,7 +68,7 @@ def veri_dizini() -> Path:
 
 
 def durum_dizini() -> Path:
-    return Path(os.environ.get("RLSTG_UPDATE_STATE_DIR") or "/var/lib/rlstg/update")
+    return Path(os.environ.get("RLSTG_UPDATE_STATE_DIR") or "/var/lib/rlstg/update") / "bot"
 
 
 def _telegram_getme(token: str, zaman_asimi: float = 15.0) -> tuple[bool, str]:

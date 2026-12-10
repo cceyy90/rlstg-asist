@@ -60,6 +60,7 @@ PENDING = {}
 PENDING_LOCK = threading.Lock()
 JOBS = queue.Queue()
 STATE = {"running": False, "paused": False}
+WORK_LOCK = threading.RLock()
 
 
 def _token():
@@ -144,6 +145,9 @@ def komut_adi(message):
 
 
 def _calisan_surum():
+    release = ROOT.resolve()
+    if release.parent.name == "releases" and re.fullmatch(r"[0-9a-f]{40}", release.name):
+        return release.name[:7]
     try:
         return subprocess.run(
             ["git", "rev-parse", "--short=7", "HEAD"], cwd=str(ROOT),
@@ -188,25 +192,21 @@ def _checkpoint_yanitla(log_ekle=None):
     hiçbir videonun yarıda kesilmediğini kanıtlar. Onaylanamazsa güncelleyici
     servisi durdurmaz ve güncelleme yapılmaz.
     """
-    istek = updateflow.read_checkpoint_request()
-    if not istek:
-        return
-    request_id = istek["request_id"]
-    if updateflow.read_checkpoint_result(request_id):
-        return
-    if _bot_mesgul():
-        updateflow.write_checkpoint_result(
-            request_id, "failed",
-            "Aktif video işi var; güvenli drain mümkün değil.")
-        if callable(log_ekle):
-            log_ekle("Güncelleme checkpoint'i reddedildi: aktif iş sürüyor.")
-        return
-    if updateflow.write_checkpoint_result(request_id, "succeeded", "Boşta; güncelleme güvenli."):
-        # Onaydan SONRA yeni iş alınmaz: servisin durdurulması hiçbir videoyu
-        # yarıda kesmez. Süreç güncelleme sonunda yeniden başlar.
+    with WORK_LOCK:
+        istek = updateflow.read_checkpoint_request()
+        if not istek:
+            STATE["paused"] = False
+            return
+        request_id = istek["request_id"]
+        if updateflow.read_checkpoint_result(request_id):
+            return
+        # Aktif işin bitmesini bekle; kuyruktan yeni iş alma aynı kilitle korunur.
+        if _bot_mesgul():
+            return
         STATE["paused"] = True
-        if callable(log_ekle):
-            log_ekle("Güncelleme checkpoint'i onaylandı: bot boşta, yeni iş alınmıyor.")
+        if not updateflow.write_checkpoint_result(
+                request_id, "succeeded", "Aktif iş yok; worker duraklatıldı."):
+            STATE["paused"] = False
 
 
 def guncelle_komutu(chat_id, sender_id):
@@ -222,10 +222,6 @@ def guncelle_komutu(chat_id, sender_id):
         PENDING[uid] = {"created": time.time()}
     if tekrar:
         send(chat_id, "⏳ Bir güncelleme isteği zaten alındı; sonucunu bekleyin.")
-        return
-    if _bot_mesgul():
-        send(chat_id, "⏳ Şu an bir video işi çalışıyor. Aktif iş yarıda kesilmemeli; "
-                      "iş bitince /guncelle yaz.")
         return
     basarili, mesaj, _ = updateflow.enqueue_update(chat_id, sender_id)
     if basarili:
@@ -245,17 +241,18 @@ def restart_komutu(chat_id):
         send(chat_id, f"⛔ Yeniden başlatılamadı: {hata}")
         return
     try:
-        if _bot_mesgul():
-            send(chat_id, "⏳ Şu an bir video işi çalışıyor; yarıda kesmemek için "
-                          "yeniden başlatma yapılmadı. İş bitince tekrar dene.")
-            return
-        send(chat_id, "🔄 Bot yeniden başlatılıyor (güncelleme yapılmaz)...")
-        sonuc = subprocess.run(
-            ["systemctl", "restart", updateflow.SERVICE],
-            capture_output=True, text=True, timeout=60,
-        )
-        if sonuc.returncode != 0:
-            send(chat_id, "❌ Bot yeniden başlatılamadı; sunucu günlüklerini denetleyin.")
+        with WORK_LOCK:
+            if _bot_mesgul():
+                send(chat_id, "⏳ Şu an bir video işi çalışıyor; yarıda kesmemek için "
+                              "yeniden başlatma yapılmadı. İş bitince tekrar dene.")
+                return
+            send(chat_id, "🔄 Bot yeniden başlatılıyor (güncelleme yapılmaz)...")
+            sonuc = subprocess.run(
+                ["sudo", "-n", "/usr/bin/systemctl", "--no-block", "restart", "rlstg-bot.service"],
+                capture_output=True, text=True, timeout=60,
+            )
+            if sonuc.returncode != 0:
+                send(chat_id, "❌ Bot yeniden başlatılamadı; sunucu günlüklerini denetleyin.")
     finally:
         updateflow.release_maintenance_lock(kilit)
 
@@ -609,17 +606,35 @@ def job_calistir(job):
                 pass
 
 
+def _siradaki_is():
+    """Checkpoint onayı ile dequeue/running geçişi tek kritik bölgedir."""
+    with WORK_LOCK:
+        _checkpoint_yanitla(log)
+        if STATE.get("paused"):
+            return None
+        try:
+            job = JOBS.get_nowait()
+        except queue.Empty:
+            return None
+        STATE["running"] = True
+        return job
+
+
 def isci():
     while True:
-        job = JOBS.get()
-        STATE["running"] = True
+        job = _siradaki_is()
+        if job is None:
+            time.sleep(0.1)
+            continue
         try:
             job_calistir(job)
         except Exception as exc:
             log(f"İşçi hatası: {type(exc).__name__}: {exc}")
         finally:
-            STATE["running"] = False
-            JOBS.task_done()
+            with WORK_LOCK:
+                STATE["running"] = False
+                JOBS.task_done()
+                _checkpoint_yanitla(log)
 
 
 def eski_bekleyenleri_temizle():
@@ -697,13 +712,10 @@ def main():
     _eski_is_klasorlerini_temizle(log)
     _eski_orijinal_videolari_temizle(log)
     # Eski Cloudflare webhook'u açıksa getUpdates çalışmaz.
-    api("deleteWebhook", {"drop_pending_updates": True})
+    api("deleteWebhook", {"drop_pending_updates": False})
     threading.Thread(target=isci, name="isci", daemon=True).start()
     log("VDS botu başladı (long polling).")
-    # systemd Type=notify: READY=1 YALNIZCA Telegram'a gerçekten bağlandıktan
-    # sonra gönderilir. Güncelleyici yeni sürümün "hazır" olduğunu buna göre
-    # doğrular; bağlantı kurulamazsa rollback tetiklenir.
-    _systemd_bildir("READY=1\nSTATUS=Telegram long polling bağlandı")
+    hazir = False
     _guncelleme_duyurusu()
     offset = None
     while True:
@@ -720,24 +732,29 @@ def main():
                 log(f"Güncelleme bildirimi hatası: {type(exc).__name__}: {exc}")
             eski_bekleyenleri_temizle()
             if STATE.get("paused"):
-                # Checkpoint onaylandı: güncelleme bitene kadar yeni iş alınmaz.
-                # Süreç güncelleme sonunda servis tarafından yeniden başlatılır.
-                if not updateflow.read_checkpoint_request():
-                    STATE["paused"] = False
-                time.sleep(1)
+                time.sleep(0.1)
                 continue
             params = {"timeout": 50, "allowed_updates": ["message", "callback_query"]}
             if offset is not None:
                 params["offset"] = offset
-            for update in api("getUpdates", params, timeout=70):
-                offset = update["update_id"] + 1
-                try:
-                    if update.get("callback_query"):
-                        buton_isle(update["callback_query"])
-                    else:
-                        mesaj_isle(update)
-                except Exception as exc:
-                    log(f"Update hatası: {type(exc).__name__}: {exc}")
+            updates = api("getUpdates", params, timeout=70)
+            if not hazir:
+                _systemd_bildir("READY=1\nSTATUS=Telegram getUpdates bağlantısı doğrulandı")
+                hazir = True
+            for update in updates:
+                with WORK_LOCK:
+                    # Checkpoint onayıyla yeni işi kuyruğa koyma da yarışamaz.
+                    # İşlenmeyen Telegram update offset'i ilerletilmez.
+                    if STATE.get("paused"):
+                        break
+                    offset = update["update_id"] + 1
+                    try:
+                        if update.get("callback_query"):
+                            buton_isle(update["callback_query"])
+                        else:
+                            mesaj_isle(update)
+                    except Exception as exc:
+                        log(f"Update hatası: {type(exc).__name__}: {exc}")
         except Exception as exc:
             log(f"Polling hatası: {type(exc).__name__}: {exc}")
             time.sleep(5)

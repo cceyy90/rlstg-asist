@@ -1,5 +1,5 @@
 # Telegram /guncelle isteğini uygulayan ROOT oneshot güncelleyici.
-# rlstg-update.path, /var/lib/rlstg/update/request.json belirdiğinde tetikler.
+# rlstg-update.path, /var/lib/rlstg/update/bot/request.json belirdiğinde tetikler.
 [Unit]
 Description=rlstg-asist güvenli güncelleme (GitHub main -> release -> health -> rollback)
 After=network-online.target

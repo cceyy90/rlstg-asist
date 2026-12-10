@@ -37,13 +37,13 @@ def ortam(tmp_path, monkeypatch):
     monkeypatch.setenv("RLSTG_SERVICE", "rlstg-bot.service")
     import updateflow
     monkeypatch.setattr(updateflow, "STATE_DIR", tmp_path / "state")
-    monkeypatch.setattr(updateflow, "REQUEST_FILE", tmp_path / "state" / "request.json")
+    monkeypatch.setattr(updateflow, "REQUEST_FILE", tmp_path / "state" / "bot" / "request.json")
     monkeypatch.setattr(updateflow, "PROCESSING_FILE", tmp_path / "state" / "request.processing.json")
     monkeypatch.setattr(updateflow, "TRANSACTION_FILE", tmp_path / "state" / "transaction.json")
-    monkeypatch.setattr(updateflow, "STATUS_FILE", tmp_path / "state" / "status.json")
+    monkeypatch.setattr(updateflow, "STATUS_FILE", tmp_path / "state" / "bot" / "status.json")
     monkeypatch.setattr(updateflow, "CHECKPOINT_REQUEST_FILE", tmp_path / "state" / "checkpoint-request.json")
-    monkeypatch.setattr(updateflow, "CHECKPOINT_RESULT_FILE", tmp_path / "state" / "checkpoint-result.json")
-    monkeypatch.setattr(updateflow, "NOTIFY_LOCK", tmp_path / "state" / "notify.lock")
+    monkeypatch.setattr(updateflow, "CHECKPOINT_RESULT_FILE", tmp_path / "state" / "bot" / "checkpoint-result.json")
+    monkeypatch.setattr(updateflow, "NOTIFY_LOCK", tmp_path / "state" / "bot" / "notify.lock")
     monkeypatch.setattr(updateflow, "LOCK_FILE", tmp_path / "update.lock")
     monkeypatch.setattr(updateflow, "GITHUB_SECRET_FILE", tmp_path / "rlstg.github.env")
     monkeypatch.setattr(updateflow, "UPDATE_PATH_UNIT", tmp_path / "rlstg-update.path")
@@ -318,6 +318,7 @@ def test_checkpoint_yaniti_yoksa_guncelleme_iptal(ortam):
     ortam.calistir(env=ortam.ortam(RLSTG_CHECKPOINT_WAIT_SECONDS=1))
     assert ortam.aktif_rev() == eski
     assert "checkpoint" in ortam.durum()["message"].lower()
+    assert "systemctl stop" not in (ortam.stub_root / "systemctl.log").read_text()
 
 
 # --- 12: kalıcı veri / worker güvenliği ----------------------------------
@@ -342,3 +343,21 @@ def test_eski_release_temizligi_yalnizca_fazlalari_siler(ortam):
     ortam.istek_yaz()
     assert ortam.calistir().returncode == 0
     assert (ortam.app / "releases" / eski).exists(), "önceki release rollback için korunur"
+
+
+def test_polling_readiness_yoksa_onceki_release_yeniden_baslatilir(ortam):
+    eski, yeni = ortam.depo_ve_release()
+    systemctl = ortam.stubs / "systemctl"
+    systemctl.write_text(systemctl.read_text().replace(
+        '  start)\n',
+        '  start)\n    echo "READY=1 yok: getUpdates başarısız" >&2\n'
+        '    echo inactive > "$state_file"; exit 1\n'), encoding="utf-8")
+    ortam.istek_yaz()
+    sonuc = ortam.calistir()
+    assert sonuc.returncode != 0
+    assert ortam.aktif_rev() == eski
+    assert ortam.durum()["status"] == "failed"
+    assert (ortam.stub_root / "service.state").read_text().strip() == "active"
+    assert (ortam.stub_root / "restart.count").read_text().strip() == "1"
+    assert not ortam.journal_var()
+    assert not (ortam.app / "releases" / yeni).exists()

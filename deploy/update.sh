@@ -35,16 +35,18 @@ SERVICE_GROUP=${RLSTG_SERVICE_GROUP:-$SERVICE_USER}
 REPO_URL=${RLSTG_REPO_URL:-https://github.com/cceyy90/rlstg-asist.git}
 RELEASES="$APP_DIR/releases"
 CURRENT="$APP_DIR/current"
-REQUEST="$STATE_DIR/request.json"
+REQUEST="$STATE_DIR/bot/request.json"
 PROCESSING="$STATE_DIR/request.processing.json"
 TRANSACTION_FILE="$STATE_DIR/transaction.json"
 CHECKPOINT_REQUEST="$STATE_DIR/checkpoint-request.json"
-CHECKPOINT_RESULT="$STATE_DIR/checkpoint-result.json"
-STATUS_FILE="$STATE_DIR/status.json"
+CHECKPOINT_RESULT="$STATE_DIR/bot/checkpoint-result.json"
+STATUS_FILE="$STATE_DIR/bot/status.json"
 LOCK_FILE=${RLSTG_UPDATE_LOCK_FILE:-/run/lock/rlstg/update.lock}
 HELPER=${RLSTG_KURTARICI:-/usr/local/libexec/rlstg/surum_kurtarma.py}
 DIAGNOSTIC_DIR=${RLSTG_DIAGNOSTIC_DIR:-/var/log/rlstg-update}
-CHECKPOINT_WAIT_SECONDS=${RLSTG_CHECKPOINT_WAIT_SECONDS:-90}
+CHECKPOINT_WAIT_SECONDS=${RLSTG_CHECKPOINT_WAIT_SECONDS:-300}
+[[ "$CHECKPOINT_WAIT_SECONDS" =~ ^[0-9]+$ ]] || exit 1
+(( CHECKPOINT_WAIT_SECONDS <= 300 )) || CHECKPOINT_WAIT_SECONDS=300
 # Drain isteğinin geçerlilik süresi: bağımlılık kurulumu + ön kontrol bu
 # bütçeyi aşarsa istek bayatlar ve güncelleme güvenli biçimde iptal edilir.
 CHECKPOINT_LEASE_SECONDS=${RLSTG_CHECKPOINT_LEASE_SECONDS:-3600}
@@ -106,9 +108,14 @@ if [[ -f "$HELPER" ]]; then
     echo "Yarım kalmış güncelleme güvenli biçimde toparlanamadı; yeni işlem başlatılmadı." >&2
     if [[ "$telegram" == true && -s "$REQUEST" ]]; then
       request_id=$("$PYTHON3" - "$REQUEST" <<'PY' 2>/dev/null || true
-import json, re, sys
+import json, os, re, stat, sys
 try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            raise ValueError
+        data = json.loads(handle.read(65537))
     rid = str(data.get("request_id", ""))
     print(rid if re.fullmatch(r"[0-9a-f]{32}", rid) else "")
 except Exception:
@@ -134,9 +141,14 @@ if [[ "$telegram" == true ]]; then
     exit 1
   fi
   readarray -t request_fields < <("$PYTHON3" - "$ACTIVE_REQUEST" <<'PY'
-import json, re, sys
+import json, os, re, stat, sys
 try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            raise ValueError
+        data = json.loads(handle.read(65537))
     rid = str(data.get("request_id", ""))
     chat = str(int(data.get("chat_id", 0)))
     if not re.fullmatch(r"[0-9a-f]{32}", rid) or chat == "0":
@@ -577,8 +589,7 @@ fi
 # checkpoint isteği yazılır; bot yalnızca hiçbir video işi yokken onaylar.
 # İstek kimliği (nonce) tek seferliktir; Telegram isteği yoksa da üretilir.
 checkpoint_id="$request_id"
-[[ -n "$checkpoint_id" ]] || checkpoint_id=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' 
-')
+[[ -n "$checkpoint_id" ]] || checkpoint_id=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
 if ! systemctl is-active --quiet "$SERVICE"; then
   rollback_and_fail "Eski servis aktif değil; checkpoint doğrulanmadan release geçişi yapılmadı."
 fi
@@ -622,21 +633,15 @@ except Exception:
     print("")
 PY
 )
-checkpoint_status=""
-for ((attempt = 0; attempt < CHECKPOINT_WAIT_SECONDS * 4; attempt++)); do
-  checkpoint_status=$("$PYTHON3" - "$CHECKPOINT_RESULT" "$checkpoint_id" <<'PY' 2>/dev/null || true
-import json, sys
-try:
-    value = json.load(open(sys.argv[1], encoding="utf-8"))
-    if value.get("request_id") == sys.argv[2] and value.get("status") in {"succeeded", "failed"}:
-        print(value["status"])
-except Exception:
-    pass
-PY
+checkpoint_status=$("$PYTHON3" - "$stage" "$CHECKPOINT_RESULT" "$checkpoint_id" "$CHECKPOINT_WAIT_SECONDS" <<'PYWAIT'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import updateflow
+updateflow.CHECKPOINT_RESULT_FILE = Path(sys.argv[2])
+print(updateflow.wait_checkpoint_result(sys.argv[3], int(sys.argv[4])))
+PYWAIT
 )
-  [[ "$checkpoint_status" == succeeded || "$checkpoint_status" == failed ]] && break
-  sleep 0.25
-done
 if [[ "$checkpoint_status" == failed ]]; then
   rollback_and_fail "Bot güvenli drain'i reddetti (aktif video işi sürüyor); güncelleme iptal edildi, release değişmedi."
 elif [[ "$checkpoint_status" != succeeded ]]; then

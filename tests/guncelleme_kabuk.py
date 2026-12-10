@@ -144,7 +144,7 @@ import json, os, pathlib, sys
 root = pathlib.Path(os.environ["STUB_ROOT"])
 state = pathlib.Path(os.environ.get("RLSTG_UPDATE_STATE_DIR", root / "update"))
 request = state / "checkpoint-request.json"
-result = state / "checkpoint-result.json"
+result = state / "bot" / "checkpoint-result.json"
 if len(sys.argv) > 1 and sys.argv[1] == "respond" and request.exists():
     mode = (root / "checkpoint.mode")
     value = mode.read_text().strip() if mode.exists() else "accept"
@@ -243,6 +243,7 @@ class GuncellemeOrtami:
         self.app.mkdir(parents=True, exist_ok=True)
         self.data.mkdir(parents=True, exist_ok=True)
         self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "bot").mkdir(exist_ok=True)
         self.stubs.mkdir(parents=True, exist_ok=True)
         self.stub_root.mkdir(parents=True, exist_ok=True)
         self.diag.mkdir(parents=True, exist_ok=True)
@@ -441,11 +442,11 @@ raise SystemExit(0)
 
     # ---- istek / durum ---------------------------------------------------
     def istek_yaz(self, request_id: str = "a" * 32, chat_id: int = 42) -> Path:
-        istek = self.state / "request.json"
+        istek = self.state / "bot" / "request.json"
         istek.write_text(json.dumps({
             "request_id": request_id, "chat_id": chat_id, "requested_by": chat_id,
             "created_at": 1}), encoding="utf-8")
-        (self.state / "status.json").write_text(json.dumps({
+        (self.state / "bot" / "status.json").write_text(json.dumps({
             "request_id": request_id, "chat_id": chat_id, "requested_by": chat_id,
             "status": "queued", "message": "İstek alındı.", "notified": False}),
             encoding="utf-8")
@@ -453,7 +454,7 @@ raise SystemExit(0)
 
     def durum(self) -> dict:
         try:
-            return json.loads((self.state / "status.json").read_text(encoding="utf-8"))
+            return json.loads((self.state / "bot" / "status.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
 
@@ -506,7 +507,7 @@ raise SystemExit(0)
     def _bot_taklidi(self, dur: "threading.Event"):
         """Çalışan botun checkpoint davranışını taklit eder (poll döngüsü gibi)."""
         istek_yolu = Path(self.ortam()["RLSTG_UPDATE_STATE_DIR"]) / "checkpoint-request.json"
-        cevap_yolu = Path(self.ortam()["RLSTG_UPDATE_STATE_DIR"]) / "checkpoint-result.json"
+        cevap_yolu = Path(self.ortam()["RLSTG_UPDATE_STATE_DIR"]) / "bot" / "checkpoint-result.json"
         gorulen = None
         while not dur.is_set():
             # İstek dosyası root tarafından 0640 root:<servis grubu> yazılır.
@@ -599,7 +600,7 @@ raise SystemExit(0)
         return Path(os.path.realpath(self.app / "current")).name
 
     def istek_var(self) -> bool:
-        return (self.state / "request.json").exists()
+        return (self.state / "bot" / "request.json").exists()
 
     def journal_var(self) -> bool:
         return (self.state / "transaction.json").exists()

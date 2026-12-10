@@ -31,7 +31,8 @@ TimeoutStopSec=60
 # güvenli drain (checkpoint = boşta) onayından SONRA yapar.
 KillSignal=SIGTERM
 UMask=0027
-NoNewPrivileges=true
+# sudoers yalnız sabit restart komutuna izin verir.
+NoNewPrivileges=false
 PrivateTmp=true
 # Kalıcı veri release ağacı dışındadır; servis yalnız kendi verisini yazar.
 ReadWritePaths=/var/lib/rlstg/data /var/lib/rlstg/update /run/lock/rlstg

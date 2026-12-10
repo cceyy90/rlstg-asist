@@ -5,11 +5,9 @@
 #     curl -fsSL https://raw.githubusercontent.com/cceyy90/rlstg-asist/main/deploy/bootstrap.sh \
 #       | sudo bash
 #
-#   Mevcut VDS'yi bu mimariye geçirme (çalışan dizin /opt/rlstg-asist'te Git
-#   checkout ise):
-#     sudo bash /opt/rlstg-asist/deploy/install.sh
-#     # ilk geçişten sonra her şey (birimler, kurtarıcı, token) main'den gelir:
-#     sudo bash /opt/rlstg-asist/current/deploy/install.sh --converge
+#   Eski /home/rlstg/rlstg-asist kurulumu için doğrudan bu script'i
+#   çalıştırmayın: deploy/README.md içindeki migrate-vds.py prosedürünü izleyin.
+#   Yeni düzende mevcut host yakınsaması: current/deploy/install.sh --converge.
 #
 # Kurulan HER dosya doğrulanmış origin/main commit'inden `git archive` ile
 # üretilir; çalışma ağacı kaynak olarak kullanılmaz. Kalıcı veriler
@@ -83,9 +81,7 @@ if ! id "$SERVICE_USER" >/dev/null 2>&1; then
 fi
 install -d -m 0755 "$LIB_DIR"
 install -d -m 0755 -o "$SERVICE_USER" -g "$SERVICE_USER" "$LIB_DIR/data" "$LIB_DIR/data/pending"
-install -d -m 0750 "$STATE_DIR"
-chown root:"$SERVICE_USER" "$STATE_DIR"
-chmod 0750 "$STATE_DIR"
+python3 "$(dirname "$0")/state-permissions.py" "$STATE_DIR" "$SERVICE_USER"
 # Paylaşılan bakım kilidi: root sahibi, grup rlstg; bot flock edebilir,
 # dosyayı/dizini değiştiremez.
 if [[ -L "$LOCK_DIR" || ( -e "$LOCK_DIR" && ! -d "$LOCK_DIR" ) ]]; then
@@ -138,7 +134,7 @@ else
     exit 1
   fi
 fi
-SOURCE_REV=$(git -C "$APP_DIR" rev-parse origin/main)
+SOURCE_REV=$(git -C "$APP_DIR" rev-parse refs/remotes/origin/main)
 if [[ ! "$SOURCE_REV" =~ ^[0-9a-f]{40}$ ]]; then
   echo "Doğrulanan origin/main commit değil; durduruldu." >&2
   exit 1
@@ -197,6 +193,13 @@ if [[ -n "$EKSIK" ]]; then
   echo
   echo "DURUM: $ENV_FILE içinde boş zorunlu alanlar:$EKSIK"
   echo "Doldurup tekrar çalıştırın: sudo bash $APP_DIR/deploy/install.sh"
+  [[ ${RLSTG_INSTALL_PREPARE:-0} != 1 ]] || exit 1
+  exit 0
+fi
+
+# Geçiş hazırlığı servis/birim/current değiştirmeden tamamlanabilir.
+if [[ ${RLSTG_INSTALL_PREPARE:-0} == 1 ]]; then
+  echo "HAZIR: $RELEASE_DIR (servis değiştirilmedi)"
   exit 0
 fi
 
@@ -229,6 +232,8 @@ install -o root -g root -m 0644 "$RELEASE_DIR/deploy/systemd/rlstg-bot.service" 
 install -o root -g root -m 0644 "$RELEASE_DIR/deploy/systemd/rlstg-update.service" /etc/systemd/system/rlstg-update.service
 install -o root -g root -m 0644 "$RELEASE_DIR/deploy/systemd/rlstg-update.path" /etc/systemd/system/rlstg-update.path
 chmod 0755 "$CURRENT/deploy/git-askpass.sh" 2>/dev/null || true
+install -o root -g root -m 0440 "$RELEASE_DIR/deploy/rlstg-restart.sudoers" /etc/sudoers.d/rlstg-restart
+visudo -cf /etc/sudoers.d/rlstg-restart
 systemctl daemon-reload
 
 bash "$RELEASE_DIR/deploy/configure-github-token.sh" || {

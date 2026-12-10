@@ -8,7 +8,7 @@ SECRET_FILE=${RLSTG_GITHUB_SECRET_FILE:-/etc/rlstg.github.env}
 LOCK_FILE=${RLSTG_UPDATE_LOCK_FILE:-/run/lock/rlstg/update.lock}
 SERVICE_USER=${RLSTG_SERVICE_USER:-rlstg}
 REPO_URL=${RLSTG_REPO_URL:-https://github.com/cceyy90/rlstg-asist.git}
-REQUEST_FILE=${RLSTG_UPDATE_STATE_DIR:-/var/lib/rlstg/update}/request.json
+REQUEST_FILE=${RLSTG_UPDATE_STATE_DIR:-/var/lib/rlstg/update}/bot/request.json
 ASKPASS="$APP_DIR/current/deploy/git-askpass.sh"
 replace=false
 if [[ ${1:-} == --replace ]]; then replace=true; elif [[ $# -gt 0 ]]; then

@@ -30,14 +30,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 STATE_DIR = Path(os.environ.get("RLSTG_UPDATE_STATE_DIR", "/var/lib/rlstg/update"))
-REQUEST_FILE = STATE_DIR / "request.json"
+REQUEST_FILE = STATE_DIR / "bot" / "request.json"
 PROCESSING_FILE = STATE_DIR / "request.processing.json"
 TRANSACTION_FILE = STATE_DIR / "transaction.json"
-STATUS_FILE = STATE_DIR / "status.json"
+STATUS_FILE = STATE_DIR / "bot" / "status.json"
 CHECKPOINT_REQUEST_FILE = STATE_DIR / "checkpoint-request.json"
-CHECKPOINT_RESULT_FILE = STATE_DIR / "checkpoint-result.json"
+CHECKPOINT_RESULT_FILE = STATE_DIR / "bot" / "checkpoint-result.json"
 LOCK_FILE = Path(os.environ.get("RLSTG_UPDATE_LOCK_FILE", "/run/lock/rlstg/update.lock"))
-NOTIFY_LOCK = STATE_DIR / "notify.lock"
+NOTIFY_LOCK = STATE_DIR / "bot" / "notify.lock"
 GITHUB_SECRET_FILE = Path(os.environ.get("RLSTG_GITHUB_SECRET_FILE", "/etc/rlstg.github.env"))
 UPDATE_PATH_UNIT = Path(os.environ.get(
     "RLSTG_UPDATE_PATH_UNIT", "/etc/systemd/system/rlstg-update.path"))
@@ -98,7 +98,12 @@ def _atomic_json(path: Path, data: dict[str, Any]) -> None:
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+                return None
+            value = json.loads(handle.read(65537))
     except (OSError, ValueError, TypeError):
         return None
     return value if isinstance(value, dict) else None
@@ -122,7 +127,7 @@ def read_checkpoint_request() -> dict[str, Any] | None:
         expires_at = float(value.get("expires_at", 0))
     except (TypeError, ValueError):
         return None
-    if not _REQUEST_ID_RE.fullmatch(request_id) or not math.isfinite(expires_at) or expires_at <= 0:
+    if not _REQUEST_ID_RE.fullmatch(request_id) or not math.isfinite(expires_at) or expires_at <= time.time():
         return None
     return {**value, "request_id": request_id, "expires_at": expires_at}
 
@@ -153,6 +158,17 @@ def read_checkpoint_result(request_id: str) -> dict[str, Any] | None:
             or value.get("status") not in TERMINAL_STATES):
         return None
     return value
+
+
+def wait_checkpoint_result(request_id: str, seconds: float = 300) -> str:
+    """Monotonic, toplam en fazla 5 dakika; polling maliyeti süreye dahildir."""
+    deadline = time.monotonic() + min(300, max(0, seconds))
+    while time.monotonic() < deadline:
+        result = read_checkpoint_result(request_id)
+        if result:
+            return result["status"]
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    return ""
 
 
 def clear_expired_checkpoint_request() -> None:
