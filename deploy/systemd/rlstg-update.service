@@ -1,0 +1,44 @@
+# Telegram /guncelle isteğini uygulayan ROOT oneshot güncelleyici.
+# rlstg-update.path, /var/lib/rlstg/update/request.json belirdiğinde tetikler.
+[Unit]
+Description=rlstg-asist güvenli güncelleme (GitHub main -> release -> health -> rollback)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/rlstg-asist/.git
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/rlstg-asist
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=RLSTG_APP_DIR=/opt/rlstg-asist
+Environment=RLSTG_UPDATE_STATE_DIR=/var/lib/rlstg/update
+Environment=RLSTG_DATA_DIR=/var/lib/rlstg/data
+Environment=RLSTG_ENV_FILE=/etc/rlstg.env
+Environment=RLSTG_GITHUB_SECRET_FILE=/etc/rlstg.github.env
+Environment=RLSTG_SERVICE=rlstg-bot.service
+Environment=RLSTG_SERVICE_USER=rlstg
+Environment=RLSTG_KURTARICI=/usr/local/libexec/rlstg/surum_kurtarma.py
+Environment=RLSTG_DIAGNOSTIC_DIR=/var/log/rlstg-update
+ExecStart=/bin/bash /opt/rlstg-asist/current/deploy/update.sh --telegram
+# Bağımlılık kurulumu + ön kontrol + readiness + rollback için üst sınır.
+TimeoutStartSec=40min
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# systemd-run ile servis kullanıcısına geçiş (setuid/setgid/setgroups) ve
+# release ağacının sahiplik/izin düzenlemesi için gerekli asgari yetenekler.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID CAP_DAC_READ_SEARCH CAP_FOWNER CAP_KILL
+AmbientCapabilities=CAP_SETUID CAP_SETGID
+ReadWritePaths=/opt/rlstg-asist /var/lib/rlstg /run/lock/rlstg /var/log/rlstg-update

@@ -1,0 +1,10 @@
+# Telegram /guncelle: bot doğrulanmış istek dosyasını yazar, systemd tetikler.
+[Unit]
+Description=rlstg-asist güncelleme isteğini izle
+
+[Path]
+PathExists=/var/lib/rlstg/update/request.json
+Unit=rlstg-update.service
+
+[Install]
+WantedBy=multi-user.target

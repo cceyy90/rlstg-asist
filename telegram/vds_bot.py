@@ -9,6 +9,7 @@ import queue
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,8 @@ import requests
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import updateflow  # noqa: E402  (depo kökü: bot ile root güncelleyici arasındaki protokol)
+from telegram.saglik import env_dosyasini_yukle  # noqa: E402
 from telegram.telegram_webhook_intake import _safe_filename  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,7 +59,7 @@ KLAVYE = {"inline_keyboard": [
 PENDING = {}
 PENDING_LOCK = threading.Lock()
 JOBS = queue.Queue()
-STATE = {"running": False}
+STATE = {"running": False, "paused": False}
 
 
 def _token():
@@ -110,6 +113,182 @@ def allowed_chats():
 def chat_allowed(chat_id):
     izinli = allowed_chats()
     return izinli is None or str(chat_id) in izinli
+
+
+# --- Operasyon komutları: /guncelle, /restart, /surum ------------------------
+# Güncelleme MİMARİSİ: bot yalnızca doğrulanmış bir istek dosyası yazar; kodu
+# root systemd oneshot servisi (rlstg-update.service) değiştirir. Bot, yeni
+# sürüm hazırlanırken çalışmaya devam eder; sonuç updateflow/status.json
+# üzerinden Telegram'a bildirilir.
+
+KOMUT_YARDIM = (
+    "🤖 Reels Asistanı hazır.\n\n"
+    "🎥 Video gönderirsen düzenleyip final videoyu üretirim.\n"
+    "📝 Sadece metin gönderirsen ses + açıklama + başlık + Threads üretirim.\n\n"
+    "Komutlar:\n"
+    "/guncelle — GitHub main'deki son sürüme güvenli güncelleme\n"
+    "/restart — Servisi yeniden başlatır (güncelleme yapmaz)\n"
+    "/surum — Çalışan sürüm bilgisi\n\n"
+    "Videoyu açıklamayla gönderebilirsin; açıklamadaki marka/model ve talepler "
+    "tüm aşamalarda öncelikli kullanılır."
+)
+
+
+def komut_adi(message):
+    """/komut veya /komut@BotAdi metninden sabit komut adını çıkarır (yoksa None)."""
+    metin = str(message.get("text") or "").strip()
+    if not metin.startswith("/"):
+        return None
+    ad = metin.split(maxsplit=1)[0][1:].split("@", 1)[0].lower()
+    return ad if ad in {"start", "guncelle", "restart", "surum", "yardim"} else None
+
+
+def _calisan_surum():
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "--short=7", "HEAD"], cwd=str(ROOT),
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def surum_metni():
+    surum = _calisan_surum() or "bilinmiyor"
+    durum = updateflow.read_status() or {}
+    satirlar = [f"🧩 Çalışan sürüm: {surum}"]
+    if durum.get("status") and durum.get("request_id"):
+        satirlar.append(f"Son güncelleme: {durum.get('status')} — "
+                        f"{str(durum.get('message') or '')[:200]}")
+    if updateflow.update_pending():
+        satirlar.append("⚠️ Bekleyen bir güncelleme/kurtarma işlemi var.")
+    return "\n".join(satirlar)
+
+
+def _bot_mesgul():
+    """Kuyrukta veya çalışmakta iş var mı? (güncelleme güvenli drain için)"""
+    return bool(STATE.get("running")) or JOBS.qsize() > 0
+
+
+def _guncelleme_duyurusu():
+    """Açılışta yarım kalmış güncelleme varsa istek sahibine kısa not düşer."""
+    durum = updateflow.read_status() or {}
+    try:
+        chat_id = int(durum.get("chat_id") or os.environ.get("TELEGRAM_CHAT_ID") or 0)
+    except (TypeError, ValueError):
+        chat_id = 0
+    if chat_id and updateflow.update_pending():
+        send(chat_id, "⏳ Bir güncelleme/kurtarma işlemi sürüyor; sonucu buraya yazacağım.")
+
+
+def _checkpoint_yanitla(log_ekle=None):
+    """Güncelleyicinin checkpoint isteğini YALNIZCA iş yokken onaylar.
+
+    Bot çalışmaya devam eder; onay, servisin kontrollü durdurulmasından önce
+    hiçbir videonun yarıda kesilmediğini kanıtlar. Onaylanamazsa güncelleyici
+    servisi durdurmaz ve güncelleme yapılmaz.
+    """
+    istek = updateflow.read_checkpoint_request()
+    if not istek:
+        return
+    request_id = istek["request_id"]
+    if updateflow.read_checkpoint_result(request_id):
+        return
+    if _bot_mesgul():
+        updateflow.write_checkpoint_result(
+            request_id, "failed",
+            "Aktif video işi var; güvenli drain mümkün değil.")
+        if callable(log_ekle):
+            log_ekle("Güncelleme checkpoint'i reddedildi: aktif iş sürüyor.")
+        return
+    if updateflow.write_checkpoint_result(request_id, "succeeded", "Boşta; güncelleme güvenli."):
+        # Onaydan SONRA yeni iş alınmaz: servisin durdurulması hiçbir videoyu
+        # yarıda kesmez. Süreç güncelleme sonunda yeniden başlar.
+        STATE["paused"] = True
+        if callable(log_ekle):
+            log_ekle("Güncelleme checkpoint'i onaylandı: bot boşta, yeni iş alınmıyor.")
+
+
+def guncelle_komutu(chat_id, sender_id):
+    if not chat_allowed(chat_id):
+        # Yetkisiz sohbet: istek dosyasına HİÇ dokunulmaz.
+        send(chat_id, "⛔ Bu bot yalnızca yetkili sohbetlerde çalışır.")
+        return
+    # Telegram'da aynı istek iki kez işlenirse ikinci kez iş açılmasın.
+    uid = f"guncelle:{chat_id}:{time.time():.0f}"
+    with PENDING_LOCK:
+        tekrar = any(k.startswith("guncelle:") and time.time() - v["created"] < 120
+                     for k, v in PENDING.items())
+        PENDING[uid] = {"created": time.time()}
+    if tekrar:
+        send(chat_id, "⏳ Bir güncelleme isteği zaten alındı; sonucunu bekleyin.")
+        return
+    if _bot_mesgul():
+        send(chat_id, "⏳ Şu an bir video işi çalışıyor. Aktif iş yarıda kesilmemeli; "
+                      "iş bitince /guncelle yaz.")
+        return
+    basarili, mesaj, _ = updateflow.enqueue_update(chat_id, sender_id)
+    if basarili:
+        send(chat_id, f"🔄 {mesaj}\n\nYeni sürüm hazırlanırken bot çalışmaya devam eder. "
+                      "Sonucu buraya yazacağım.")
+    else:
+        send(chat_id, f"⛔ Güncelleme başlatılamadı: {mesaj}")
+
+
+def restart_komutu(chat_id):
+    """/restart: yalnızca servisi yeniden başlatır; güncelleme YAPMAZ."""
+    if not chat_allowed(chat_id):
+        send(chat_id, "⛔ Bu bot yalnızca yetkili sohbetlerde çalışır.")
+        return
+    kilit, hata = updateflow.try_acquire_maintenance_lock()
+    if kilit is None:
+        send(chat_id, f"⛔ Yeniden başlatılamadı: {hata}")
+        return
+    try:
+        if _bot_mesgul():
+            send(chat_id, "⏳ Şu an bir video işi çalışıyor; yarıda kesmemek için "
+                          "yeniden başlatma yapılmadı. İş bitince tekrar dene.")
+            return
+        send(chat_id, "🔄 Bot yeniden başlatılıyor (güncelleme yapılmaz)...")
+        sonuc = subprocess.run(
+            ["systemctl", "restart", updateflow.SERVICE],
+            capture_output=True, text=True, timeout=60,
+        )
+        if sonuc.returncode != 0:
+            send(chat_id, "❌ Bot yeniden başlatılamadı; sunucu günlüklerini denetleyin.")
+    finally:
+        updateflow.release_maintenance_lock(kilit)
+
+
+def komut_isle(message, chat_id):
+    ad = komut_adi(message)
+    if ad is None:
+        return False
+    if ad in {"start", "yardim"}:
+        send(chat_id, KOMUT_YARDIM)
+    elif ad == "surum":
+        send(chat_id, surum_metni())
+    elif ad == "guncelle":
+        guncelle_komutu(chat_id, (message.get("from") or {}).get("id") or chat_id)
+    elif ad == "restart":
+        restart_komutu(chat_id)
+    return True
+
+
+def _systemd_bildir(mesaj):
+    """systemd Type=notify soketine minimal bildirim; soket yoksa sessiz geçer."""
+    adres = os.environ.get("NOTIFY_SOCKET", "").strip()
+    if not adres:
+        return False
+    if adres.startswith("@"):
+        adres = "\0" + adres[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as kanal:
+            kanal.connect(adres)
+            kanal.sendall(mesaj.encode("utf-8"))
+        return True
+    except OSError:
+        return False
 
 
 class TelegramDosyaLimiti(RuntimeError):
@@ -458,10 +637,11 @@ def mesaj_isle(update):
     if not chat_allowed(chat_id):
         send(chat_id, "⛔ Bu bot yalnızca yetkili sohbetlerde çalışır.")
         return
+    # Sabit komutlar (/start, /guncelle, /restart, /surum) pipeline'a GİRMEZ.
+    if komut_isle(message, chat_id):
+        return
     girdi = parse_message(message, update["update_id"])
     if girdi is None:
-        if message.get("text") == "/start":
-            send(chat_id, "🤖 Reels Asistanı hazır.\n\n🎥 Video gönderirsen düzenleyip final videoyu üretirim.\n📝 Sadece metin gönderirsen ses + açıklama + başlık + Threads üretirim.\n\nVideoyu açıklamayla gönderebilirsin; açıklamadaki marka/model ve talepler tüm aşamalarda öncelikli kullanılır.")
         return
     uid = str(update["update_id"])
     with PENDING_LOCK:
@@ -508,6 +688,9 @@ def buton_isle(callback):
 
 
 def main():
+    # Servis olarak çalışırken ortam systemd'den gelir; SSH ile elle
+    # başlatmada /etc/rlstg.env okunur (tanımlı değişkenler ezilmez).
+    env_dosyasini_yukle()
     _token()
     DATA_DIR.mkdir(exist_ok=True)
     # Yalnızca sahibi ölmüş klasörler silinir; başka bir örneğin aktif işi korunur.
@@ -517,10 +700,32 @@ def main():
     api("deleteWebhook", {"drop_pending_updates": True})
     threading.Thread(target=isci, name="isci", daemon=True).start()
     log("VDS botu başladı (long polling).")
+    # systemd Type=notify: READY=1 YALNIZCA Telegram'a gerçekten bağlandıktan
+    # sonra gönderilir. Güncelleyici yeni sürümün "hazır" olduğunu buna göre
+    # doğrular; bağlantı kurulamazsa rollback tetiklenir.
+    _systemd_bildir("READY=1\nSTATUS=Telegram long polling bağlandı")
+    _guncelleme_duyurusu()
     offset = None
     while True:
         try:
+            # Güncelleyici beklerken checkpoint'i onayla/reddet (iş yokken onay).
+            try:
+                _checkpoint_yanitla(log)
+            except Exception as exc:
+                log(f"Checkpoint hatası: {type(exc).__name__}: {exc}")
+            # Güncelleme sonucu Telegram'a gidene kadar periyodik olarak denenir.
+            try:
+                updateflow.notify_pending(send)
+            except Exception as exc:
+                log(f"Güncelleme bildirimi hatası: {type(exc).__name__}: {exc}")
             eski_bekleyenleri_temizle()
+            if STATE.get("paused"):
+                # Checkpoint onaylandı: güncelleme bitene kadar yeni iş alınmaz.
+                # Süreç güncelleme sonunda servis tarafından yeniden başlatılır.
+                if not updateflow.read_checkpoint_request():
+                    STATE["paused"] = False
+                time.sleep(1)
+                continue
             params = {"timeout": 50, "allowed_updates": ["message", "callback_query"]}
             if offset is not None:
                 params["offset"] = offset

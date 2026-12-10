@@ -11,3 +11,9 @@ __pycache__/
 .venv/
 
 .env
+
+# VDS güncelleme düzeni (runtime): release ağacı ve etkin symlink Git'e girmez.
+/releases/
+/current
+/.current.*
+/state/

@@ -1,0 +1,47 @@
+# rlstg-asist Telegram botu (long polling) + video pipeline worker.
+# Type=notify: READY=1 YALNIZCA Telegram long polling bağlantısı kurulduktan
+# sonra gönderilir; güncelleyici yeni sürümün hazır olduğunu buna göre doğrular.
+[Unit]
+Description=rlstg-asist Telegram botu (VDS)
+Wants=network-online.target
+After=network-online.target rlstg-recovery.service
+Requires=rlstg-recovery.service
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=rlstg
+Group=rlstg
+WorkingDirectory=/opt/rlstg-asist/current
+EnvironmentFile=/etc/rlstg.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=HOME=/var/lib/rlstg
+Environment=RLSTG_DATA_DIR=/var/lib/rlstg/data
+Environment=RLSTG_UPDATE_STATE_DIR=/var/lib/rlstg/update
+Environment=RLSTG_ENV_FILE=/etc/rlstg.env
+ExecStart=/opt/rlstg-asist/current/.venv/bin/python -m telegram.vds_bot
+Restart=always
+RestartSec=15
+TimeoutStartSec=300
+TimeoutStopSec=60
+# Bot SIGTERM'de kuyruktaki işi beklemeden kapanır; güncelleyici bunu yalnızca
+# güvenli drain (checkpoint = boşta) onayından SONRA yapar.
+KillSignal=SIGTERM
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+# Kalıcı veri release ağacı dışındadır; servis yalnız kendi verisini yazar.
+ReadWritePaths=/var/lib/rlstg/data /var/lib/rlstg/update /run/lock/rlstg
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
