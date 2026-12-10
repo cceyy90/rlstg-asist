@@ -32,6 +32,8 @@ IS_KLASORU_ONEKI = "rlstg_is_"
 PENDING_TTL_SECONDS = 24 * 60 * 60
 # Sert kapanmada data/ altında kalan indirilmiş orijinaller için güvenli yaş sınırı.
 ORIJINAL_TTL_SECONDS = 24 * 60 * 60
+# Bot yeniden başlatılmasa bile disk temizliğinin günde bir kez tekrar çalışması.
+GUNLUK_TEMIZLIK_ARALIGI_SECONDS = 24 * 60 * 60
 # Telegram HOSTED Bot API (api.telegram.org) getFile ile botların indirebildiği
 # dosya sınırı 20 MB'tır. Bu bir kalite tercihi DEĞİL, indirme kısıtıdır; Local
 # Bot API Server kullanılırsa kalkar (bu kod hosted API'yi kullanıyor).
@@ -324,6 +326,22 @@ def _eski_orijinal_videolari_temizle(log_ekle=None, simdi=None):
     return silinen
 
 
+def _gerekirse_gecici_temizlik_yap(son_temizlik, log_ekle=None, simdi=None):
+    """Günde bir kez sahipsiz geçici dosyaları temizler; sonraki kontrol zamanını döndürür.
+
+    Bot yeniden başlatılmasa bile temizlik arada çalışsın diye ana döngüden
+    çağrılır. Mevcut güvenli temizlik fonksiyonlarını yeniden kullanır: PID
+    (sahibi yaşıyor mu / bot süreci mi) ve yaş (2×JOB_TIMEOUT / ORIJINAL_TTL)
+    kontrolleri aynen korunur; aktif işlerin dosyalarına dokunulmaz.
+    """
+    simdi = time.time() if simdi is None else simdi
+    if simdi - son_temizlik < GUNLUK_TEMIZLIK_ARALIGI_SECONDS:
+        return son_temizlik
+    _eski_is_klasorlerini_temizle(log_ekle, simdi=simdi)
+    _eski_orijinal_videolari_temizle(log_ekle, simdi=simdi)
+    return simdi
+
+
 def _surec_grubunu_sonlandir(proc, bekleme=10):
     """Worker'ı VE onun başlattığı FFmpeg alt süreçlerini sonlandırır.
 
@@ -513,6 +531,7 @@ def main():
     # Yalnızca sahibi ölmüş klasörler silinir; başka bir örneğin aktif işi korunur.
     _eski_is_klasorlerini_temizle(log)
     _eski_orijinal_videolari_temizle(log)
+    son_disk_temizligi = time.time()
     # Eski Cloudflare webhook'u açıksa getUpdates çalışmaz.
     api("deleteWebhook", {"drop_pending_updates": True})
     threading.Thread(target=isci, name="isci", daemon=True).start()
@@ -521,6 +540,9 @@ def main():
     while True:
         try:
             eski_bekleyenleri_temizle()
+            # Yeniden başlatma olmasa da günde bir kez sahipsiz geçici dosyalar
+            # temizlenir (PID + yaş güvenlik kontrolleri aynen korunur).
+            son_disk_temizligi = _gerekirse_gecici_temizlik_yap(son_disk_temizligi, log)
             params = {"timeout": 50, "allowed_updates": ["message", "callback_query"]}
             if offset is not None:
                 params["offset"] = offset

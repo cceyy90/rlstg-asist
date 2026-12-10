@@ -243,6 +243,56 @@ def test_ilgisiz_sayisal_onekli_dosyalar_silinmez(monkeypatch, tmp_path):
     assert rapor.exists() and notlar.exists(), "ilgisiz dosyalar korunmalı"
 
 
+# --- Günlük periyodik temizlik (yeniden başlatma olmadan) -------------------
+
+def test_gunluk_temizlik_yalnizca_zamani_geldiginde_calisir(monkeypatch):
+    """Süre dolmadan temizlik tetiklenmez; dolunca mevcut iki fonksiyon çalışır."""
+    cagrilar = []
+    monkeypatch.setattr(vds_bot, "_eski_is_klasorlerini_temizle",
+                        lambda log_ekle=None, simdi=None: cagrilar.append("is") or [])
+    monkeypatch.setattr(vds_bot, "_eski_orijinal_videolari_temizle",
+                        lambda log_ekle=None, simdi=None: cagrilar.append("orijinal") or [])
+    simdi = 1_000_000.0
+    aralik = vds_bot.GUNLUK_TEMIZLIK_ARALIGI_SECONDS
+    son = vds_bot._gerekirse_gecici_temizlik_yap(simdi - aralik + 60, simdi=simdi)
+    assert son == simdi - aralik + 60, "süre dolmadan temizlik yapılmamalı"
+    assert cagrilar == []
+    son = vds_bot._gerekirse_gecici_temizlik_yap(simdi - aralik, simdi=simdi)
+    assert son == simdi
+    assert cagrilar == ["is", "orijinal"], "mevcut güvenli temizlik fonksiyonları çalışmalı"
+
+
+def test_gunluk_temizlik_aktif_islerin_dosyalarina_dokunmaz(monkeypatch, tmp_path):
+    """Periyodik temizlik PID + yaş kontrollerini korur: aktif işin klasörü ve
+    taze giriş videosu silinmez; yalnız kanıtlanmış eskiler gider."""
+    tmp_kok = tmp_path / "tmp"
+    tmp_kok.mkdir()
+    data_kok = tmp_path / "data"
+    data_kok.mkdir()
+    canli = tmp_kok / f"{vds_bot.IS_KLASORU_ONEKI}{os.getpid()}_31_eee"
+    canli.mkdir()
+    (canli / "final.mp4").write_bytes(b"x")
+    olu_pid = _olu_pid()
+    olu = tmp_kok / f"{vds_bot.IS_KLASORU_ONEKI}{olu_pid}_32_fff"
+    olu.mkdir()
+    _yaslandir(olu, vds_bot.JOB_TIMEOUT_SECONDS * 3)
+    eski_video = data_kok / "97_eski.mp4"
+    eski_video.write_bytes(b"e")
+    _yaslandir(eski_video, vds_bot.ORIJINAL_TTL_SECONDS + 60)
+    taze_video = data_kok / "96_taze.mp4"
+    taze_video.write_bytes(b"t")
+
+    monkeypatch.setattr(vds_bot.tempfile, "gettempdir", lambda: str(tmp_kok))
+    monkeypatch.setattr(vds_bot, "DATA_DIR", data_kok)
+    simdi = time.time()
+    son = vds_bot._gerekirse_gecici_temizlik_yap(0.0, simdi=simdi)
+    assert son == simdi
+    assert canli.exists() and (canli / "final.mp4").exists(), "aktif iş klasörü korunmalı"
+    assert not olu.exists()
+    assert not eski_video.exists()
+    assert taze_video.exists(), "taze giriş videosu korunmalı"
+
+
 # --- Süreç grubu: SIGTERM'i yok sayan çocuk ---------------------------------
 
 def test_timeout_sigtermi_yoksayan_cocugu_da_oldurur(tmp_path):
