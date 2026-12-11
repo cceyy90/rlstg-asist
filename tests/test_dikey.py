@@ -606,5 +606,63 @@ class EvrenselOranRenderTests(unittest.TestCase):
         self.assertLess(ort, 6.0, f"kaynak kare bozulmuş (fark={ort:.1f})")
 
 
+@unittest.skipUnless(_ffmpeg_var(), "ffmpeg yok")
+class KaynakFpsKorumaTests(unittest.TestCase):
+    """§8 + PR incelemesi: kaynak FPS korunur; encode'a FPS zorlanmaz.
+
+    Mevcut render davranışı (onaylı karar): `output_fps = kaynak fps`
+    (yoksa 30). Yeni entegrasyon testleri 30 FPS kaynaklarla çalıştığı için
+    24/25/60 FPS kaynaklarla gerçek render doğrulaması burada yapılır.
+    """
+
+    KAYNAK_FPS = (24, 25, 60)
+    KAYNAK_BOYUT, VIDEO_SURE, SES_SURE = "1280x720", 2.0, 1.5
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.d = Path(cls._tmp.name)
+        cls.ses = cls.d / "tts.wav"
+        r = subprocess.run(
+            [str(media.FFMPEG_BIN), "-y", "-f", "lavfi",
+             "-i", f"sine=frequency=440:duration={cls.SES_SURE}",
+             "-ar", "48000", "-ac", "1", str(cls.ses)],
+            capture_output=True, timeout=60,
+        )
+        assert r.returncode == 0, (r.stderr or b"")[-400:]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_cikti_kaynak_fpsini_korur(self):
+        for fps in self.KAYNAK_FPS:
+            with self.subTest(kaynak_fps=fps):
+                src, out = self.d / f"fps{fps}.mp4", self.d / f"fps{fps}_cikti.mp4"
+                _uret(src, self.KAYNAK_BOYUT, self.VIDEO_SURE, fps)
+                kaynak_bilgi = media._ffprobe_bilgi_al(str(src))
+                self.assertAlmostEqual(fps, kaynak_bilgi["fps"], delta=0.5,
+                                       msg="kaynak test videosu üretilemedi")
+
+                logs = []
+                ok = media.video_ve_sesi_birlestir(
+                    str(src), str(self.ses), str(out), logs.append,
+                    dikey_filtre=dikey.dikey_filtresi(),
+                )
+                self.assertTrue(ok, logs)
+                self.assertTrue(any("1.000x" in m for m in logs),
+                                "video hızı tam 1.0x olmalı (zaman çizelgesi kaymasın)")
+
+                bilgi = media._ffprobe_bilgi_al(str(out))
+                self.assertEqual((1080, 1920), (bilgi["width"], bilgi["height"]))
+                self.assertAlmostEqual(
+                    fps, bilgi["fps"], delta=0.5,
+                    msg=f"çıktı {fps} FPS kaynak FPS'ini korumalı "
+                        f"(algılanan: {bilgi['fps']})",
+                )
+                self.assertAlmostEqual(self.VIDEO_SURE, bilgi["duration"], delta=0.15,
+                                       msg="ses-görüntü süre senkronu")
+
+
 if __name__ == "__main__":
     unittest.main()
