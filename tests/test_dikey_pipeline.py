@@ -287,6 +287,67 @@ class PipelineBaglantiTests(unittest.TestCase):
                          "istisnada altyazı geçici klasörü kalmamalı")
 
 
+class AltyaziTutarliligiTests(unittest.TestCase):
+    """§4: başlık/altyazı her zaman nihai 1080x1920 tuvale göre ölçülür.
+
+    Farklı kaynak çözünürlükleri/ oranları ASS PlayRes'ini ve font ölçeğini
+    etkilememeli: kompozisyon aktifken ve tuval kaynakta altyazı aynı
+    (1080,1920) boyutuyla hazırlanır.
+    """
+
+    def _akis(self, dikey_kompozisyon, gercek_video=False):
+        from core import pipeline as pl
+
+        yakalanan = {}
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            wav = d / "tts.wav"
+            wav.write_bytes(b"RIFF" + b"0" * 200)
+            orijinal = d / "giris.mp4"
+            if gercek_video:
+                _uret_video(orijinal, boyut="1080x1920", sure=1, rate=30)
+            else:
+                orijinal.write_bytes(b"FAKE-VIDEO" * 10)
+            qa_donus = ({}, "m", {}, {}, True, None, "DUO", str(wav), {}, {},
+                        {"overall": "PASS"}, 0, "m", "m", True)
+            with patch.object(pl, "_resolve_video_duration_strict", return_value=30.0), \
+                 patch.object(pl, "_forensic_analiz_calistir",
+                              return_value=({}, "m")), \
+                 patch.object(pl, "_research_calistir", return_value=({}, "m")), \
+                 patch.object(pl, "_editorial_calistir", return_value=({}, "m")), \
+                 patch.object(pl, "_anlatim_modu_arka_planda",
+                              return_value=_SahteMod()), \
+                 patch.object(pl, "_qa_regeneration_loop", return_value=qa_donus), \
+                 patch.object(pl, "_kapak_basligini_sec_ve_uygula",
+                              side_effect=lambda *a, **k: {}), \
+                 patch.object(pl, "kapak_hazirla", return_value=None), \
+                 patch.object(pl, "video_ve_sesi_birlestir", return_value=True), \
+                 patch.object(pl, "altyazi_hazirla", return_value=None) as alt:
+                pl.pipeline_calistir(
+                    router=object(), video_bytes=b"ANALIZ", mime_type="video/mp4",
+                    temp_input_video=str(orijinal), video_analiz_notlari="",
+                    metin_uretim_notlari="", sure_saniye=30, icerik_tonu="dengeli",
+                    secilen_ses_ingilizce="Autonoe", log_ekle=lambda m: None,
+                    dikey_kompozisyon=dikey_kompozisyon,
+                )
+                yakalanan["altyazi_cagrisi"] = alt.call_args
+        return yakalanan
+
+    def test_kompozisyon_aktifken_altyazi_1080x1920_ile_hazirlanir(self):
+        c = self._akis(dikey_kompozisyon=True)["altyazi_cagrisi"]
+        self.assertIsNotNone(c, "kompozisyon aktifken altyazı hazırlanmalı")
+        self.assertEqual(1080, c.args[2], "ASS genişliği nihai tuvalden gelmeli")
+        self.assertEqual(1920, c.args[3], "ASS yüksekliği nihai tuvalden gelmeli")
+
+    @unittest.skipUnless(_ffmpeg_var(), "ffmpeg yok")
+    def test_tuval_kaynakta_altyazi_yine_1080x1920_ile_hazirlanir(self):
+        """Kompozisyonsuz 1080x1920 kaynakta da ölçek aynı kalır."""
+        c = self._akis(dikey_kompozisyon=False, gercek_video=True)["altyazi_cagrisi"]
+        self.assertIsNotNone(c, "tuval kaynakta altyazı hazırlanmalı")
+        self.assertEqual(1080, c.args[2])
+        self.assertEqual(1920, c.args[3])
+
+
 class GeminiKaynakYoluTests(unittest.TestCase):
     """Analiz kaynağının disk yolu pipeline'a geçiyor mu (Files API için)?"""
 

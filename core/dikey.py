@@ -124,12 +124,35 @@ def gorunen_boyut(video_yolu):
 
 
 def dikey_gerekli(boyut):
-    """Yatay/kare videolar 9:16 kompozisyon ister; dikey videolara dokunulmaz."""
+    """Kaynak zaten nihai tuval (1080x1920) değilse 9:16 kompozisyon şart.
+
+    Oranı ve çözünürlüğü ne olursa olsun her kaynak kompozisyonla tam
+    1080x1920 tuvale yerleştirilir (16:9, 8:15, 7:15, 1:1, 9:16, ...);
+    yalnızca birebir tuval kaynaklarda filtre gerekmez — çıktı zaten tuvaldir.
+    """
+    if not boyut:
+        return False
+    return (int(boyut[0]), int(boyut[1])) != (HEDEF_W, HEDEF_H)
+
+
+def _yatay_mi(boyut):
+    """Analiz kopyası yolu için: kaynak geniş/kare ise kompozisyonlu kopya gerekir.
+
+    Dar (portre) kaynakta teslim kadrajı içerik olarak kaynakla aynıdır; kopya
+    kompozisyonsuz üretilir (genişlik merdiveni) — mevcut kopya davranışı
+    korunur. Render kompozisyonu kararından BAĞIMSIZDIR (bkz. dikey_gerekli).
+    """
     return bool(boyut) and int(boyut[0]) >= int(boyut[1])
 
 
 def dikey_filtresi(genislik=HEDEF_W):
     """Blurlu arka plan + ortada ön plan filtre grafiği (yeniden kodlama değil).
+
+    Ön plan TUVALE SIĞDIRILIR (contain): en-boy oranı korunur, esnetme/kırpma
+    yok, kaynak tamamen görünür ve ortalanır. 16:9/kare kaynaklar tuvalin
+    genişliğini doldurur; 9:16 kaynak tuvali tam doldurur; daha dar kaynaklarda
+    yan boşlukları blurlu arka plan doldurur. Arka plan aynı kaynağın
+    büyütülmüş kopyasıdır; bulanıklık ön planın ÜSTÜNE DEĞİL ALTINA iner.
 
     Etiketsiz ve tek çıkışlı bir parçadır: `-vf` zincirinin sonuna eklenebildiği
     gibi filter_complex içinde `[0:v]{parça},...` biçiminde de kullanılabilir.
@@ -140,7 +163,7 @@ def dikey_filtresi(genislik=HEDEF_W):
         "split=2[bg][fg];"
         f"[bg]scale={bg_g}:{bg_y}:force_original_aspect_ratio=increase,crop={bg_g}:{bg_y},"
         f"boxblur=12:2,eq=brightness=-0.05,scale={g}:{y},setsar=1[b];"
-        f"[fg]scale={g}:-2,setsar=1[f];"
+        f"[fg]scale={g}:{y}:force_original_aspect_ratio=decrease,setsar=1[f];"
         "[b][f]overlay=(W-w)/2:(H-h)/2"
     )
 
@@ -218,8 +241,11 @@ def analiz_kopyasi_olustur(video_yolu, log, maks_mb=None, zaman_asimi=None):
                 log("⚠️ Video yönü ölçülemedi; Gemini'ye orijinal video gönderilecek.")
             return None, bilgi
         bilgi["boyut"] = boyut
-        bilgi["dikey"] = dikey_gerekli(boyut)     # True → render'da 9:16 kompozisyon şart
-        zaten_dikey = not bilgi["dikey"]
+        # Render kararı: kaynak tuval değilse 9:16 kompozisyon şart (her oran).
+        bilgi["dikey"] = dikey_gerekli(boyut)
+        # Analiz kopyası AYRI karar: dar kaynak kompozisyonsuz kopyalanır
+        # (mevcut kopya yolu korunur; kompozisyon render'a aittir).
+        zaten_dikey = not _yatay_mi(boyut)
         bilgi["orijinal_mb"] = round(_mb(video_yolu), 1)
 
         if zaten_dikey and bilgi["orijinal_mb"] <= maks_mb:
