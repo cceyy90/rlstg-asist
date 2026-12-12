@@ -105,6 +105,7 @@ QA_SCHEMA = {
         "length_check": {"type": "string"}, "caption_check": {"type": "string"}, "hashtag_check": {"type": "string"},
         "threads_check": {"type": "string"}, "brand_check": {"type": "string"}, "tone_check": {"type": "string"},
         "viral_priority_check": {"type": "string"},
+        "narrative_axis_check": {"type": "string", "description": "Anlatı ekseni kilidiyle uyum: kanıtsız videoda görsel olay ekseni ve gözlem/çıkarım ayrımı korunuyor mu."},
         "duo_check": {"type": "string", "description": "DUO'da anlamlı/bağımlı cevapları bağımsız monologlardan ayır; SOLO'da yalnız gerçek tek-speaker ihlalini değerlendir."},
         "overall": {"type": "string"},
         "regeneration_targets": {"type": "array", "items": {"type": "string"}}

@@ -37,6 +37,7 @@ from core.cover_titles import (
     kapak_basliklarini_metne_dok,
 )
 from core.config import KAPAK_MODELLERI
+from core.anlati_ekseni import anlati_ekseni_talimati, gozlem_ayrim_bloku
 from core.fiyat_kilidi import fiyat_talimati
 from core.duo_audio import duo_ses_uret
 from core.tts_delivery import (
@@ -651,11 +652,13 @@ def _detective_calistir(router, video_state, fact_state, editorial_state, log, p
         + vergi_kilidi_talimati(fact_state)
         + fiyat_talimati(fact_state)
         + kullanici_notu_kurallari(kullanici_notu)
+        + anlati_ekseni_talimati(video_state, fact_state)
     )
     content = girdi_birlestir(
         durumu_metne_donustur('VIDEO', video_state),
         durumu_metne_donustur('FACT LOCK', fact_state),
         durumu_metne_donustur('EDITORIAL', editorial_state),
+        gozlem_ayrim_bloku(video_state, fact_state),
         kullanici_notu_icerik(kullanici_notu)
     )
     return _run_timed(
@@ -729,6 +732,7 @@ def _hook_gen_calistir(router, detective_state, fact_state, editorial_state, log
         + vergi_kilidi_talimati(fact_state)
         + fiyat_talimati(fact_state)
         + kullanici_notu_kurallari(kullanici_notu)
+        + anlati_ekseni_talimati({}, fact_state)
     )
     if geri_bildirim:
         prompt += f"\n\n🚨 FINAL QA GERİ BİLDİRİMİ (kapak/kancayı buna göre düzelt): {geri_bildirim}"
@@ -842,7 +846,11 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
             "Fact Lock'ta OBSERVED/VERIFIED olmayan hiçbir iddia, rakam veya özellik kullanma, emin olmadığın bilgiyi çıkar:\n"
             f"{qa_geri_bildirimi}"
         )
-    prompt += vergi_kilidi_talimati(fact_state) + fiyat_talimati(fact_state) + kullanici_notu_kurallari(kullanici_notu)
+    prompt += (
+        vergi_kilidi_talimati(fact_state) + fiyat_talimati(fact_state)
+        + kullanici_notu_kurallari(kullanici_notu)
+        + anlati_ekseni_talimati(video_state, fact_state, mod=mod)
+    )
 
     content = girdi_birlestir(
         durumu_metne_donustur('HOOK', hook_state),
@@ -850,6 +858,7 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
         durumu_metne_donustur('FACT LOCK', fact_state),
         durumu_metne_donustur('EDITORIAL', editorial_state),
         durumu_metne_donustur('VIDEO', video_state),
+        gozlem_ayrim_bloku(video_state, fact_state),
         kullanici_notu_icerik(kullanici_notu),
         f"VIDEO SÜRESİ: {sure_saniye} saniye"
     )
@@ -859,7 +868,15 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
     )
 
 
-def _critic_calistir(router, script_state, hook_state, log, qa_geri_bildirimi="", mod="DUO"):
+def _critic_calistir(router, script_state, hook_state, log, qa_geri_bildirimi="", mod="DUO", video_state=None, fact_state=None):
+    """Critic: zanaatı ölçer AMA hikâyenin eksenini de denetler.
+
+    Kök neden (Aralık 2026): Critic yalnız hook+script görüyordu; yanlış eksen
+    üzerine kurulmuş, doğrulanmamış teknik açıklamayı "kanıt" gibi sunan akıcı
+    bir senaryo beş boyutta da yüksek puan alabiliyordu. Artık eksen kilidi ve
+    gözlem/çıkarım sınırı Critic'e de verilir; kanıtsız teknik iddia kalite
+    kusurudur. Boyutlar ve onay eşikleri DEĞİŞMEZ.
+    """
     mod = str(mod or "DUO").strip().upper()
     duo_mode = mod == "DUO"
     rhythm = _duo_ritim_kontrolu(script_state) if duo_mode else None
@@ -872,7 +889,13 @@ def _critic_calistir(router, script_state, hook_state, log, qa_geri_bildirimi=""
             "- dialogue_reciprocity: Konuşmacılar önceki iddiaya/kaygıya özel, gerekçeli karşılık veriyor mu? Birbirinden bağımsız iki monolog düşük puan almalı.\n"
             "- rhythm: Gerçek söz alma blokları doğal mı, yoksa 1 cümlelik mekanik kadın-erkek salınımı mı? Bitişik aynı-speaker segmentlerini tek blok say; bir uzun düşünce ve kısa/uzun cevap doğaldır. Kısa tepki veya kısa video tek başına kusur değildir.\n"
             "- payoff: Final, açılışın somut vaadini gerçekten karşılıyor mu? Yalnızca kapanış sorusu/callback etiketi payoff değildir.\n"
-            "Genel `score` ayrıca verilsin; hiçbir genel puan tek bir kritik boyutun eksiğini örtemez. `approved` ancak genel puan en az 7 ve HER boyut en az 6 ise true olabilir. Redde `feedback`, başarısız boyutu ve uygulanabilir düzeltmeyi kısa söylesin. Sabit tur/cümle şablonu önerme, Fact Lock dışına çıkma."
+            "Genel `score` ayrıca verilsin; hiçbir genel puan tek bir kritik boyutun eksiğini örtemez. `approved` ancak genel puan en az 7 ve HER boyut en az 6 ise true olabilir. Redde `feedback`, başarısız boyutu ve uygulanabilir düzeltmeyi kısa söylesin. Sabit tur/cümle şablonu önerme, Fact Lock dışına çıkma.\n"
+            "EKSEN VE KANIT DENETİMİ (boyutlara EK bir boyut değil): aşağıda anlatı ekseni ve gözlem/çıkarım sınırı veriliyor. "
+            "Eksen 'gorsel_olay' ise metin videoda görülen olayı anlatmalı; görüntüdeki etkinin NEDENİNİ (malzeme, kaplama, film, "
+            "sistem adı) doğrulanmış kaynak yokken kesin dille açıklıyorsa script kanıtsız iddia kurmuş demektir: approved=true verme, "
+            "feedback'te bu iddiayı ve yerine ne konacağını söyle. Eksen 'gorsel_olay' diye metni zorla tekniksizleştirme; gözlemlenebilir "
+            "ayrıntı, şaşkınlık ve doğal komiklik değerli içeriktir. İki konuşmacı aynı olayı bağımsız iki monolog gibi anlatıyorsa "
+            "dialogue_reciprocity düşük olmalı; sabit tur/cümle sayısı, zorunlu kısa tepki veya mekanik uzun blok önerme."
         )
         if rhythm and not rhythm["passed"]:
             prompt += (
@@ -912,9 +935,14 @@ def _critic_calistir(router, script_state, hook_state, log, qa_geri_bildirimi=""
             "giderilmediyse onaylama. Düzeltmeyi geri alma veya doğrulanmamış iddia/rakam/özellik ekletme:\n"
             f"{qa_geri_bildirimi}"
         )
+    # Eksen kilidi + gözlem/çıkarım sınırı yalnız DUO değerlendirmesine eklenir;
+    # SOLO sözleşmesi (scalar critic) değişmeden kalır.
+    if duo_mode:
+        prompt += anlati_ekseni_talimati(video_state, fact_state, mod=mod)
     content = girdi_birlestir(
         durumu_metne_donustur('HOOK', hook_state),
-        durumu_metne_donustur('SCRIPT', script_state)
+        durumu_metne_donustur('SCRIPT', script_state),
+        gozlem_ayrim_bloku(video_state, fact_state) if duo_mode else "",
     )
     return _run_timed(
         log, label,
@@ -1100,7 +1128,7 @@ def _critic_hata_nedeni(exc):
     return "api_error"
 
 
-def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, evaluation, mod="DUO"):
+def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, evaluation, mod="DUO", video_state=None, fact_state=None):
     """Critic'i mevcut isteğe bağlı-ajan yük politikasıyla çalıştırır; sonuç asla fail-open değildir."""
     if _asiri_yukte_atla_mi(router, atlanabilir=True):
         log("⏭️ 🔥 Critic Ajan atlandı: API yakın zamanda aşırı yük verdi; senaryo onaylanmadı.")
@@ -1110,6 +1138,7 @@ def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, e
             raw_state, _model = _critic_calistir(
                 router, script_state, hook_state, log,
                 qa_geri_bildirimi=qa_geri_bildirimi, mod=mod,
+                video_state=video_state, fact_state=fact_state,
             )
     except Exception as exc:
         reason = _critic_hata_nedeni(exc)
@@ -1573,6 +1602,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     critic_durumu = _critic_kontrolu(
                         router, script_state, hook_state, log, qa_geri_bildirimi,
                         evaluation=critic_cagri_sayisi, mod=mod,
+                        video_state=video_state, fact_state=fact_state,
                     )
                     candidate["critic_called"] = critic_durumu.get("reason") != "overload_skip"
                     if not candidate["critic_called"]:
@@ -1700,7 +1730,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             else:
                 critic_durumu = _critic_kontrolu(
                     router, script_state, hook_state, log, qa_geri_bildirimi,
-                    evaluation=1, mod=mod,
+                    evaluation=1, mod=mod, video_state=video_state, fact_state=fact_state,
                 )
 
             # Yalnız geçerli Critic reddi Writer revizyonunu tetikler. Revize script
@@ -1751,7 +1781,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     else:
                         critic_durumu = _critic_kontrolu(
                             router, script_state, hook_state, log, qa_geri_bildirimi,
-                            evaluation=2, mod=mod,
+                            evaluation=2, mod=mod, video_state=video_state, fact_state=fact_state,
                         )
                         if critic_durumu["status"] == "approved":
                             log("✅ Revize senaryo ikinci Critic değerlendirmesinden onay aldı.")
