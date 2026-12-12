@@ -472,3 +472,233 @@ class TeslaEksenAyrimiTestleri(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BirikimliGeriBildirimButceTestleri(unittest.TestCase):
+    """Uzun Critic gerekçesi + sonraki ritim reddi: hiçbir madde sessizce düşmez.
+
+    Kök neden (ikinci dar denetim): metin toplamda `[:1200]` ile kesiliyordu.
+    Uzun bir ilk Critic geri bildirimi bütçeyi tükettiğinde sonraki adayın
+    ritim gerekçesi ve kapanış talimatı kesiliyordu.
+    """
+
+    UZUN_CRITIC = (
+        "Açılışta sis ve 3D görselleştirme üzerinden merak kuruluyor fakat konuşma "
+        "fiyata ve genel övgüye kayıyor; iki konuşmacı birbirinin argümanını "
+        "geliştirmiyor, bağımsız monolog gibi konuşuyor ve final açılıştaki merakı "
+        "karşılamıyor. Curiosity arc boyunca yeni kanıt gelmiyor. Payoff yalnız "
+        "kapanış sorusundan ibaret. Karşılıklılık için ikinci replik silindiğinde "
+        "metin hâlâ anlamlı kalıyor. "
+    ) * 6  # ~1.400 karakter: tek başına bütçeyi aşar
+
+    def _birikim(self):
+        return [
+            {"candidate": 1, "source": "Critic", "text": self.UZUN_CRITIC},
+            {"candidate": 2, "source": "ritim kapısı",
+             "text": "Tek cümlelik mekanik kadın-erkek salınımı; düşünce bloklarını tamamla."},
+        ]
+
+    def test_uzun_critic_sonrasi_ritim_maddesi_kaybolmaz(self):
+        metin = _birikimli_geri_bildirim_metni(self._birikim())
+        self.assertLessEqual(len(metin), 1200)
+        self.assertIn("[Aday 1 · Critic]", metin)
+        self.assertIn("[Aday 2 · ritim kapısı]", metin)
+        # Ritim maddesi kendi bütçesini korur: sonu kesilmez.
+        self.assertIn("düşünce bloklarını tamamla.", metin)
+        # Zorunlu kapanış talimatı her koşulda korunur.
+        self.assertIn("birbirine karşıt değil", metin)
+        self.assertIn("finalde onu karşılayan sonucu KORU", metin)
+
+    def test_uzun_gerekce_kendi_icinde_kisalir_ve_isaretlenir(self):
+        metin = _birikimli_geri_bildirim_metni(self._birikim())
+        self.assertIn("…", metin)
+        # Kırpma gerekçeyi tamamen silmez: anlamlı bir başlangıç kalır.
+        self.assertGreaterEqual(metin.count("Açılışta sis ve 3D"), 1)
+
+    def test_uc_uzun_gerekcede_de_her_aday_temsil_edilir(self):
+        birikim = [
+            {"candidate": no, "source": "Critic", "text": f"Aday {no} gerekçesi. " + "x" * 900}
+            for no in (1, 2, 3)
+        ]
+        metin = _birikimli_geri_bildirim_metni(birikim)
+        self.assertLessEqual(len(metin), 1200)
+        for no in (1, 2, 3):
+            self.assertIn(f"[Aday {no} · Critic]", metin)
+            self.assertIn(f"Aday {no} gerekçesi.", metin)
+        self.assertIn("birbirine karşıt değil", metin)
+
+    def test_kucuk_butcede_bile_kapanis_talimati_korunur(self):
+        metin = _birikimli_geri_bildirim_metni(
+            [{"candidate": 1, "source": "Critic", "text": "y" * 800}], limit=300
+        )
+        self.assertLessEqual(len(metin), 300)
+        self.assertTrue(metin.strip())
+
+    def test_farkli_adaylarin_benzer_gerekcesi_tek_maddeye_indirgenmez(self):
+        birikim = [
+            {"candidate": 1, "source": "Critic", "text": "Payoff eksik."},
+            {"candidate": 2, "source": "Critic", "text": "Payoff eksik."},
+        ]
+        metin = _birikimli_geri_bildirim_metni(birikim)
+        self.assertIn("[Aday 1 · Critic]", metin)
+        self.assertIn("[Aday 2 · Critic]", metin)
+
+    @_tts_patch
+    @_ses_sure_patch
+    @_kelime_patch
+    def test_ucuncu_adayin_writer_promptu_hem_critic_hem_ritim_maddesini_alir(self, *_):
+        """Uçtan uca: uzun Critic reddi + ritim reddi aynı Writer promptunda."""
+        aday1 = {"segments": [
+            _blok("female", "Ekranda sis ve 3D çizim var. Nesneleri görüyor gibi."),
+            _blok("male", "Bu sistemin fiyatı yüksek. Marka genel olarak iyi."),
+        ]}
+        aday2 = {"segments": [
+            _blok("female", "Araç çok pahalı."),
+            _blok("male", "Ama marka kaliteli."),
+            _blok("female", "Fiyatı düşününce zor."),
+            _blok("male", "Yine de en mantıklısı."),
+        ]}
+        aday3 = {"segments": [
+            _blok("female", "Sis var. Çizim ne gösteriyor?"),
+            _blok("male", "Ekran nesneleri çiziyor. Ama sensör iddiası kanıtsız."),
+        ]}
+        yazilacak = [aday1, aday2, aday3]
+        sayac = {"n": 0}
+        prompts = []
+
+        def writer(_router, _hook, _det, _fact, _ed, _video, _sure, _log, **kwargs):
+            prompts.append(str(kwargs.get("feedback") or ""))
+            length = len(yazilacak)
+            aday = yazilacak[min(sayac["n"], length - 1)]
+            sayac["n"] += 1
+            return dict(aday), "fake-writer"
+
+        ritim_sirasi = [
+            {"passed": True, "turn_count": 8, "total_words": 60, "single_sentence_ratio": 0.5,
+             "alternation_ratio": 0.4, "exception_reason": ""},
+            {"passed": False, "reason": "mechanical_single_sentence_alternation", "turn_count": 4,
+             "total_words": 24, "single_sentence_ratio": 1.0, "alternation_ratio": 1.0,
+             "sentence_counts": [1, 1, 1, 1], "short_video_or_reaction_exception": False,
+             "exception_reason": ""},
+        ]
+        ritim_sayaci = {"n": 0}
+
+        def ritim(_state):
+            sonuc = ritim_sirasi[min(ritim_sayaci["n"], len(ritim_sirasi) - 1)]
+            ritim_sayaci["n"] += 1
+            return dict(sonuc)
+
+        router = _Router([_detective(), _hook(), _tesla_critic_2_detayli()])
+        with patch.object(agentic, "_script_writer_calistir", side_effect=writer), \
+             patch.object(agentic, "_duo_ritim_kontrolu", side_effect=ritim):
+            result = agentic_icerik_uretimi(
+                router, TESLA_VIDEO, TESLA_FACT, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+                mod_karari={"mode": "DUO"},
+            )
+        candidates = result[3]["candidate_diagnostics"]
+        self.assertGreaterEqual(len(candidates), 3)
+        ucuncu = candidates[2]
+        tasinan = ucuncu["revision_feedback"]
+        # Üçüncü adaya hem Critic (merak/karşılıklılık/payoff) hem ritim maddesi gider.
+        self.assertIn("[Aday 1 · Critic]", tasinan)
+        self.assertIn("[Aday 2 · ritim kapısı]", tasinan)
+        self.assertIn("birbirine karşıt değil", tasinan)
+        self.assertLessEqual(len(tasinan), 1200)
+        self.assertIn(tasinan, prompts[2])
+        # Taşınan gerekçe kaydı da eksiksiz görünür.
+        self.assertEqual([1, 2], [k["candidate"] for k in ucuncu["carried_feedback"]])
+
+
+class UcBlokMekanikMuafiyetTestleri(unittest.TestCase):
+    """3 anlamlı blok + tamamı tek cümle + sürekli değişim: kapı muaf, Critic denetler.
+
+    `turn_count < 4` istisnası KORUNUYOR (çok kısa metni eşikle boğmamak için).
+    Bu yüzden mekanik salınımı yakalayan tek katman Critic'tir; muafiyet
+    notunun gerçekten gittiği ve Critic'in rhythm boyutunu düşük puanlayarak
+    reddettiği burada açıkça doğrulanır.
+    """
+
+    # Her blok tek cümle ve 5 kelimeden uzun → kısa-tepki (backchannel) sayılmaz;
+    # yani "anlamlı söz alma" olarak ölçülür, sadece 3 tane var.
+    MEKANIK_3_BLOK = {"segments": [
+        _blok("female", "Ekranda yoğun sis tabakası görünüyor açıkça.", "[vurgulu]"),
+        _blok("male", "Bu görüntü gerçekten çok ilginç duruyor.", "[vurgulu]"),
+        _blok("female", "Kesinlikle aynı fikirdeyim bu konuda gerçekten.", "[vurgulu]"),
+    ]}
+
+    def test_kapiyi_muafiyetle_gecer(self):
+        sonuc = _duo_ritim_kontrolu(self.MEKANIK_3_BLOK)
+        self.assertEqual(3, sonuc["turn_count"])
+        self.assertEqual(1.0, sonuc["single_sentence_ratio"])
+        self.assertEqual(1.0, sonuc["alternation_ratio"])
+        self.assertTrue(sonuc["passed"])
+        self.assertTrue(sonuc["short_video_or_reaction_exception"])
+        self.assertEqual("too_few_turns", sonuc["exception_reason"])
+
+    def test_critic_promptu_muafiyeti_ve_low_rhythm_talimatini_alir(self):
+        ritim = _duo_ritim_kontrolu(self.MEKANIK_3_BLOK)
+        router = _Router([_critic(4, False, "Mekanik salınım.", {"rhythm": 4})])
+        _critic_calistir(
+            router, self.MEKANIK_3_BLOK, {}, lambda *_: None,
+            video_state=TESLA_VIDEO, fact_state=TESLA_FACT, ritim_sonucu=ritim,
+        )
+        prompt = router.prompts[0]
+        self.assertIn("RİTİM KAPISI MUAFİYETİ", prompt)
+        self.assertIn("too_few_turns", prompt)
+        self.assertIn("tek-cümle oranı 100%", prompt)
+        self.assertIn("geçiş oranı 100%", prompt)
+        self.assertIn("rhythm boyutunu 6'nın altında puanla", prompt)
+        # Kısa doğal tepkiler yasaklanmıyor; istisna korunuyor.
+        self.assertIn("'Oha!'", prompt)
+
+    def test_mekanik_uc_blok_critic_karariyla_reddedilir(self):
+        """Muafiyet, Critic'in onayını otomatikleştirmez: rhythm 4 → onay yok."""
+        router = _Router([_critic(6, False, "Mekanik 1 cümlelik salınım.",
+                                  {"rhythm": 4})])
+        durum = agentic._critic_kontrolu(
+            router, self.MEKANIK_3_BLOK, {}, lambda *_: None, "", 1, mod="DUO",
+            video_state=TESLA_VIDEO, fact_state=TESLA_FACT,
+            ritim_sonucu=_duo_ritim_kontrolu(self.MEKANIK_3_BLOK),
+        )
+        self.assertEqual("rejected", durum["status"])
+        self.assertFalse(durum["approved"])
+        self.assertEqual("critical_dimension_failed", durum["reason"])
+        self.assertEqual(4, durum["dimensions"]["rhythm"]["score"])
+
+    def test_dogal_kisa_tepki_uc_blok_muafiyetle_gecer(self):
+        dogal = {"segments": [
+            _blok("female", "Bu doğru mu?", "[meraklı]"),
+            _blok("male", "Oha!", "[tepki]"),
+            _blok("female", "Yok artık!", "[şaşırarak]"),
+        ]}
+        sonuc = _duo_ritim_kontrolu(dogal)
+        self.assertTrue(sonuc["passed"])
+        self.assertEqual("reaction_dominant", sonuc["exception_reason"])
+
+
+class CriticDogrulamaAyrimiTestleri(unittest.TestCase):
+    """Çağrı girişimi → `unverified`; kalite reddi değildir ve puan üretmez."""
+
+    @_tts_patch
+    @_ses_sure_patch
+    @_kelime_patch
+    def test_critic_api_hatasi_cagri_olarak_gorunur_ama_degerlendirme_sayilmaz(self, *_):
+        aday = {"segments": [
+            _blok("female", "Ekranda sis var. Nesneleri çiziyor."),
+            _blok("male", "Bu görüntü ilginç. Ama kanıt yok."),
+            _blok("female", "O zaman iddia büyütmeyelim."),
+        ]}
+        router = _Router([_detective(), _hook(), aday, RuntimeError("503 Service Unavailable")])
+        with patch.object(agentic, "_duo_ritim_kontrolu", side_effect=lambda _s: {
+                "passed": True, "turn_count": 8, "total_words": 60,
+                "single_sentence_ratio": 0.3, "alternation_ratio": 0.5, "exception_reason": ""}):
+            result = agentic_icerik_uretimi(
+                router, TESLA_VIDEO, TESLA_FACT, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+                mod_karari={"mode": "DUO"},
+            )
+        ilk = result[3]["candidate_diagnostics"][0]
+        self.assertTrue(ilk["critic_called"])
+        self.assertFalse(ilk["critic_evaluated"])
+        self.assertEqual("unverified", ilk["critic"]["status"])
+        self.assertNotIn("score", ilk["critic"])
+        self.assertNotEqual("critical_dimension_failed", ilk["rejection_reason"])

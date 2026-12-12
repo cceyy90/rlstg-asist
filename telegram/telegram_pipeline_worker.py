@@ -296,6 +296,18 @@ def _extract_media_lines(warnings):
     return [x for x in warnings if x.startswith("📐 ") or x.startswith("🎚️ ")]
 
 
+def _critic_gecerli_karar_mi(candidate):
+    """Critic adaya GERÇEK bir karar (approved/rejected) verdi mi?
+
+    `unverified`/`skipped` durumlarında değerlendirme yoktur: puan, boyutlar ve
+    gerekçe üretilmemiştir. Bu ayrım raporda sayı ve metin olarak korunur.
+    """
+    if isinstance(candidate.get("critic_evaluated"), bool):
+        return candidate["critic_evaluated"]
+    critic = candidate.get("critic") if isinstance(candidate.get("critic"), dict) else {}
+    return str(critic.get("status") or "").strip().lower() in {"approved", "rejected"}
+
+
 def _duo_aday_ozeti(result):
     """Etiketli DUO aday sayısı (QA regeneration sayısından AYRI raporlanır).
 
@@ -313,12 +325,20 @@ def _duo_aday_ozeti(result):
     if not candidates:
         return None
     writer_only = sum(1 for c in candidates if c.get("writer_result") in {"api_error", "empty_response"})
-    critic_used = sum(1 for c in candidates if c.get("critic_called"))
+    # ÇAĞRI GİRİŞİMİ ≠ GEÇERLİ DEĞERLENDİRME. `critic_called` yalnız "istek
+    # atıldı" demektir; API hatası veya şema doğrulama hatasında sonuç
+    # `status="unverified"` olur ve adayın puanı YOKTUR. Kök neden (Ocak 2026
+    # raporu): kalitesiz reddedilen aday ile "Critic'e ulaşılamadı" adayı aynı
+    # "Critic değerlendirdi" sayacında toplanıyordu.
+    attempted = [c for c in candidates if c.get("critic_called")]
+    evaluated = [c for c in attempted if _critic_gecerli_karar_mi(c)]
     accepted = [c.get("candidate_number") for c in candidates if c.get("decision") == "accepted"]
     return {
         "total": len(candidates),
         "writer_failed": writer_only,
-        "critic_evaluated": critic_used,
+        "critic_attempted": len(attempted),
+        "critic_evaluated": len(evaluated),
+        "critic_unverified": len(attempted) - len(evaluated),
         "accepted_candidate": accepted[-1] if accepted else None,
     }
 
@@ -328,6 +348,9 @@ def _duo_aday_satiri(result):
     if not ozet:
         return ""
     parcalar = [f"{ozet['total']} aday (en fazla 3)", f"Critic değerlendirdi: {ozet['critic_evaluated']}"]
+    if ozet.get("critic_unverified"):
+        # API hatası/geçersiz yanıt kalite reddi DEĞİLDİR; ayrı gösterilir.
+        parcalar.append(f"Critic doğrulanamadı: {ozet['critic_unverified']}")
     if ozet["writer_failed"]:
         parcalar.append(f"Writer hatası/boş: {ozet['writer_failed']}")
     parcalar.append(
@@ -462,7 +485,12 @@ def _duo_quality_lines(result):
         else:
             rhythm_summary = "ritim ölçülmedi"
         critic = candidate.get("critic") if isinstance(candidate.get("critic"), dict) else {}
-        if candidate.get("critic_called"):
+        if candidate.get("critic_called") and not _critic_gecerli_karar_mi(candidate):
+            # Çağrı denendi ama geçerli karar yok: puan/gerekçe uydurulmaz.
+            critic_summary = (
+                f"Critic doğrulanamadı ({critic.get('reason') or 'unverified'}; puan yok)"
+            )
+        elif candidate.get("critic_called"):
             critic_summary = (
                 f"Critic {critic.get('status', 'unknown')} score={critic.get('score', '?')} "
                 f"reason={critic.get('reason', '')}"
@@ -492,7 +520,7 @@ def _duo_quality_lines(result):
     son_aday_no = son_aday.get("candidate_number") if isinstance(son_aday, dict) else None
     critic_adaylari = [
         c for c in candidates
-        if isinstance(c, dict) and c.get("critic_called")
+        if isinstance(c, dict) and c.get("critic_called") and _critic_gecerli_karar_mi(c)
     ]
     if critic_adaylari:
         critic_aday = critic_adaylari[-1]

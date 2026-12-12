@@ -197,3 +197,65 @@ class CriticAdayEslestirmeTestleri(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CriticDogrulanamadiSayaciTestleri(unittest.TestCase):
+    """Çağrı girişimi ≠ geçerli değerlendirme (Ocak 2026 dar denetim).
+
+    `critic_called` yalnız "istek atıldı" demektir. Critic API hatası veya
+    geçersiz yanıtta durum `unverified` olur; adayın puanı yoktur. Rapor bu
+    adayı "Critic değerlendirdi" sayacına ekleyemez.
+    """
+
+    def _result(self):
+        return {"duo_script": {"contract": {"mode": "DUO"}, "candidate_diagnostics": [
+            {"candidate_number": 1, "writer_result": "received", "critic_called": True,
+             "critic_evaluated": False,
+             "critic_not_called_reason": "",
+             "critic": {"status": "unverified", "reason": "api_error", "evaluations": 1},
+             "decision": "rejected", "rejection_reason": "api_error"},
+            {"candidate_number": 2, "writer_result": "received", "critic_called": True,
+             "critic_evaluated": True,
+             "critic": {"status": "rejected", "reason": "critical_dimension_failed", "score": 5,
+                        "dimensions": {"payoff": {"score": 4, "reason": "Vaat karşılanmadı."}}},
+             "decision": "rejected", "rejection_reason": "critical_dimension_failed"},
+        ], "critic": {"status": "unverified", "reason": "api_error"}}}
+
+    def test_ozet_girisimi_ve_gecerli_degerlendirmeyi_ayirir(self):
+        ozet = _duo_aday_ozeti(self._result())
+        self.assertEqual(2, ozet["total"])
+        self.assertEqual(2, ozet["critic_attempted"])
+        self.assertEqual(1, ozet["critic_evaluated"])
+        self.assertEqual(1, ozet["critic_unverified"])
+
+    def test_satir_dogrulanamayan_critic_i_ayri_yazar(self):
+        satir = _duo_aday_satiri(self._result())
+        self.assertIn("Critic değerlendirdi: 1", satir)
+        self.assertIn("Critic doğrulanamadı: 1", satir)
+
+    def test_dogrulanamayan_aday_icin_puan_uydurulmaz(self):
+        satirlar = "\n".join(_duo_quality_lines(self._result()))
+        self.assertIn("Critic doğrulanamadı (api_error; puan yok)", satirlar)
+        self.assertNotIn("score=None", satirlar)
+
+    def test_degerlendirilmeyen_aday_critic_adayi_sayilmaz(self):
+        result = self._result()
+        # Son aday doğrulanamayan aday olsaydı "son değerlendirilen aday" 2 kalmalı.
+        result["duo_script"]["candidate_diagnostics"].reverse()
+        satirlar = "\n".join(_duo_quality_lines(result))
+        self.assertIn("Critic'in değerlendirdiği son aday: 2", satirlar)
+        self.assertIn("o aday için Critic puanı yok", satirlar)
+
+    def test_tum_adaylar_dogrulanamazsa_degerlendirilen_sifir(self):
+        result = {"duo_script": {"contract": {"mode": "DUO"}, "candidate_diagnostics": [
+            {"candidate_number": 1, "writer_result": "received", "critic_called": True,
+             "critic": {"status": "unverified", "reason": "invalid_response"},
+             "decision": "rejected", "rejection_reason": "invalid_response"},
+        ]}}
+        ozet = _duo_aday_ozeti(result)
+        self.assertEqual(0, ozet["critic_evaluated"])
+        self.assertEqual(1, ozet["critic_unverified"])
+        satirlar = "\n".join(_duo_quality_lines(result))
+        self.assertNotIn("Critic'in değerlendirdiği son aday", satirlar)
+        # 503 tek başına kalite reddi gerekçesi olarak yazılmaz.
+        self.assertNotIn("Nihai red: 503", satirlar)

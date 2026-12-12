@@ -374,6 +374,17 @@ def _scripti_tts_icin_hazirla(script_state, fact_state, log, mod):
     return prepared
 
 
+def _geri_bildirim_kirp(metin, sinir):
+    """Tek gerekçeyi, sonu '…' ile işaretlenecek biçimde keser."""
+    if sinir <= 0:
+        return ""
+    if len(metin) <= sinir:
+        return metin
+    if sinir == 1:
+        return "…"
+    return metin[:sinir - 1].rstrip() + "…"
+
+
 def _birikimli_geri_bildirim_metni(birikim, limit=1200):
     """Önceki adayların reddedilme gerekçelerini TEK ve çelişkisiz talimata çevirir.
 
@@ -381,41 +392,65 @@ def _birikimli_geri_bildirim_metni(birikim, limit=1200):
     taşınıyordu. Aday 1 Critic tarafından curiosity_arc/dialogue_reciprocity/
     payoff eksikleriyle reddediliyor, aday 2 bu düzeltmeleri yaparken ritim
     kapısından kalıyor; aday 3'e YALNIZ ritim geri bildirimi gidiyordu. Aday 1'in
-    eksen/karşılıklılık/payoff talebi sessizce kayboluyor, her yeni aday
-    öncekinin düzelttiği şeyi bozabiliyordu.
+    eksen/karşılıklılık/payoff talebi sessizce kayboluyordu.
 
-    Bu fonksiyon gerekçeleri sıra numaralı tek blokta birleştirir; aynı gerekçe
-    iki kez yazılmaz ve ritim kusuru ile içerik kusuru birbirine karşıt
-    talimat gibi görünmez (ritim maddesi yalnız söz alma biçimini, içerik
-    maddeleri yalnız anlamı değiştirir).
+    BÜTÇE (Ocak 2026, ikinci dar denetim): metin daha önce toplamı doğrudan
+    `[:limit]` ile kesiyordu. Uzun bir ilk Critic geri bildirimi bütçeyi
+    tükettiğinde sonraki adayın ritim maddesi ve kapanıştaki "maddeler
+    birbirine karşıt değil" talimatı sessizce düşüyordu — yani kaybolmasın diye
+    eklenen birikim, kesme yüzünden yine kayboluyordu. Artık her gerekçe
+    kalan bütçeden EŞİT pay alır, uzun olan kendi içinde kısalır (… ile
+    işaretlenir), hiçbir adayın maddesi tamamen düşmez ve kapanış talimatı
+    her zaman korunur.
     """
     if not birikim:
         return ""
-    satirlar = []
-    gorulen = []
+    kayitlar = []
+    gorulen = set()
     for kayit in birikim:
         metin = " ".join(str((kayit or {}).get("text") or "").split())
         if not metin:
             continue
-        imza = metin.casefold()[:160]
-        if imza in gorulen:
-            continue
-        gorulen.append(imza)
         aday = (kayit or {}).get("candidate") or "?"
         kaynak = (kayit or {}).get("source") or "critic"
-        satirlar.append(f"{len(satirlar) + 1}. [Aday {aday} · {kaynak}] {metin}")
-    if not satirlar:
+        # Tekrar ayıklaması AYNI kaynağın aynı metni içindir; farklı adayın
+        # benzer metni kendi maddesi olarak korunur (sessiz kayıp yok).
+        imza = (aday, kaynak, metin.casefold()[:200])
+        if imza in gorulen:
+            continue
+        gorulen.add(imza)
+        kayitlar.append((f"[Aday {aday} · {kaynak}] ", metin))
+    if not kayitlar:
         return ""
-    return (
+
+    baslik = (
         "ÖNCEKİ ADAYLARDAN TAŞINAN ZORUNLU DÜZELTMELER — hiçbiri düşürülemez, "
         "yeni metinde HEPSİ birden karşılanmalı:\n"
-        + "\n".join(satirlar)
-        + "\nBu maddeler birbirine karşıt değil: ritim maddesi yalnız söz alma "
-          "biçimini (tek cümlelik mekanik paslaşma yerine tamamlanan düşünce "
-          "blokları) düzeltir; içerik maddeleri merak/karşılıklılık/payoff "
-          "eksenini korur. Birini düzeltirken diğerini bozma. Açılıştaki somut "
-          "ayrıntıyı ve finalde onu karşılayan sonucu KORU."
-    )[:limit]
+    )
+    kapanis = (
+        "\nBu maddeler birbirine karşıt değil: ritim maddesi yalnız söz alma "
+        "biçimini (tek cümlelik mekanik paslaşma yerine tamamlanan düşünce "
+        "blokları) düzeltir; içerik maddeleri merak/karşılıklılık/payoff "
+        "eksenini korur. Birini düzeltirken diğerini bozma. Açılıştaki somut "
+        "ayrıntıyı ve finalde onu karşılayan sonucu KORU."
+    )
+    # Gerekçelere kalan alan: başlık + kapanış + madde başına satır sonu.
+    kalan = limit - len(baslik) - len(kapanis) - len(kayitlar)
+    pay = max(24, kalan // len(kayitlar))
+    while True:
+        maddeler = [
+            f"{no + 1}. {on_ek}{_geri_bildirim_kirp(metin, pay)}"
+            for no, (on_ek, metin) in enumerate(kayitlar)
+        ]
+        metin_halinde = baslik + "\n".join(maddeler) + kapanis
+        if len(metin_halinde) <= limit or pay <= 8:
+            break
+        pay -= 8
+    # Son savunma: aşırı küçük limitlerde bile kapanış talimatı korunur.
+    if len(metin_halinde) > limit:
+        kirpilmis_baslik = _geri_bildirim_kirp(baslik, max(limit // 3, 0))
+        metin_halinde = kirpilmis_baslik + _geri_bildirim_kirp(kapanis, max(limit - len(kirpilmis_baslik), 0))
+    return metin_halinde[:limit]
 
 
 def _duo_ritim_kapisi(router, script_state, hook_state, detective_state, fact_state, editorial_state, video_state, sure_saniye, log, *, mod, hedef_kelime, hedef_kelime_bilgisi, segment_butcesi, qa_geri_bildirimi="", production_notes=""):
@@ -1669,6 +1704,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     ],
                     "rhythm_check": None,
                     "critic_called": False,
+                    # `critic_called` yalnız çağrı girişimidir; geçerli karar
+                    # (approved/rejected) alındıysa critic_evaluated true olur.
+                    # API hatası/geçersiz yanıtta puan YOKTUR.
+                    "critic_evaluated": False,
                     "critic_not_called_reason": "writer_api_error" if writer_error else "",
                 }
                 if writer_error:
@@ -1717,6 +1756,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                         ritim_sonucu=rhythm_check,
                     )
                     candidate["critic_called"] = critic_durumu.get("reason") != "overload_skip"
+                    candidate["critic_evaluated"] = (
+                        candidate["critic_called"]
+                        and str(critic_durumu.get("status") or "").lower() in {"approved", "rejected"}
+                    )
                     if not candidate["critic_called"]:
                         candidate["critic_not_called_reason"] = critic_durumu.get("reason") or "critic_skipped"
                 critic_detail = {
