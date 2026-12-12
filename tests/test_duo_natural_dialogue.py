@@ -370,7 +370,7 @@ class CriticDusunceBlokTestleri(unittest.TestCase):
                 self.assertIn(dimension, prompt)
         self.assertIn("tek bir kritik boyutun eksiğini örtemez", prompt)
         self.assertIn("Sabit tur/cümle şablonu", prompt)
-        self.assertIn("Birbirinden bağımsız iki monolog düşük puan almalı", prompt)
+        self.assertIn("birbirinden bağımsız iki monolog vardır", prompt)
 
 
 if __name__ == "__main__":

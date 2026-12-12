@@ -135,7 +135,10 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
                     result = agentic_icerik_uretimi(router, {}, {}, {}, 30, "dengeli",
                                                     "Autonoe", lambda *_: None,
                                                     mod_karari={"mode": "DUO"})
-                self.assertEqual([i for i, outcome in enumerate(outcomes) for _ in range(1 if outcome == "rhythm" else 2)], checks)
+                # Ritim ölçümü aday başına BİR kez yapılır: kapı ölçer, Critic
+                # aynı ölçümü `ritim_sonucu` ile devralır (aynı metne iki farklı
+                # sonuç üretilmesi ve mükerrer ölçüm önlenir).
+                self.assertEqual(list(range(len(outcomes))), checks)
                 self.assertEqual(len(outcomes), router.call_count(SCRIPT_WRITER_SCHEMA))
                 critic_calls = sum(x != "rhythm" for x in outcomes)
                 self.assertEqual(critic_calls, router.call_count(CRITIC_SCHEMA))
@@ -714,8 +717,16 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         self.assertTrue(all(item["rhythm_check"]["passed"] for item in candidates))
         self.assertTrue(all(item["critic_called"] for item in candidates))
         self.assertEqual("", candidates[0]["revision_feedback"])
-        self.assertEqual(candidates[0]["critic"]["feedback"], candidates[1]["revision_feedback"])
-        self.assertEqual(candidates[1]["critic"]["feedback"], candidates[2]["revision_feedback"])
+        # Geri bildirim artık BİRİKİMLİ: sonraki aday önceki adayların
+        # gerekçelerini de taşır (üzerine yazılmaz). Metnin kendisi ortak
+        # değilse bile her adayın kendi reddi sonrakine eksiksiz gider.
+        self.assertIn(candidates[0]["critic"]["feedback"], candidates[1]["revision_feedback"])
+        self.assertIn(candidates[1]["critic"]["feedback"], candidates[2]["revision_feedback"])
+        self.assertIn(candidates[0]["critic"]["feedback"], candidates[2]["revision_feedback"])
+        self.assertEqual(
+            [{"candidate": 1, "source": "Critic"}, {"candidate": 2, "source": "Critic"}],
+            candidates[2]["carried_feedback"],
+        )
         self.assertEqual(6, script["critic"]["score"])
         self.assertEqual("rejected_after_revision", script["critic"]["reason"])
         self.assertEqual("Aday 2 final vaadini karşılamıyor.", script["critic"]["dimensions"]["payoff"]["reason"])

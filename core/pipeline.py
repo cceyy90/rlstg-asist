@@ -204,6 +204,9 @@ def _payload(reels_state, caption_state, threads_state, ses_basarili, ses_dosyas
         'threads_aciklamasi': thr.get('threads_aciklamasi', ''),
         'ses_basarili': ses_basarili,
         'ses_dosyasi': ses_dosyasi,
+        # Yalnız gerçek WAV süresi ölçüldüyse dolu gelir; rapor katmanı
+        # "doğrulandı" iddiasını bu kayda bağlar (uydurma varsayılan yok).
+        'sync_note': reels.get('sync_note', ''),
         'secilen_ses_ingilizce': legacy_voice,
         'kullanilan_metin_modeli': model_reels,
         'kullanilan_ses_modeli': kullanilan_ses_modeli,
