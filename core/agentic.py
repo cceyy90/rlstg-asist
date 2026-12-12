@@ -1444,11 +1444,15 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
     # soruyu iki kez okumaz.
     script_state = {}
     onceki_critic_durumu = None
+    duo_candidate_diagnostics = []
     strateji = "yaz"  # "yaz" = sıfırdan/yeniden yaz; "uzat" = mevcut senaryoyu eklemeyle uzat
     kritik_atla = False
+    rhythm_check = None
+    rhythm_failed = False
 
     for deneme in range(VOICE_REGEN_MAX + 1):
         kritik_atla = False
+        writer_error = None
 
         # 3. Script Writer (zorunlu ajan: router'ın aşırı-yük tekrarlarına rağmen
         # düşerse hata yukarı taşınır)
@@ -1461,13 +1465,20 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             eski_parcalar = [str(seg.get("text") or "") for seg in eski_segments]
             onceki_metin = _senaryo_metni(eski_script)
             onceki_adet = _kelime_sayisi(onceki_metin)
-            script_state, model_script = _script_writer_calistir(
-                router, hook_state, detective_state, fact_state, editorial_state,
-                video_state, sure_saniye, log, hedef_kelime_bilgisi=hedef_kelime_bilgisi, mod=mod,
-                qa_geri_bildirimi=qa_geri_bildirimi, hedef_kelime=hedef,
-                mevcut_script=eski_script, mevcut_kelime=onceki_adet, eksik_kelime=hedef - onceki_adet,
-                production_notes=kullanici_notu,
-            )
+            try:
+                script_state, model_script = _script_writer_calistir(
+                    router, hook_state, detective_state, fact_state, editorial_state,
+                    video_state, sure_saniye, log, hedef_kelime_bilgisi=hedef_kelime_bilgisi, mod=mod,
+                    qa_geri_bildirimi=qa_geri_bildirimi, hedef_kelime=hedef,
+                    mevcut_script=eski_script, mevcut_kelime=onceki_adet, eksik_kelime=hedef - onceki_adet,
+                    production_notes=kullanici_notu,
+                )
+            except Exception as exc:
+                if mod != "DUO":
+                    raise
+                writer_error = exc
+                script_state, model_script = {}, "hata"
+                log(f"⚠️ DUO Script Writer API hatası: {type(exc).__name__}; aday kalite onayına alınmadı.")
             script_state = _object_state_or_empty(script_state)
             # Model soruyu yeniden replik olarak eklediyse de replik kopyası
             # atılır; kapanış tek sefer, en sonda, alan sorusuyla okunur.
@@ -1488,12 +1499,19 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 else:
                     continue
         else:
-            script_state, model_script = _script_writer_calistir(
-                router, hook_state, detective_state, fact_state, editorial_state,
-                video_state, sure_saniye, log, hedef_kelime_bilgisi=hedef_kelime_bilgisi, mod=mod,
-                qa_geri_bildirimi=qa_geri_bildirimi, hedef_kelime=hedef, segment_butcesi=segment_butcesi,
-                production_notes=kullanici_notu,
-            )
+            try:
+                script_state, model_script = _script_writer_calistir(
+                    router, hook_state, detective_state, fact_state, editorial_state,
+                    video_state, sure_saniye, log, hedef_kelime_bilgisi=hedef_kelime_bilgisi, mod=mod,
+                    qa_geri_bildirimi=qa_geri_bildirimi, hedef_kelime=hedef, segment_butcesi=segment_butcesi,
+                    production_notes=kullanici_notu,
+                )
+            except Exception as exc:
+                if mod != "DUO":
+                    raise
+                writer_error = exc
+                script_state, model_script = {}, "hata"
+                log(f"⚠️ DUO Script Writer API hatası: {type(exc).__name__}; aday kalite onayına alınmadı.")
             script_state = _object_state_or_empty(script_state)
             # Soru son replik olarak yazıldıysa replik kopyası atılır (bknz.
             # _kapanis_sorusunu_ayristir); seslendirme soruyu iki kez okumaz.
@@ -1505,11 +1523,42 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             # İlk Writer dahil en fazla üç sıfırdan yazılmış aday; her aday kendi
             # normalize edilmiş metniyle ritim ve (ritim geçerse) Critic görür.
             critic_cagri_sayisi = 0
+            duo_candidate_diagnostics = []
+            pending_feedback = None
             for aday in range(3):
+                candidate = {
+                    "candidate_number": aday + 1,
+                    "writer_result": "api_error" if writer_error else "received",
+                    "writer_error_type": type(writer_error).__name__ if writer_error else None,
+                    "revision_feedback": pending_feedback or "",
+                    "rhythm_check": None,
+                    "critic_called": False,
+                    "critic_not_called_reason": "writer_api_error" if writer_error else "",
+                }
+                if writer_error:
+                    critic_durumu = {
+                        "status": "unverified", "reason": "writer_api_error",
+                        "evaluations": critic_cagri_sayisi,
+                    }
+                    candidate.update({"decision": "rejected", "rejection_reason": "writer_api_error"})
+                    duo_candidate_diagnostics.append(candidate)
+                    break
                 script_state = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
+                if not script_state.get("segments"):
+                    candidate["writer_result"] = "empty_response"
+                    candidate["critic_not_called_reason"] = "writer_empty_response"
+                    critic_durumu = {
+                        "status": "unverified", "reason": "writer_empty_response",
+                        "evaluations": critic_cagri_sayisi,
+                    }
+                    candidate.update({"decision": "rejected", "rejection_reason": "writer_empty_response"})
+                    duo_candidate_diagnostics.append(candidate)
+                    break
                 rhythm_check = _duo_ritim_kontrolu(script_state)
+                candidate["rhythm_check"] = dict(rhythm_check)
                 rhythm_failed = not rhythm_check["passed"]
                 if rhythm_failed:
+                    candidate["critic_not_called_reason"] = "rhythm_gate_failed"
                     critic_durumu = {
                         "status": "rejected", "reason": "duo_rhythm_revision_failed",
                         "approved": False, "feedback": _duo_ritim_geri_bildirimi(rhythm_check),
@@ -1517,8 +1566,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     }
                 elif (kritik_atla and aday == 0
                       and _critic_kayitli_onay_gecerli_mi(onceki_critic_durumu, mod=mod)):
-                    # Geçersiz kelime uzatması eski metni aynen korudu; yeni
-                    # aday üretilmedi, aynı metnin kayıtlı onayı geçerlidir.
+                    candidate["critic_not_called_reason"] = "stored_approval_reused"
                     critic_durumu = {**onceki_critic_durumu, "reused": True}
                 else:
                     critic_cagri_sayisi += 1
@@ -1526,9 +1574,25 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                         router, script_state, hook_state, log, qa_geri_bildirimi,
                         evaluation=critic_cagri_sayisi, mod=mod,
                     )
+                    candidate["critic_called"] = critic_durumu.get("reason") != "overload_skip"
+                    if not candidate["critic_called"]:
+                        candidate["critic_not_called_reason"] = critic_durumu.get("reason") or "critic_skipped"
+                critic_detail = {
+                    key: critic_durumu[key]
+                    for key in ("status", "reason", "score", "approved", "dimensions",
+                                "dimension_failures", "feedback", "evaluations")
+                    if key in critic_durumu
+                }
+                candidate["critic"] = critic_detail
+                candidate["decision"] = "accepted" if critic_durumu.get("status") == "approved" else "rejected"
+                candidate["rejection_reason"] = "" if candidate["decision"] == "accepted" else (
+                    critic_durumu.get("reason") or critic_durumu.get("status") or "quality_gate_failed"
+                )
+                duo_candidate_diagnostics.append(candidate)
                 if critic_durumu["status"] != "rejected" or aday == 2:
                     break
                 feedback = critic_durumu.get("feedback") or "Başarısız kalite boyutlarını somut biçimde düzelt."
+                pending_feedback = feedback
                 log(f"⚠️ Critic/ritim onaylamadı (Score: {critic_durumu.get('score')}). Revize başlatılıyor...")
                 try:
                     yeni, model_script = _script_writer_calistir(
@@ -1541,16 +1605,58 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     yeni = _kapanis_sorusunu_ayristir(_object_state_or_empty(yeni), log)
                 except Exception as exc:  # noqa: BLE001 - Writer hatası kalite onayı değildir.
                     critic_durumu["revision_status"] = "api_error"
-                    log(f"⚠️ DUO Writer revizyonu üretilemedi: {type(exc).__name__}: {str(exc)[:160]}")
+                    candidate["revision_writer_result"] = "api_error"
+                    candidate["revision_writer_error_type"] = type(exc).__name__
+                    failed_attempt = {
+                        "candidate_number": aday + 2,
+                        "writer_result": "api_error",
+                        "writer_error_type": type(exc).__name__,
+                        "revision_feedback": feedback,
+                        "rhythm_check": None,
+                        "critic_called": False,
+                        "critic_not_called_reason": "writer_api_error",
+                        "decision": "rejected",
+                        "rejection_reason": "writer_api_error",
+                    }
+                    duo_candidate_diagnostics.append(failed_attempt)
+                    log(f"⚠️ DUO Writer revizyonu API hatası: {type(exc).__name__}; kalite onayı verilmiyor.")
                     break
                 if not yeni.get("segments"):
                     critic_durumu["revision_status"] = "empty_response"
+                    failed_attempt = {
+                        "candidate_number": aday + 2,
+                        "writer_result": "empty_response",
+                        "revision_feedback": feedback,
+                        "rhythm_check": None,
+                        "critic_called": False,
+                        "critic_not_called_reason": "writer_empty_response",
+                        "decision": "rejected",
+                        "rejection_reason": "writer_empty_response",
+                    }
+                    duo_candidate_diagnostics.append(failed_attempt)
                     log("⚠️ DUO Writer boş revizyon döndürdü; kalite onayı verilmiyor.")
                     break
                 script_state = yeni
                 son_model = model_script
-            if critic_durumu["status"] == "rejected" and not rhythm_failed and aday:
+            last_candidate = duo_candidate_diagnostics[-1] if duo_candidate_diagnostics else {}
+            if (
+                critic_durumu["status"] == "rejected"
+                and not rhythm_failed
+                and aday
+                and candidate.get("critic_called")
+                and last_candidate.get("candidate_number") == candidate.get("candidate_number")
+                and last_candidate.get("writer_result") == "received"
+            ):
                 critic_durumu["reason"] = "rejected_after_revision"
+                candidate["rejection_reason"] = "rejected_after_revision"
+            for candidate in duo_candidate_diagnostics:
+                diagnostic_log = json.dumps(candidate, ensure_ascii=False, default=str)
+                for secret_name in ("GEMINI_API_KEY", "TELEGRAM_BOT_TOKEN"):
+                    secret = os.environ.get(secret_name)
+                    if secret:
+                        diagnostic_log = diagnostic_log.replace(secret, "***")
+                diagnostic_log = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+", r"\1***", diagnostic_log)
+                log("DUO aday teşhisi: " + diagnostic_log[:6000])
         else:
             # TTS'e gidecek gerçek metin/segment sırası önce normalize edilir. Aynı
             # konuşmacının ardışık devamı tek düşünce bloğudur; DUO ritim kapısı
@@ -1725,8 +1831,9 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             "segments": tts_segments,
             "contract": {"mode": mod},
             "conversation_design": {},
-            "critic": {k: v for k, v in critic_durumu.items() if k != "feedback"},
+            "critic": dict(critic_durumu) if mod == "DUO" else {k: v for k, v in critic_durumu.items() if k != "feedback"},
             "rhythm_check": rhythm_check,
+            "candidate_diagnostics": duo_candidate_diagnostics if mod == "DUO" else [],
             "model": "agentic"
         }
         if rhythm_failed:
@@ -1734,11 +1841,32 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 "reason": "duo_rhythm_revision_failed",
                 "target": "DUO_SCRIPT_FAIL",
                 "rhythm_check": rhythm_check,
+                "critic": dict(critic_durumu),
+                "candidate_diagnostics": duo_candidate_diagnostics,
+            }
+        elif mod == "DUO" and duo_candidate_diagnostics and duo_candidate_diagnostics[-1].get("writer_result") in {"api_error", "empty_response"}:
+            writer_result = duo_candidate_diagnostics[-1]["writer_result"]
+            duo_script["quality_failure"] = {
+                "reason": "writer_api_error" if writer_result == "api_error" else "writer_empty_response",
+                "target": "DUO_SCRIPT_FAIL",
+                "critic": dict(critic_durumu),
+                "candidate_diagnostics": duo_candidate_diagnostics,
             }
         duo_plan = {"mode": mod, "target_words": hedef}
         son_reels, son_duo_plan, son_duo_script = reels_state, duo_plan, duo_script
 
         if not tts_segments:
+            if mod == "DUO" and duo_candidate_diagnostics:
+                failed_candidate = duo_candidate_diagnostics[-1]
+                reason = failed_candidate.get("rejection_reason") or "writer_empty_response"
+                duo_script["status"] = "quality_failed"
+                duo_script["quality_failure"] = {
+                    "reason": reason,
+                    "target": "DUO_SCRIPT_FAIL",
+                    "candidate_diagnostics": duo_candidate_diagnostics,
+                    "critic": dict(critic_durumu),
+                }
+                son_duo_script = duo_script
             if deneme < VOICE_REGEN_MAX:
                 strateji = "yaz"
                 hedef_kelime_bilgisi = f"Önceki üretimde konuşma segmenti yoktu. Hedef {hedef}, izin verilen {minimum}-{maksimum} kelime; segments alanını mutlaka doldur."
