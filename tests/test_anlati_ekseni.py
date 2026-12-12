@@ -139,6 +139,93 @@ class EksenOlcumTestleri(unittest.TestCase):
         }
         self.assertEqual(GORSEL_OLAY, bilgi_yogunlugunu_olc({}, fact)["eksen"])
 
+
+class SinyalPuaniEksenBelirlemezTestleri(unittest.TestCase):
+    """Bulgu E (Ocak 2026): modelin kendi `onem_puani`/`bulgu` alanı ekseni çeviremez.
+
+    Kök neden: `guclu_sinyal` eksen kararına girdiği için TEK bir uydurulmuş
+    sinyal (`onem_puani=9`) videoyu `kanit_yogun` yapabiliyordu. Ölçüm kendi
+    kendini doğruluyordu: sinyalleri üreten model, puanı da kendisi veriyordu.
+    Sinyaller silinmez; Editorial/Hook/Detective onları aynen kullanır, yalnız
+    eksen kararına girmez.
+    """
+
+    def _sinyal(self, puan=9, bulgu="Seramik kaplama kullanılıyor."):
+        return {"kategori": "teknoloji", "bulgu": bulgu,
+                "neden_turkiyede_ilginc": "Kış kullanımı", "guvenli_anlatim": bulgu,
+                "onem_puani": puan}
+
+    def _fact(self, **kw):
+        fact = {"facts": [], "turkiye_satis_durumu": "BILINMIYOR", "turkiye_fiyati": "",
+                "turkiye_ilgi_sinyalleri": [], "arastirma_notu": ""}
+        fact.update(kw)
+        return fact
+
+    def test_verified_fact_yok_yuksek_puanli_tek_sinyal_gorsel_olay(self):
+        olcum = bilgi_yogunlugunu_olc(KAPI_VIDEO, self._fact(turkiye_ilgi_sinyalleri=[self._sinyal()]))
+        self.assertEqual(GORSEL_OLAY, olcum["eksen"])
+        self.assertEqual(0, olcum["dis_kanit"])
+        self.assertEqual(1, olcum["guclu_turkiye_sinyali"], "sinyal sayısı raporda görünür")
+
+    def test_verified_fact_yok_birden_fazla_yuksek_puanli_sinyal_gorsel_olay(self):
+        sinyaller = [self._sinyal(10, "Birinci iddia"), self._sinyal(9.5, "İkinci iddia"),
+                     self._sinyal(9, "Üçüncü iddia")]
+        olcum = bilgi_yogunlugunu_olc(KAPI_VIDEO, self._fact(turkiye_ilgi_sinyalleri=sinyaller))
+        self.assertEqual(GORSEL_OLAY, olcum["eksen"])
+        self.assertEqual(3, olcum["guclu_turkiye_sinyali"])
+
+    def test_verified_fact_varsa_sinyal_olmasa_da_kanit_yogun(self):
+        fact = self._fact(facts=[{"fact": "Model 1.325.000 TL fiyatla satılıyor.", "status": "VERIFIED"}])
+        olcum = bilgi_yogunlugunu_olc({}, fact)
+        self.assertEqual(KANIT_YOGUN, olcum["eksen"])
+        self.assertEqual(1, olcum["dis_kanit"])
+
+    def test_observed_fact_ve_yuksek_puanli_sinyal_gorsel_olay(self):
+        fact = self._fact(
+            facts=[{"fact": "Kaputta buz tabakası var.", "status": "OBSERVED"}],
+            turkiye_ilgi_sinyalleri=[self._sinyal(10)],
+        )
+        olcum = bilgi_yogunlugunu_olc(KAPI_VIDEO, fact)
+        self.assertEqual(GORSEL_OLAY, olcum["eksen"], "OBSERVED dış doğrulama değildir")
+        self.assertEqual(1, olcum["kanit_sayimi"]["OBSERVED"])
+        self.assertEqual(0, olcum["dis_kanit"])
+
+    def test_dogrulanmis_turkiye_fiyati_davranisi_korunur(self):
+        fact = self._fact(turkiye_fiyati="2.450.000 TL")
+        self.assertEqual(KANIT_YOGUN, bilgi_yogunlugunu_olc({}, fact)["eksen"])
+        # Fiyat + sinyal birlikte de fiyat sayesinde kanıt yoğun kalır.
+        fact_sinyalli = self._fact(turkiye_fiyati="2.450.000 TL",
+                                   turkiye_ilgi_sinyalleri=[self._sinyal()])
+        self.assertEqual(KANIT_YOGUN, bilgi_yogunlugunu_olc({}, fact_sinyalli)["eksen"])
+
+    def test_gerekce_sinyalin_kanit_sayilmadigini_soyler(self):
+        olcum = bilgi_yogunlugunu_olc(KAPI_VIDEO, self._fact(turkiye_ilgi_sinyalleri=[self._sinyal()]))
+        self.assertIn("model öz-değerlendirmesidir", olcum["gerekce"])
+        self.assertIn("eksen kanıtı sayılmaz", olcum["gerekce"])
+
+    def test_sinyaller_editorial_ve_hook_asamalarinda_kullanilmaya_devam_eder(self):
+        """Sinyal üretimi engellenmez: Fact Lock sinyalleri ve prompt blokları korunur."""
+        from core.schemas import FACT_LOCK_SCHEMA
+        from core.prompts import editorial_promptunu_olustur, research_promptunu_olustur
+
+        # Şemada sinyal listesi zorunlu alan olarak durur (üretim engellenmiyor).
+        self.assertIn("turkiye_ilgi_sinyalleri", FACT_LOCK_SCHEMA["required"])
+        sinyal_alanlari = FACT_LOCK_SCHEMA["properties"]["turkiye_ilgi_sinyalleri"]["items"]["required"]
+        for alan in ("kategori", "bulgu", "neden_turkiyede_ilginc", "guvenli_anlatim", "onem_puani"):
+            self.assertIn(alan, sinyal_alanlari)
+        # Research/Editorial promptları sinyalleri üretmeyi/kullanmayı sürdürür.
+        self.assertIn("TÜRKİYE İLGİ SİNYALLERİ", research_promptunu_olustur())
+        self.assertIn("TÜRKİYE İLGİ ÖNCELİĞİ", editorial_promptunu_olustur("dengeli"))
+        # Sinyaller fact_state içinde aynen taşınır (silinmez, kırpılmaz).
+        sinyaller = [self._sinyal(), self._sinyal(7, "İkinci")]
+        fact = self._fact(turkiye_ilgi_sinyalleri=sinyaller)
+        bilgi_yogunlugunu_olc(KAPI_VIDEO, fact)
+        self.assertEqual(sinyaller, fact["turkiye_ilgi_sinyalleri"])
+        # Editorial eksen denetimi sinyal sayısını raporlar (ret kararı değil).
+        from core.pipeline import _editorial_eksen_denetimi
+        state = _editorial_eksen_denetimi({"story_options": []}, KAPI_VIDEO, fact, lambda *_: None)
+        self.assertEqual(2, state["_anlati_ekseni_audit"]["kanit_ozeti"]["guclu_turkiye_sinyali"])
+
     def test_bos_state_cokmez(self):
         olcum = bilgi_yogunlugunu_olc(None, None)
         self.assertEqual(GORSEL_OLAY, olcum["eksen"])

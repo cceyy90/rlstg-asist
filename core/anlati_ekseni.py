@@ -89,10 +89,18 @@ def _fiyat_var_mi(deger):
 def bilgi_yogunlugunu_olc(video_state=None, fact_state=None):
     """Fact Lock kanıtlarını sayıp videonun anlatı eksenini belirler.
 
-    Kanıt yoğun: dış doğrulanmış tek bir olgu (VERIFIED/CONTRADICTED), TL
-    cinsinden doğrulanmış Türkiye fiyatı ya da puanı eşiği geçen Türkiye ilgi
-    sinyali varsa. Bunların hiçbiri yoksa video, görüntünün kendi gösterdiği
-    olayla anlatılır (görsel olay ekseni) — uydurma teknik açıklama üretilmez.
+    Kanıt yoğun: dış doğrulanmış tek bir olgu (VERIFIED/CONTRADICTED) ya da TL
+    cinsinden doğrulanmış Türkiye fiyatı varsa. Bunların hiçbiri yoksa video,
+    görüntünün kendi gösterdiği olayla anlatılır (görsel olay ekseni) — uydurma
+    teknik açıklama üretilmez.
+
+    TÜRKİYE İLGİ SİNYALLERİ EKSENİ BELİRLEMEZ (Ocak 2026): `onem_puani` ve
+    `bulgu` alanlarını MODELİN KENDİSİ üretir; tek başına "kanıt" değildir.
+    Yüksek puanlı bir sinyal ekseni `kanit_yogun` yapabildiği sürece model kendi
+    öz-değerlendirmesiyle anlatı eksenini çevirebiliyordu ve ölçüm kendi kendini
+    doğruluyordu. Sinyaller SİLİNMEZ: Editorial, Hook, Detective ve QA onları
+    aynen kullanmaya devam eder; yalnız eksen kararına girmez. `guclu_turkiye_sinyali`
+    alanı bilgi amaçlı raporlanır (0-10 puanı eşiği geçen sinyal sayısı).
     """
     fact_state = fact_state if isinstance(fact_state, dict) else {}
     video_state = video_state if isinstance(video_state, dict) else {}
@@ -125,21 +133,29 @@ def bilgi_yogunlugunu_olc(video_state=None, fact_state=None):
     video_gozlem = video_state.get("observed_facts")
     video_gozlem = video_gozlem if isinstance(video_gozlem, list) else []
 
-    kanit_var = bool(dis_kanit or guclu_sinyal or fiyat_var)
+    # EKSEN YALNIZ GÜVENİLİR KANITLA: VERIFIED/CONTRADICTED fact ya da
+    # doğrulanmış Türkiye fiyatı. Modelin kendi verdiği sinyal puanı bu karara
+    # girmez (sinyal sayısı yalnız gerekçede/raporda görünür).
+    kanit_var = bool(dis_kanit or fiyat_var)
     eksen = KANIT_YOGUN if kanit_var else GORSEL_OLAY
+    sinyal_notu = (
+        f"{guclu_sinyal} yüksek puanlı Türkiye sinyali model öz-değerlendirmesidir, "
+        "eksen kanıtı sayılmaz"
+    )
 
     if eksen == GORSEL_OLAY:
         gerekce = (
             f"Dış doğrulanmış olgu yok (VERIFIED={sayim['VERIFIED']}, "
-            f"CONTRADICTED={sayim['CONTRADICTED']}, güçlü Türkiye sinyali={guclu_sinyal}, "
-            f"doğrulanmış fiyat={'var' if fiyat_var else 'yok'}); "
+            f"CONTRADICTED={sayim['CONTRADICTED']}, "
+            f"doğrulanmış fiyat={'var' if fiyat_var else 'yok'}; {sinyal_notu}); "
             f"{len(video_gozlem)} videoda gözlem var → hikâye görüntüdeki olaydan kurulur."
         )
     else:
         gerekce = (
             f"Doğrulanmış dış kanıt var (VERIFIED={sayim['VERIFIED']}, "
-            f"CONTRADICTED={sayim['CONTRADICTED']}, güçlü Türkiye sinyali={guclu_sinyal}, "
-            f"doğrulanmış fiyat={'var' if fiyat_var else 'yok'}) → kanıta dayalı eksen geçerli."
+            f"CONTRADICTED={sayim['CONTRADICTED']}, "
+            f"doğrulanmış fiyat={'var' if fiyat_var else 'yok'}; {sinyal_notu}) "
+            "→ kanıta dayalı eksen geçerli."
         )
 
     return {
