@@ -335,8 +335,16 @@ def _duo_aday_ozeti(result):
     # Aynı aday için yapılan sınırlı ek Critic denemesi raporda ayrı görünür.
     retried = [c for c in attempted if int(c.get("critic_attempted") or 1) > 1]
     accepted = [c.get("candidate_number") for c in candidates if c.get("decision") == "accepted"]
+    # BULGU D: Writer çağrısı, GERÇEK aday sayısı ve TTS denemesi ayrı alanlardır.
+    # TTS yeniden denemesi yeni aday üretmez; dış döngü bütçeyi sıfırlamaz.
+    metrik = script.get("production_metrics") if isinstance(script.get("production_metrics"), dict) else {}
+    writer_calls = metrik.get("writer_calls")
+    tts_attempts = metrik.get("tts_attempts")
     return {
         "total": len(candidates),
+        "writer_calls": int(writer_calls) if isinstance(writer_calls, int) else len(candidates),
+        "candidate_budget": metrik.get("candidate_budget"),
+        "tts_attempts": int(tts_attempts) if isinstance(tts_attempts, int) else None,
         "writer_failed": writer_only,
         "critic_attempted": len(attempted),
         "critic_evaluated": len(evaluated),
@@ -351,7 +359,11 @@ def _duo_aday_satiri(result):
     ozet = _duo_aday_ozeti(result)
     if not ozet:
         return ""
-    parcalar = [f"{ozet['total']} aday (en fazla 3)", f"Critic değerlendirdi: {ozet['critic_evaluated']}"]
+    parcalar = [f"{ozet['total']} aday (en fazla 3)", f"Writer çağrısı: {ozet['writer_calls']}",
+                f"Critic değerlendirdi: {ozet['critic_evaluated']}"]
+    if ozet.get("tts_attempts") is not None:
+        # TTS tekrarı aynı onaylı metinle yapılır; yeni Writer adayı değildir.
+        parcalar.insert(2, f"TTS denemesi: {ozet['tts_attempts']}")
     if ozet.get("critic_unverified"):
         # API hatası/geçersiz yanıt kalite reddi DEĞİLDİR; ayrı gösterilir.
         parcalar.append(f"Critic doğrulanamadı: {ozet['critic_unverified']}")

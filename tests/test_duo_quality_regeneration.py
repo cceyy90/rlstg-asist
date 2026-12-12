@@ -15,6 +15,7 @@ from core.agentic import (
     agentic_icerik_uretimi,
 )
 from core.schemas import CRITIC_SCHEMA, SCRIPT_WRITER_SCHEMA
+from telegram.telegram_pipeline_worker import _duo_aday_ozeti, _duo_aday_satiri
 
 
 class _Router:
@@ -984,3 +985,74 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdayButcesiDonguTestleri(unittest.TestCase):
+    """Bulgu D: tek üretim işinde Writer adayı sayısı 3'ü aşmamalı.
+
+    Ocak 2026 bulgusu: dış TTS/kelime döngüsü her turda 3 adaylık iç döngüyü
+    yeniden başlatıyordu. TTS hatasından sonra Writer yeniden yazıyor, tek işte
+    6 Writer çağrısı yapılıyor ama rapor "3 aday (en fazla 3)" diyordu.
+    """
+
+    def _calistir(self, tts_hatalari, critic_red_sayisi=0):
+        """Critic ilk `critic_red_sayisi` adayı reddeder, sonra onaylar.
+        `tts_hatalari`: TTS'in kaç kez başarısız olacağı (aynı metinle)."""
+        senaryo = _script([{"speaker": "female", "tts_tag": "", "text": "Ekranda çok yoğun sis var."},
+                           {"speaker": "male", "tts_tag": "", "text": "Bu görüntü gerçekten çok tuhaf."}])
+        responses = [_detective(), _hook()]
+        for aday in range(3):
+            responses.append(copy.deepcopy(senaryo))
+            responses.append(_critic(4, False, "Payoff zayıf.") if aday < critic_red_sayisi
+                             else _critic(8, True))
+        responses.extend([_metadata()] * 4)
+        router = _Router(responses)
+        tts_cagri = {"n": 0}
+
+        def tts(*_a, **_k):
+            tts_cagri["n"] += 1
+            if tts_cagri["n"] <= tts_hatalari:
+                return False, None
+            return _mock_duo_ses(*_a, **_k)
+
+        with patch("core.agentic.duo_ses_uret", side_effect=tts), \
+                patch("core.agentic._ses_suresini_al", return_value=25.0), \
+                patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5)), \
+                patch("core.agentic._duo_ritim_kontrolu", side_effect=lambda _s: {
+                    "passed": True, "not_measured": False, "turn_count": 8, "total_words": 80,
+                    "single_sentence_ratio": 0.2, "alternation_ratio": 0.4, "exception_reason": ""}):
+            result = agentic_icerik_uretimi(router, {}, {}, {}, 30, "dengeli", "Autonoe",
+                                            lambda *_: None, mod_karari={"mode": "DUO"})
+        return router, result, tts_cagri["n"]
+
+    def test_tts_hatasi_writer_adaylarini_yeniden_baslatmaz(self):
+        router, result, tts_n = self._calistir(tts_hatalari=2)
+        self.assertLessEqual(router.call_count(SCRIPT_WRITER_SCHEMA), 3,
+                             "tek işte Writer adayı 3'ü geçmemeli")
+        script = result[3]
+        diagnostics = script["candidate_diagnostics"]
+        self.assertLessEqual(len(diagnostics), 3)
+        self.assertEqual([1, 2, 3][:len(diagnostics)], [d["candidate_number"] for d in diagnostics])
+        # Aday numarası tekrar etmez (dış döngü numaralandırmayı sıfırlamaz).
+
+    def test_tts_tekrari_yeni_aday_sayilmaz_ve_ayri_raporlanir(self):
+        router, result, tts_n = self._calistir(tts_hatalari=1)
+        self.assertEqual(2, tts_n, "TTS aynı onaylı metinle yeniden denenmeli")
+        self.assertEqual(1, router.call_count(SCRIPT_WRITER_SCHEMA),
+                         "TTS hatası yeni Writer adayı üretmemeli")
+        ozet = _duo_aday_ozeti({"duo_script": result[3]})
+        self.assertEqual(1, ozet["total"])
+        self.assertEqual(2, ozet["tts_attempts"], "TTS denemesi raporda ayrı görünmeli")
+        self.assertEqual(1, ozet["writer_calls"])
+        self.assertEqual(3, ozet["candidate_budget"])
+
+    def test_writer_cagrisi_aday_sayisi_ve_tts_denemesi_ayri_alanlarda(self):
+        router, result, tts_n = self._calistir(tts_hatalari=2)
+        ozet = _duo_aday_ozeti({"duo_script": result[3]})
+        self.assertIn("writer_calls", ozet)
+        self.assertIn("tts_attempts", ozet)
+        self.assertLessEqual(ozet["writer_calls"], 3)
+        self.assertEqual(3, ozet["tts_attempts"])
+        satir = _duo_aday_satiri({"duo_script": result[3]})
+        self.assertIn("TTS denemesi: 3", satir)
+        self.assertIn("Writer çağrısı:", satir)

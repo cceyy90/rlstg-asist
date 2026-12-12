@@ -61,6 +61,9 @@ def _metni_kilide_cek(metin, fact_state):
 
 # --- TTS / kelime güvenli limitleri -----------------------------------------
 VOICE_REGEN_MAX = 2
+# DUO Writer aday bütçesi: TEK üretim işinde yazılan senaryo adayı sayısı.
+# Dış TTS/kelime döngüsü bu bütçeyi SIFIRLAMAZ (Ocak 2026 bulgusu).
+DUO_MAKS_ADAY = 3
 CRITIC_ONAY_ESIGI = 7
 CRITIC_BOYUT_ONAY_ESIGI = 6
 CRITIC_BOYUT_ETIKETLERI = {
@@ -1676,16 +1679,50 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
     rhythm_check = None
     rhythm_failed = False
 
+    # BULGU D (Ocak 2026): Writer aday bütçesi İŞ GENELİNDE sayılır. Önceki kod
+    # aday döngüsünü dış döngünün her turunda (yani her kelime/boş/TTS hatasından
+    # sonra) yeniden başlatıyordu: tek bir işte 6 Writer adayı yazılabiliyor ama
+    # rapor "3 aday (en fazla 3)" diyordu. Sayaç dış döngüde sıfırlanmaz.
+    duo_writer_cagri_sayisi = 0   # Writer çağrısı (API hatası/boş yanıt dahil)
+    tts_deneme_sayisi = 0         # TTS denemesi (yeni aday DEĞİLDİR)
+    critic_cagri_sayisi = 0       # Critic çağrısı (iş geneli teşhis sayacı)
+    # Her reddin gerekçesi birikir; sonraki adaya TÜMÜ birlikte gider.
+    geri_bildirim_birikimi = []
+
+    def _duo_yazma_butcesi_kaldi():
+        """DUO'da iş geneli Writer aday bütçesi kaldı mı? (DUO dışında hep True.)"""
+        return mod != "DUO" or duo_writer_cagri_sayisi < DUO_MAKS_ADAY
+
+    def _duo_writer_cagrisi_baslat():
+        """True ise Writer çağrılabilir; DUO'da her çağrı aday bütçesini tüketir."""
+        nonlocal duo_writer_cagri_sayisi
+        if mod != "DUO":
+            return True
+        if duo_writer_cagri_sayisi >= DUO_MAKS_ADAY:
+            return False
+        duo_writer_cagri_sayisi += 1
+        return True
+
     for deneme in range(VOICE_REGEN_MAX + 1):
         kritik_atla = False
         writer_error = None
 
         # 3. Script Writer (zorunlu ajan: router'ın aşırı-yük tekrarlarına rağmen
         # düşerse hata yukarı taşınır)
-        if strateji == "uzat":
+        if strateji == "tts_tekrar":
+            # Onaylı metin değişmedi: Writer çağrılmaz, yeni aday sayılmaz.
+            # Saklanan Critic onayı bu metin için geçerlidir (aynı metin).
+            kritik_atla = True
+        elif strateji == "uzat":
             # Kapanış sorusu replik değil: replik listesinde duruyorsa önce
             # çıkar (sistem soruyu en sona ekler) — böylece modelin gördüğü
             # "mevcut senaryo" gövdedir ve soru uzatmada metnin ortasına gömülmez.
+            if not _duo_writer_cagrisi_baslat():
+                log(
+                    f"❌ DUO Writer aday bütçesi tükendi ({duo_writer_cagri_sayisi}/{DUO_MAKS_ADAY}); "
+                    "ek replik yazımı yapılmıyor."
+                )
+                break
             eski_script = _kapanis_sorusunu_ayristir(dict(script_state), log)
             eski_segments = [seg for seg in (eski_script.get("segments") or []) if isinstance(seg, dict) and str(seg.get("text") or "").strip()]
             eski_parcalar = [str(seg.get("text") or "") for seg in eski_segments]
@@ -1725,6 +1762,12 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 else:
                     continue
         else:
+            if not _duo_writer_cagrisi_baslat():
+                log(
+                    f"❌ DUO Writer aday bütçesi tükendi ({duo_writer_cagri_sayisi}/{DUO_MAKS_ADAY}); "
+                    "yeni senaryo yazılmıyor."
+                )
+                break
             try:
                 script_state, model_script = _script_writer_calistir(
                     router, hook_state, detective_state, fact_state, editorial_state,
@@ -1744,17 +1787,27 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             script_state = _kapanis_sorusunu_ayristir(script_state, log)
         son_model = model_script
 
-        if mod == "DUO":
+        if mod == "DUO" and strateji == "tts_tekrar":
+            # Aynı onaylı metin için TTS tekrarı: yeni aday YOK, Writer YOK.
+            # Kayıtlı onay bu metne aittir ve yeniden kullanılır.
+            script_state = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
+            critic_durumu = {**onceki_critic_durumu, "reused": True}
+            log("♻️ TTS yeniden denemesi: onaylı metin değişmedi; Writer/Critic çağrılmıyor.")
+        if mod == "DUO" and strateji != "tts_tekrar":
             # Kalite adayları VOICE_REGEN_MAX kelime/boş/TTS döngüsünden bağımsızdır.
             # İlk Writer dahil en fazla üç sıfırdan yazılmış aday; her aday kendi
             # normalize edilmiş metniyle ritim ve (ritim geçerse) Critic görür.
-            critic_cagri_sayisi = 0
-            duo_candidate_diagnostics = []
-            # Her reddin gerekçesi birikir; sonraki adaya TÜMÜ birlikte gider.
-            geri_bildirim_birikimi = []
-            for aday in range(3):
+            # BULGU D: numaralandırma, liste ve geri bildirim birikimi İŞ GENELİDİR;
+            # dış döngü bunları sıfırlamaz (TTS tekrarı aday üretmez).
+            # Bu dış tur içindeki ilk aday mı? (Değişmeyen metnin kayıtlı onayı
+            # yalnız turun ilk adayında yeniden kullanılabilir.)
+            tur_ilk_aday = True
+            while len(duo_candidate_diagnostics) < DUO_MAKS_ADAY:
+                aday = len(duo_candidate_diagnostics)
+                ilk_aday_bu_tur = tur_ilk_aday
+                tur_ilk_aday = False
                 candidate = {
-                    "candidate_number": aday + 1,
+                    "candidate_number": len(duo_candidate_diagnostics) + 1,
                     "writer_result": "api_error" if writer_error else "received",
                     "writer_error_type": type(writer_error).__name__ if writer_error else None,
                     "revision_feedback": _birikimli_geri_bildirim_metni(geri_bildirim_birikimi),
@@ -1800,10 +1853,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                         "evaluations": critic_cagri_sayisi, "rhythm_check": rhythm_check,
                     }
                     geri_bildirim_birikimi.append({
-                        "candidate": aday + 1, "source": "ritim kapısı",
+                        "candidate": candidate.get("candidate_number"), "source": "ritim kapısı",
                         "text": _duo_ritim_geri_bildirimi(rhythm_check),
                     })
-                elif (kritik_atla and aday == 0
+                elif (kritik_atla and ilk_aday_bu_tur
                       and _critic_kayitli_onay_gecerli_mi(onceki_critic_durumu, mod=mod)):
                     candidate["critic_not_called_reason"] = "stored_approval_reused"
                     critic_durumu = {**onceki_critic_durumu, "reused": True}
@@ -1856,7 +1909,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     critic_durumu.get("reason") or critic_durumu.get("status") or "quality_gate_failed"
                 )
                 duo_candidate_diagnostics.append(candidate)
-                if critic_durumu["status"] == "approved" or aday == 2:
+                if critic_durumu["status"] == "approved" or not _duo_yazma_butcesi_kaldi():
                     break
                 if critic_durumu["status"] == "unverified" and not candidate.get("critic_called"):
                     # Critic aşırı yük nedeniyle hiç çağrılamadı: yeni aday da aynı
@@ -1869,7 +1922,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     # Ritim reddi gerekçesi yukarıda zaten birikime eklendi;
                     # içerik reddi de aynı listeye girer, üzerine yazmaz.
                     geri_bildirim_birikimi.append({
-                        "candidate": aday + 1, "source": "Critic",
+                        "candidate": candidate.get("candidate_number"), "source": "Critic",
                         "text": critic_durumu.get("feedback") or "Başarısız kalite boyutlarını somut biçimde düzelt.",
                     })
                 feedback = _birikimli_geri_bildirim_metni(geri_bildirim_birikimi) or (
@@ -1882,6 +1935,12 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     f"(Score: {critic_durumu.get('score')}). Revize başlatılıyor "
                     f"({len(geri_bildirim_birikimi)} birikmiş gerekçe sonraki adaya taşınıyor)..."
                 )
+                if not _duo_writer_cagrisi_baslat():
+                    log(
+                        f"❌ DUO Writer aday bütçesi tükendi ({duo_writer_cagri_sayisi}/{DUO_MAKS_ADAY}); "
+                        "yeni aday yazılmıyor."
+                    )
+                    break
                 try:
                     yeni, model_script = _script_writer_calistir(
                         router, hook_state, detective_state, fact_state, editorial_state,
@@ -1896,7 +1955,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     candidate["revision_writer_result"] = "api_error"
                     candidate["revision_writer_error_type"] = type(exc).__name__
                     failed_attempt = {
-                        "candidate_number": aday + 2,
+                        "candidate_number": len(duo_candidate_diagnostics) + 1,
                         "writer_result": "api_error",
                         "writer_error_type": type(exc).__name__,
                         "revision_feedback": feedback,
@@ -1916,7 +1975,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 if not yeni.get("segments"):
                     critic_durumu["revision_status"] = "empty_response"
                     failed_attempt = {
-                        "candidate_number": aday + 2,
+                        "candidate_number": len(duo_candidate_diagnostics) + 1,
                         "writer_result": "empty_response",
                         "revision_feedback": feedback,
                         "carried_feedback": [
@@ -2132,6 +2191,14 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             "critic": dict(critic_durumu) if mod == "DUO" else {k: v for k, v in critic_durumu.items() if k != "feedback"},
             "rhythm_check": rhythm_check,
             "candidate_diagnostics": duo_candidate_diagnostics if mod == "DUO" else [],
+            # BULGU D teşhisi: Writer çağrısı, gerçek aday sayısı ve TTS denemesi
+            # AYRI raporlanır. TTS yeniden denemesi yeni aday değildir.
+            "production_metrics": {
+                "writer_calls": duo_writer_cagri_sayisi if mod == "DUO" else None,
+                "candidate_budget": DUO_MAKS_ADAY if mod == "DUO" else None,
+                "candidate_count": len(duo_candidate_diagnostics) if mod == "DUO" else None,
+                "tts_attempts": tts_deneme_sayisi,
+            },
             "model": "agentic"
         }
         if rhythm_failed:
@@ -2235,17 +2302,29 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
 
         # TTS Üretimi
         ses_dosyasi = gecici_ses_yolu()
+        tts_deneme_sayisi += 1
         ok, info, mod_tts = _duo_ses_veya_legacy_uret(router, duo_script, full_text, legacy_voice, log, ses_dosyasi)
+        if isinstance(duo_script.get("production_metrics"), dict):
+            # TTS denemesi sayacı çağrıdan SONRA yazılır: rapor gerçek deneme
+            # sayısını gösterir (Writer adayı değildir).
+            duo_script["production_metrics"]["tts_attempts"] = tts_deneme_sayisi
 
         if not ok:
             # Bu senaryo için başlatılan metadata artık geçersiz; sonucu beklenmez.
             metadata_future.cancel()
             temp_dosya_temizle(ses_dosyasi)
             if deneme < VOICE_REGEN_MAX:
-                strateji = "yaz"
-                hedef_kelime_bilgisi = "TTS üretimi başarısız oldu. Daha doğal ve okunabilir bir metin yaz."
-                if mod == "DUO":
-                    hedef_kelime_bilgisi += " DUO modunda hem female hem male konuşmacı mutlaka yer almalı."
+                # BULGU D: TTS hatası METİN kalitesi hatası değildir. Onaylı metin
+                # korunur (Writer yeni aday yazmaz); yeniden deneme aynı metinle
+                # yapılır. Yazılım hatası kullanıcıya "yeni aday" gibi raporlanmaz.
+                strateji = "tts_tekrar"
+                hedef_kelime_bilgisi = (
+                    "TTS üretimi başarısız oldu; metin DEĞİŞMEDEN ses yeniden üretilecek."
+                )
+                log(
+                    f"🔁 TTS üretimi başarısız (deneme {tts_deneme_sayisi}); "
+                    "onaylı metin korunuyor, yeni Writer adayı yazılmıyor."
+                )
                 continue
             return reels_state, "hata", duo_plan, duo_script, False, None, "LEGACY", "", {}
 
