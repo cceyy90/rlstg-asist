@@ -1156,6 +1156,18 @@ def _metadata_gen_calistir(router, script_state, hook_state, fact_state, log, to
     )
 
 
+def _critic_karari_gecerli_mi(durum):
+    """Critic adaya GERÇEK bir karar (approved/rejected) verdi mi?
+
+    `unverified` (API hatası/geçersiz yanıt) ve `skipped` durumlarında
+    değerlendirme YOKTUR; puan ve boyut üretilmemiştir. Bu ayrım hem aday
+    teşhisinde hem raporda korunur.
+    """
+    if not isinstance(durum, dict):
+        return False
+    return str(durum.get("status") or "").strip().lower() in {"approved", "rejected"}
+
+
 def _critic_yanitini_dogrula(critic_state, mod="DUO"):
     """Critic yanıtını doğrular; yeni boyutlu sözleşme yalnızca DUO içindir.
 
@@ -1803,10 +1815,32 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                         video_state=video_state, fact_state=fact_state,
                         ritim_sonucu=rhythm_check,
                     )
+                    candidate["critic_attempted"] = 1
                     candidate["critic_called"] = critic_durumu.get("reason") != "overload_skip"
+                    # KÖK NEDEN (Ocak 2026, bağımsız denetim): API hatası/geçersiz
+                    # yanıt (`unverified`) veya çelişkili karar durumunda döngü
+                    # HEMEN kesiliyordu; 3 aday hakkı varken üretim ilk adayda
+                    # bitiyordu. Aynı metin için EN FAZLA BİR ek Critic denemesi
+                    # yapılır (yeni Writer adayı üretilmez, maliyet sınırlı kalır).
+                    if candidate["critic_called"] and not _critic_karari_gecerli_mi(critic_durumu):
+                        candidate["critic_retry_reason"] = critic_durumu.get("reason") or critic_durumu.get("status")
+                        critic_cagri_sayisi += 1
+                        critic_durumu = _critic_kontrolu(
+                            router, script_state, hook_state, log, qa_geri_bildirimi,
+                            evaluation=critic_cagri_sayisi, mod=mod,
+                            video_state=video_state, fact_state=fact_state,
+                            ritim_sonucu=rhythm_check,
+                        )
+                        candidate["critic_attempted"] = 2
+                        candidate["critic_called"] = critic_durumu.get("reason") != "overload_skip"
+                        candidate["critic_retry_evaluated"] = _critic_karari_gecerli_mi(critic_durumu)
+                        if not candidate["critic_retry_evaluated"]:
+                            log(
+                                "⚠️ Critic aynı aday için ikinci kez de geçerli karar veremedi "
+                                f"({critic_durumu.get('reason') or critic_durumu.get('status')}); aday onaylanmıyor."
+                            )
                     candidate["critic_evaluated"] = (
-                        candidate["critic_called"]
-                        and str(critic_durumu.get("status") or "").lower() in {"approved", "rejected"}
+                        candidate["critic_called"] and _critic_karari_gecerli_mi(critic_durumu)
                     )
                     if not candidate["critic_called"]:
                         candidate["critic_not_called_reason"] = critic_durumu.get("reason") or "critic_skipped"
@@ -1822,9 +1856,16 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     critic_durumu.get("reason") or critic_durumu.get("status") or "quality_gate_failed"
                 )
                 duo_candidate_diagnostics.append(candidate)
-                if critic_durumu["status"] != "rejected" or aday == 2:
+                if critic_durumu["status"] == "approved" or aday == 2:
                     break
-                if not rhythm_failed:
+                if critic_durumu["status"] == "unverified" and not candidate.get("critic_called"):
+                    # Critic aşırı yük nedeniyle hiç çağrılamadı: yeni aday da aynı
+                    # duvara çarpar. Fail-closed durulur (sonsuz/kontrolsüz API yok).
+                    break
+                # API hatası/geçersiz yanıt KALİTE REDDİ DEĞİLDİR: birikime içerik
+                # kusuru olarak yazılmaz. Kalan aday hakkı varsa yeni aday, önceki
+                # GERÇEK kalite gerekçeleriyle denenir.
+                if critic_durumu["status"] == "rejected" and not rhythm_failed:
                     # Ritim reddi gerekçesi yukarıda zaten birikime eklendi;
                     # içerik reddi de aynı listeye girer, üzerine yazmaz.
                     geri_bildirim_birikimi.append({
@@ -1833,6 +1874,8 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     })
                 feedback = _birikimli_geri_bildirim_metni(geri_bildirim_birikimi) or (
                     "Başarısız kalite boyutlarını somut biçimde düzelt."
+                    if geri_bildirim_birikimi
+                    else ""
                 )
                 log(
                     "⚠️ Critic/ritim onaylamadı "

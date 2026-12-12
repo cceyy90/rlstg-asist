@@ -332,6 +332,8 @@ def _duo_aday_ozeti(result):
     # "Critic değerlendirdi" sayacında toplanıyordu.
     attempted = [c for c in candidates if c.get("critic_called")]
     evaluated = [c for c in attempted if _critic_gecerli_karar_mi(c)]
+    # Aynı aday için yapılan sınırlı ek Critic denemesi raporda ayrı görünür.
+    retried = [c for c in attempted if int(c.get("critic_attempted") or 1) > 1]
     accepted = [c.get("candidate_number") for c in candidates if c.get("decision") == "accepted"]
     return {
         "total": len(candidates),
@@ -339,6 +341,8 @@ def _duo_aday_ozeti(result):
         "critic_attempted": len(attempted),
         "critic_evaluated": len(evaluated),
         "critic_unverified": len(attempted) - len(evaluated),
+        "critic_retried": len(retried),
+        "critic_calls": sum(int(c.get("critic_attempted") or 1) for c in attempted),
         "accepted_candidate": accepted[-1] if accepted else None,
     }
 
@@ -351,6 +355,11 @@ def _duo_aday_satiri(result):
     if ozet.get("critic_unverified"):
         # API hatası/geçersiz yanıt kalite reddi DEĞİLDİR; ayrı gösterilir.
         parcalar.append(f"Critic doğrulanamadı: {ozet['critic_unverified']}")
+    if ozet.get("critic_retried"):
+        parcalar.append(
+            f"Critic ek deneme: {ozet['critic_retried']} aday "
+            f"(toplam {ozet.get('critic_calls', 0)} çağrı)"
+        )
     if ozet["writer_failed"]:
         parcalar.append(f"Writer hatası/boş: {ozet['writer_failed']}")
     parcalar.append(

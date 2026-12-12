@@ -195,10 +195,6 @@ class CriticAdayEslestirmeTestleri(unittest.TestCase):
         self.assertNotIn("score=", satirlar.split("Critic çağrılmadı")[1].split("\n")[0])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class CriticDogrulanamadiSayaciTestleri(unittest.TestCase):
     """Çağrı girişimi ≠ geçerli değerlendirme (Ocak 2026 dar denetim).
 
@@ -259,3 +255,45 @@ class CriticDogrulanamadiSayaciTestleri(unittest.TestCase):
         self.assertNotIn("Critic'in değerlendirdiği son aday", satirlar)
         # 503 tek başına kalite reddi gerekçesi olarak yazılmaz.
         self.assertNotIn("Nihai red: 503", satirlar)
+
+
+class CriticEkDenemeRaporuTestleri(unittest.TestCase):
+    """Aynı aday için sınırlı ek Critic denemesi raporda ayrı görünür.
+
+    Ocak 2026: `unverified` yanıtta döngü hemen kesiliyordu (3 aday hakkı
+    kullanılmıyordu). Artık aynı metne EN FAZLA BİR ek deneme yapılır; rapor
+    Writer adayı, Critic çağrısı ve doğrulanamayan adayı karıştırmadan yazar.
+    """
+
+    def _result(self):
+        return {"duo_script": {"contract": {"mode": "DUO"}, "candidate_diagnostics": [
+            {"candidate_number": 1, "writer_result": "received", "critic_called": True,
+             "critic_attempted": 2, "critic_evaluated": True,
+             "critic_retry_reason": "api_error",
+             "critic": {"status": "approved", "score": 8, "evaluations": 2},
+             "decision": "accepted", "rejection_reason": ""},
+            {"candidate_number": 2, "writer_result": "received", "critic_called": True,
+             "critic_attempted": 2, "critic_evaluated": False,
+             "critic": {"status": "unverified", "reason": "api_error", "evaluations": 2},
+             "decision": "rejected", "rejection_reason": "api_error"},
+        ], "critic": {"status": "approved", "score": 8}}}
+
+    def test_ek_deneme_ve_toplam_cagri_ayri_raporlanir(self):
+        ozet = _duo_aday_ozeti(self._result())
+        self.assertEqual(2, ozet["critic_attempted"])
+        self.assertEqual(1, ozet["critic_evaluated"])
+        self.assertEqual(1, ozet["critic_unverified"])
+        self.assertEqual(2, ozet["critic_retried"])
+        self.assertEqual(4, ozet["critic_calls"])
+
+    def test_satir_toplam_cagriyi_ve_ek_denemeyi_gosterir(self):
+        satir = _duo_aday_satiri(self._result())
+        self.assertIn("Critic ek deneme: 2 aday (toplam 4 çağrı)", satir)
+
+    def test_ek_deneme_aday_sayisini_sisirmez(self):
+        ozet = _duo_aday_ozeti(self._result())
+        self.assertEqual(2, ozet["total"], "Critic çağrısı yeni aday değildir")
+
+
+if __name__ == "__main__":
+    unittest.main()

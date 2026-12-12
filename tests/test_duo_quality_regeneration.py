@@ -1,3 +1,4 @@
+import copy
 import os
 import sys
 import unittest
@@ -141,6 +142,8 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
                 self.assertEqual(list(range(len(outcomes))), checks)
                 self.assertEqual(len(outcomes), router.call_count(SCRIPT_WRITER_SCHEMA))
                 critic_calls = sum(x != "rhythm" for x in outcomes)
+                # Doğrulanamayan Critic yanıtı için aday başına EN FAZLA BİR ek
+                # deneme yapılır (Ocak 2026: unverified → döngü hemen kesiliyordu).
                 self.assertEqual(critic_calls, router.call_count(CRITIC_SCHEMA))
                 self.assertEqual(critic_calls, result[3]["critic"]["evaluations"])
                 self.assertEqual(outcomes[-1] == "pass", result[4])
@@ -156,25 +159,42 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
                     self.assertIn("Karşılıklı yanıt eksik" if outcomes[index-1] == "critic"
                                   else "Deterministik DUO ritim", prompt)
 
-    def _run_single_critic(self, critic_response):
+    def _run_single_critic(self, critic_response, extra_critic_responses=()):
+        """Tek adaylık akış: Writer bir kez, Critic denemeleri `critic_response`
+        (+ gerekirse `extra_critic_responses`) sırasıyla."""
         script = _script([
             {"speaker": "female", "tts_tag": "[vurgulu]", "text": "Bu fiyat gerçek mi?"},
             {"speaker": "male", "tts_tag": "[alaycı]", "text": "Türkiye fiyatına bakmadan karar verme."},
         ])
-        router = _Router([_detective(), _hook(), script, critic_response, _metadata()])
+        # Her aday için (senaryo + Critic denemeleri) sırayla; kalan aday hakkı
+        # kullanılırsa aynı senaryo yeniden yazılır (Writer üretimi taklit edilir).
+        responses = [_detective(), _hook()]
+        for _ in range(3):
+            responses.extend([copy.deepcopy(script), critic_response, *extra_critic_responses])
+        responses.extend([_metadata()] * 4)
+        router = _Router(responses)
         logs = []
-        result = agentic_icerik_uretimi(
-            router, {}, {}, {}, 30, "dengeli", "Autonoe", logs.append,
-            mod_karari={"mode": "DUO"},
-        )
+        with patch("core.agentic._duo_ritim_kontrolu", side_effect=lambda _s: {
+                "passed": True, "not_measured": False, "turn_count": 8, "total_words": 80,
+                "single_sentence_ratio": 0.2, "alternation_ratio": 0.4, "exception_reason": ""}):
+            result = agentic_icerik_uretimi(
+                router, {}, {}, {}, 30, "dengeli", "Autonoe", logs.append,
+                mod_karari={"mode": "DUO"},
+            )
         return router, logs, result
 
     def _assert_unverified_critic(self, response, expected_reason, mock_tts):
+        """Doğrulanamayan yanıt ONAY üretmez; aday başına en fazla 1 ek deneme.
+
+        Ocak 2026 dar denetimi: `unverified` durumunda döngü hemen kesiliyordu ve
+        3 aday hakkı varken üretim ilk adayda bitiyordu. Artık aynı metin için
+        bir ek Critic denemesi yapılır; ikincisi de doğrulanamazsa aday
+        onaylanmaz ve kalan aday hakkı kullanılır.
+        """
         mock_tts.reset_mock()
-        router, logs, result = self._run_single_critic(response)
+        router, logs, result = self._run_single_critic(response, [response])
         script, ses_ok = result[3], result[4]
 
-        self.assertFalse(_critic_onayladi_mi(response))
         self.assertFalse(ses_ok)
         self.assertEqual("quality_failed", script["status"])
         self.assertEqual("unverified", script["critic"]["status"])
@@ -183,10 +203,31 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         candidate = script["candidate_diagnostics"][0]
         self.assertTrue(candidate["critic_called"])
         self.assertEqual(expected_reason, candidate["critic"]["reason"])
-        self.assertEqual(1, router.call_count(CRITIC_SCHEMA))
-        self.assertEqual(1, router.call_count(SCRIPT_WRITER_SCHEMA))
-        self.assertEqual(4, router.calls, "doğrulanamayan Critic revizyon veya Metadata çağrısı başlatmamalı")
+        self.assertFalse(candidate["critic_evaluated"])
+        # Aynı aday için en fazla 2 deneme; sonra kalan aday hakkı kullanılır.
+        self.assertIn(candidate["critic_attempted"], (1, 2))
+        self.assertEqual(3, router.call_count(SCRIPT_WRITER_SCHEMA),
+                         "doğrulanamayan Critic aday hakkını yakmamalı")
+        self.assertEqual(3, len(script["candidate_diagnostics"]))
         self.assertEqual(0, mock_tts.call_count)
+
+    @_ses_sure_patch
+    @_kelime_patch
+    @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
+    def test_critic_transient_error_recovers_on_single_retry(self, mock_tts, mock_kelime, mock_ses):
+        """Geçici Critic hatası: aynı aday için 1 ek deneme yeterli, onay alınır."""
+        mock_tts.reset_mock()
+        router, logs, result = self._run_single_critic(RuntimeError("503 UNAVAILABLE"),
+                                                       [_critic(8, True)])
+        script, ses_ok = result[3], result[4]
+        candidate = script["candidate_diagnostics"][0]
+        self.assertTrue(ses_ok)
+        self.assertEqual("approved", script["critic"]["status"])
+        self.assertEqual(2, candidate["critic_attempted"])
+        self.assertTrue(candidate["critic_evaluated"])
+        self.assertEqual(1, router.call_count(SCRIPT_WRITER_SCHEMA), "ek deneme yeni aday üretmemeli")
+        self.assertEqual(2, router.call_count(CRITIC_SCHEMA))
+        self.assertEqual(1, mock_tts.call_count)
 
     @_ses_sure_patch
     @_kelime_patch
@@ -527,12 +568,22 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
     @_ses_sure_patch
     @_kelime_patch
     @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
-    def test_second_critic_error_blocks_revised_script(self, mock_tts, mock_kelime, mock_ses):
+    def test_revised_script_with_unverified_critic_is_never_rendered(self, mock_tts, mock_kelime, mock_ses):
+        """Revize adayın Critic'i doğrulanamazsa aday onaylanmaz ve render yok.
+
+        Ocak 2026: ilk aday gerçekten reddedildi, sonraki adayların Critic'i API
+        hatası verdi. Hata kalite reddi sayılmaz (aday hakkı yakılmaz) ama onay
+        da üretmez: TTS/render başlamaz.
+        """
+        hata = RuntimeError("503 UNAVAILABLE")
         router = _Router([
-            _detective(), _hook(), _script([{"speaker": "female", "tts_tag": "", "text": "İlk metin."}]),
+            _detective(), _hook(),
+            _script([{"speaker": "female", "tts_tag": "", "text": "İlk metin."}]),
             _critic(4, False, "Düzelt."),
             _script([{"speaker": "female", "tts_tag": "", "text": "Revize metin."}]),
-            RuntimeError("503 UNAVAILABLE"), _metadata(),
+            hata, hata,
+            _script([{"speaker": "female", "tts_tag": "", "text": "Revize metin 2."}]),
+            hata, hata, _metadata(),
         ])
         logs = []
 
@@ -541,13 +592,18 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
             mod_karari={"mode": "DUO"},
         )
 
-        self.assertFalse(result[4])
+        self.assertFalse(result[4], "doğrulanmamış senaryo render edilmemeli")
+        self.assertEqual("quality_failed", result[3]["status"])
         self.assertEqual("unverified", result[3]["critic"]["status"])
         self.assertEqual("api_error", result[3]["critic"]["reason"])
-        self.assertEqual(2, result[3]["critic"]["evaluations"])
-        self.assertEqual(2, router.call_count(CRITIC_SCHEMA))
-        self.assertEqual(2, router.call_count(SCRIPT_WRITER_SCHEMA))
-        self.assertEqual(6, router.calls)
+        self.assertEqual(3, router.call_count(SCRIPT_WRITER_SCHEMA),
+                         "API hatası aday hakkını yakmamalı")
+        self.assertEqual(5, router.call_count(CRITIC_SCHEMA),
+                         "ilk aday 1 gerçek değerlendirme + sonraki adaylar 2'şer deneme")
+        diagnostics = result[3]["candidate_diagnostics"]
+        self.assertEqual(3, len(diagnostics))
+        self.assertEqual([2, 2], [d["critic_attempted"] for d in diagnostics[1:]])
+        self.assertTrue(all(not d["critic_evaluated"] for d in diagnostics[1:]))
         self.assertEqual(0, mock_tts.call_count)
         self.assertTrue(any("doğrulan" in line or "api_error" in line for line in logs))
 
