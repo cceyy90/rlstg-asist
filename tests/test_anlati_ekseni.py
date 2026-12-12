@@ -412,3 +412,106 @@ class PipelineEksenKaydiTestleri(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QaEksenKararZinciriTestleri(unittest.TestCase):
+    """Bulgu A: narrative_axis_check karar zincirinde GERÇEKTEN etkili olmalı.
+
+    Kök neden (Ocak 2026 bağımsız denetimi): alan promptta ve şemada vardı ama
+    `QA_CHECK_TARGETS` / `QA_TARGET_ALIASES` haritalarında YOKTU. Model
+    overall=PASS + boş hedef listesi verip eksen denetimine FAIL yazdığında
+    üretim render'a gidiyordu (fail-open); tersinde hedef çözülemediği için
+    hedefli yenileme yerine tam duruş oluyordu.
+    """
+
+    EKSEN_FAIL = ("FAIL: metin ekrandaki 3D gösterimden sensör algısı sonucunu "
+                  "kesin dille çıkarıyor")
+    EKSEN_PASS = "PASS: eksen kilidiyle uyumlu, kanıtsız teknik iddia yok"
+    OK = "PASS: kontrol uygulandı ve sorun bulunmadı"
+
+    def _qa_state(self, axis, overall="PASS", targets=None):
+        durum = {
+            key: self.OK for key in (
+                "fact_check", "model_check", "video_check", "current_data_check",
+                "hook_check", "length_check", "tts_check", "repetition_check",
+                "brand_check", "tone_check", "viral_priority_check",
+                "curiosity_arc_check", "payoff_check", "duo_check", "cover_check",
+                "visual_match_check", "caption_check", "hashtag_check", "threads_check",
+            )
+        }
+        durum.update({
+            "overall": overall,
+            "regeneration_targets": list(targets or []),
+            "narrative_axis_check": axis,
+        })
+        return durum
+
+    def _router(self, state):
+        class _R:
+            def metin_uret(self, content, prompt, schema, log, **kwargs):
+                return dict(state), "fake-qa"
+        return _R()
+
+    def _calistir(self, state, mode):
+        sonuc, _ = _qa_calistir(
+            self._router(state), {}, {}, {}, {}, {}, {}, SURE, lambda *_: None,
+            duo_plan={"mode": mode}, duo_script={"segments": []},
+        )
+        return sonuc
+
+    def test_eksen_fail_genel_pass_ile_silinemez_duo(self):
+        sonuc = self._calistir(self._qa_state(self.EKSEN_FAIL, "PASS"), "DUO")
+        self.assertEqual("FAIL", sonuc["overall"])
+        self.assertEqual("PASS", sonuc["overall_model"])
+        from core.pipeline import _qa_sonucunu_coz
+        overall, hedefler, failing = _qa_sonucunu_coz(sonuc, {}, SURE, lambda *_: None,
+                                                      expected_mode="DUO")
+        self.assertEqual("FAIL", overall)
+        self.assertEqual(["DUO_SCRIPT_FAIL"], hedefler)
+        self.assertIn("narrative_axis_check", failing)
+
+    def test_eksen_fail_genel_pass_ile_silinemez_solo(self):
+        sonuc = self._calistir(self._qa_state(self.EKSEN_FAIL, "PASS"), "SOLO_FEMALE")
+        from core.pipeline import _qa_sonucunu_coz
+        overall, hedefler, _ = _qa_sonucunu_coz(sonuc, {}, SURE, lambda *_: None,
+                                                expected_mode="SOLO_FEMALE")
+        self.assertEqual("FAIL", overall)
+        # SOLO'da DUO hedefi üretilmez; seslendirme yenilenir.
+        self.assertEqual(["VOICEOVER_FAIL"], hedefler)
+
+    def test_hedefsiz_fail_eksen_uzerinden_cozulur(self):
+        sonuc = self._calistir(self._qa_state(self.EKSEN_FAIL, "FAIL", []), "DUO")
+        from core.pipeline import _qa_sonucunu_coz
+        overall, hedefler, failing = _qa_sonucunu_coz(sonuc, {}, SURE, lambda *_: None,
+                                                      expected_mode="DUO")
+        self.assertEqual("FAIL", overall)
+        self.assertEqual(["DUO_SCRIPT_FAIL"], hedefler)
+        geri_bildirim = __import__("core.pipeline", fromlist=["x"])._qa_geri_bildirimi_olustur(failing, hedefler)
+        self.assertIn("narrative_axis_check", geri_bildirim)
+
+    def test_bos_veya_belirsiz_eksen_karari_degerlendirilmedi_sayilir(self):
+        for axis in ("", None, "belirsiz"):
+            with self.subTest(axis=axis):
+                state = self._qa_state(self.EKSEN_PASS)
+                if axis is None:
+                    state.pop("narrative_axis_check")
+                else:
+                    state["narrative_axis_check"] = axis
+                sonuc = self._calistir(state, "DUO")
+                if axis is None:
+                    # Alan hiç yoksa mevcut davranış korunur (geriye uyumluluk).
+                    self.assertEqual("PASS", sonuc["overall"])
+                else:
+                    self.assertEqual("FAIL", sonuc["overall"])
+                    self.assertTrue(sonuc.get("narrative_axis_unverified"))
+
+    def test_eksen_pass_ise_genel_pass_korunur(self):
+        sonuc = self._calistir(self._qa_state(self.EKSEN_PASS, "PASS"), "DUO")
+        self.assertEqual("PASS", sonuc["overall"])
+        self.assertNotIn("narrative_axis_unverified", sonuc)
+
+    def test_eksen_hedefi_sosyal_nonblocking_yola_kacmaz(self):
+        from core.pipeline import QA_SOCIAL_NONBLOCKING_TARGETS, _qa_sonucunu_coz
+        sonuc = self._calistir(self._qa_state(self.EKSEN_FAIL, "FAIL", ["DUO_SCRIPT_FAIL"]), "DUO")
+        _, hedefler, _ = _qa_sonucunu_coz(sonuc, {}, SURE, lambda *_: None, expected_mode="DUO")
+        self.assertFalse(set(hedefler) <= QA_SOCIAL_NONBLOCKING_TARGETS)

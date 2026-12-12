@@ -800,6 +800,10 @@ QA_TARGET_ALIASES = {
     "DUO_FAIL": "DUO_SCRIPT_FAIL",
     "CURIOSITY_ARC_FAIL": "DUO_SCRIPT_FAIL",
     "PAYOFF_FAIL": "DUO_SCRIPT_FAIL",
+    # Anlatı ekseni ihlali bir MODÜL hedefidir: DUO'da senaryo, SOLO/LEGACY'de
+    # seslendirme yenilenir (bkz. _esle). Sabit tek hedefe bağlanmaz.
+    "NARRATIVE_AXIS_FAIL": "NARRATIVE_AXIS",
+    "NARRATIVE_AXIS_CHECK_FAIL": "NARRATIVE_AXIS",
 }
 # Tekil kontrol alanı → hedef (hedef listesi boş/eksik geldiğinde kullanılır).
 QA_CHECK_TARGETS = {
@@ -812,6 +816,12 @@ QA_CHECK_TARGETS = {
     "caption_check": "CAPTION_FAIL", "hashtag_check": "CAPTION_FAIL",
     "threads_check": "THREADS_FAIL",
     "duo_check": "DUO_SCRIPT_FAIL",
+    # KÖK NEDEN (Ocak 2026, bağımsız denetim): bu alan promptta ve şemada vardı
+    # ama karar haritasında YOKTU. Model overall=PASS + boş hedef listesi verip
+    # narrative_axis_check=FAIL yazdığında üretim render'a gidiyordu (fail-open);
+    # tersinde ise hedef çözülemediği için hedefli yenileme yerine tam duruş
+    # oluyordu. Artık eksen ihlali karar zincirine dahildir.
+    "narrative_axis_check": "NARRATIVE_AXIS",
 }
 QA_DUO_ONLY_CHECKS = frozenset({"curiosity_arc_check", "payoff_check"})
 QA_DUO_ONLY_TARGETS = frozenset({
@@ -826,6 +836,11 @@ QA_SOCIAL_NONBLOCKING_TARGETS = {"CAPTION_FAIL", "THREADS_FAIL", "COVER_FAIL"}
 
 def _qa_check_fail_mi(value):
     return bool(re.match(r"\s*(FAIL|BAŞARISIZ|❌)", str(value or ""), re.IGNORECASE))
+
+
+def _qa_check_pass_mi(value):
+    """Kontrol alanı açık bir PASS hükmü mü? (boş/None/belirsiz → değil)"""
+    return bool(re.match(r"\s*(PASS|GEÇTİ|✅)", str(value or ""), re.IGNORECASE))
 
 
 def _qa_overall_coz(qa_state):
@@ -1041,6 +1056,11 @@ def _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi=None, 
             hedef = QA_TARGET_ALIASES.get(hedef, hedef)
         if hedef == "FACT":
             return _fact_kapsami(fact_gerekceleri)
+        if hedef == "NARRATIVE_AXIS":
+            # Eksen ihlali senaryonun kendisinde: DUO'da DUO_SCRIPT_FAIL,
+            # SOLO/LEGACY'de seslendirme yenilenir. Yeni bir yenileme türü
+            # (yeni mekanizma) icat edilmez; mevcut fail-closed yollar kullanılır.
+            return {"VOICEOVER_FAIL"} if solo_mode else {"DUO_SCRIPT_FAIL"}
         return {hedef} if hedef in QA_REGEN_TARGETS else set()
 
     hedefler = set()
@@ -1293,6 +1313,24 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
         result = dict(result)
         result["overall_model"] = result["overall"]
         result["overall"] = "FAIL"
+    elif overall == "PASS":
+        # FAIL kontrolleri ve hedef listesi boş olsa da yalnız "overall=PASS"
+        # sözüne güvenilmez: eksen denetimi karar haritasında tanımlıysa ve
+        # PASS hükmü taşımıyorsa (FAIL, boş, belirsiz) o kontrol değerlendirilmemiş
+        # sayılır. `_qa_sonucunu_coz` bu durumda hedefi doğru moda eşler
+        # (DUO → DUO_SCRIPT_FAIL, SOLO/LEGACY → VOICEOVER_FAIL) ve üretim
+        # fail-closed kalır.
+        axis_karari = result.get("narrative_axis_check")
+        if axis_karari is not None and not _qa_check_pass_mi(axis_karari):
+            result = dict(result)
+            result["overall_model"] = result["overall"]
+            result["overall"] = "FAIL"
+            result["narrative_axis_unverified"] = True
+            if callable(log):
+                log(
+                    "⚠️ QA overall PASS dedi ama narrative_axis_check açık PASS hükmü taşımıyor "
+                    f"({str(axis_karari)[:80]}); eksen denetimi değerlendirilmemiş sayılıyor, üretim geçmiyor."
+                )
     return result, model
 
 
