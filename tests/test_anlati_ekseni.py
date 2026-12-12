@@ -203,6 +203,58 @@ class SinyalPuaniEksenBelirlemezTestleri(unittest.TestCase):
         self.assertIn("model öz-değerlendirmesidir", olcum["gerekce"])
         self.assertIn("eksen kanıtı sayılmaz", olcum["gerekce"])
 
+    def test_rakam_goren_ama_fiyat_olmayan_metin_kanit_sayilmaz(self):
+        """Fiyat kanıtı fiyat kilidiyle AYNI doğrulamadan geçer.
+
+        Kök neden (Ocak 2026): eksen "metinde rakam var mı" diye bakıyordu;
+        `turkiye_fiyati="2025 model, 450 beygir"` fiyat kanıtı sayılıyordu.
+        """
+        for metin in ("2025 model, 450 beygir", "450 beygir, 2025 model",
+                      "0-100 km/s 4.5 saniye", "321 km menzil"):
+            with self.subTest(metin=metin):
+                olcum = bilgi_yogunlugunu_olc({}, self._fact(turkiye_fiyati=metin))
+                self.assertEqual(GORSEL_OLAY, olcum["eksen"])
+                self.assertFalse(olcum["dogrulanmis_fiyat"])
+                self.assertEqual("", olcum["dogrulanmis_fiyat_metni"])
+
+    def test_tl_cinsinden_fiyat_kanit_yogun_kalir(self):
+        for metin in ("2.450.000 TL", "850 bin TL", "1.3 milyon TL", "1.325.000 ₺"):
+            with self.subTest(metin=metin):
+                olcum = bilgi_yogunlugunu_olc({}, self._fact(turkiye_fiyati=metin))
+                self.assertEqual(KANIT_YOGUN, olcum["eksen"])
+                self.assertTrue(olcum["dogrulanmis_fiyat"])
+                self.assertEqual(metin, olcum["dogrulanmis_fiyat_metni"])
+
+    def test_yurt_disi_fiyati_ve_kur_karsiligi_turkiye_fiyati_sayilmaz(self):
+        for metin in ("25.000 EUR", "45.000 USD", "$52.000", "yurt dışında 1.100.000 TL",
+                      "1.325.000 TL (yurt dışında 45.000 USD)"):
+            with self.subTest(metin=metin):
+                olcum = bilgi_yogunlugunu_olc({}, self._fact(turkiye_fiyati=metin))
+                self.assertEqual(GORSEL_OLAY, olcum["eksen"])
+                self.assertFalse(olcum["dogrulanmis_fiyat"])
+
+    def test_fiyat_kilidi_ile_ayni_dogrulama_kullanilir(self):
+        """Eksen, fiyat kilidinin fonksiyonunu kullanır; ikinci mekanizma yok."""
+        from core.fiyat_kilidi import turkiye_fiyati_metni
+        for fact in (self._fact(turkiye_fiyati="2.450.000 TL"),
+                     self._fact(turkiye_fiyati="2025 model, 450 beygir"),
+                     self._fact(turkiye_fiyati="45.000 USD"),
+                     self._fact(facts=[{"fact": "Model 1.900.000 TL fiyatla satılıyor.", "status": "VERIFIED"}]),
+                     self._fact(facts=[{"fact": "Model 1.900.000 TL fiyatla satılıyor.", "status": "INFERENCE"}])):
+            with self.subTest(fact=fact):
+                olcum = bilgi_yogunlugunu_olc({}, fact)
+                self.assertEqual(turkiye_fiyati_metni(fact), olcum["dogrulanmis_fiyat_metni"])
+                self.assertEqual(bool(turkiye_fiyati_metni(fact)), olcum["dogrulanmis_fiyat"])
+
+    def test_yuksek_puanli_sinyaller_tek_basina_ekseni_degistirmez(self):
+        """Fiyat düzeltmesi sinyal kuralını gevşetmez (Bulgu E korunur)."""
+        fact = self._fact(turkiye_fiyati="2025 model, 450 beygir",
+                          turkiye_ilgi_sinyalleri=[self._sinyal(10), self._sinyal(9.5)])
+        olcum = bilgi_yogunlugunu_olc(KAPI_VIDEO, fact)
+        self.assertEqual(GORSEL_OLAY, olcum["eksen"])
+        self.assertEqual(2, olcum["guclu_turkiye_sinyali"])
+        self.assertFalse(olcum["dogrulanmis_fiyat"])
+
     def test_sinyaller_editorial_ve_hook_asamalarinda_kullanilmaya_devam_eder(self):
         """Sinyal üretimi engellenmez: Fact Lock sinyalleri ve prompt blokları korunur."""
         from core.schemas import FACT_LOCK_SCHEMA

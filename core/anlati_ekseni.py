@@ -35,6 +35,8 @@ Bu modül saf/deterministiktir: model çağırmaz, ağa çıkmaz, yeni bağıml�
 getirmez.
 """
 
+from core.fiyat_kilidi import turkiye_fiyati_metni
+
 # Eksen adları — promptlarda ve state içinde aynen bu değerler geçer.
 GORSEL_OLAY = "gorsel_olay"
 KANIT_YOGUN = "kanit_yogun"
@@ -47,8 +49,9 @@ EKSEN_ETIKETLERI = {
     KANIT_YOGUN: "kanıt yoğun (araştırma destekli)",
 }
 
-# Bir Türkiye ilgi sinyalinin "hikâyeyi taşıyabilir" sayılması için gereken
-# en düşük önem puanı. Puanı olmayan/boş sinyal eksen hesabında kanıt sayılmaz.
+# Bir Türkiye ilgi sinyalinin "yüksek puanlı" sayılması için gereken en düşük
+# önem puanı. BU EŞİK EKSEN KARARINA GİRMEZ: puanı modelin kendisi ürettiği
+# için sinyaller yalnız raporda sayılır (Ocak 2026, Bulgu E).
 SINYAL_ESIK_PUANI = 6.0
 
 _AZAMI_MADDE = 8
@@ -73,17 +76,6 @@ def _puan(deger):
         return float(deger)
     except (TypeError, ValueError):
         return None
-
-
-def _fiyat_var_mi(deger):
-    metin = _metin(deger).casefold()
-    if not metin:
-        return False
-    # "Türkiye'de resmi satışı yok" gibi olumsuz ifadeler fiyat kanıtı sayılmaz.
-    olumsuz = ("yok", "bilinmiyor", "unknown", "bulunamadı", "mevcut değil")
-    if any(kelime in metin for kelime in olumsuz):
-        return False
-    return any(ch.isdigit() for ch in metin)
 
 
 def bilgi_yogunlugunu_olc(video_state=None, fact_state=None):
@@ -126,7 +118,14 @@ def bilgi_yogunlugunu_olc(video_state=None, fact_state=None):
         if puan is not None and puan >= SINYAL_ESIK_PUANI and _metin(sinyal.get("bulgu")):
             guclu_sinyal += 1
 
-    fiyat_var = _fiyat_var_mi(fact_state.get("turkiye_fiyati"))
+    # FİYAT KANITI: ikinci bir doğrulama mekanizması yok. Eksen, fiyat kilidinin
+    # kullandığı `turkiye_fiyati_metni` ile AYNI kontrolü uygular (TL tutarı
+    # kalıbı + makul tutar bandı + yurt dışı fiyatı/kur karşılığı eleme).
+    # Kök neden (Ocak 2026): burada yalnız "içinde rakam var mı" bakılıyordu,
+    # bu yüzden `turkiye_fiyati="2025 model, 450 beygir"` fiyat kanıtı sayılıp
+    # ekseni yanlışlıkla `kanit_yogun` yapıyordu.
+    fiyat_metni = turkiye_fiyati_metni(fact_state)
+    fiyat_var = bool(fiyat_metni)
 
     # Videoda görülen ama dışarıda doğrulanamayan gözlem sayısı: eksen
     # gerekçesinde "elimizde ne var" bilgisini göstermek için.
@@ -165,6 +164,8 @@ def bilgi_yogunlugunu_olc(video_state=None, fact_state=None):
         "dis_kanit": dis_kanit,
         "guclu_turkiye_sinyali": guclu_sinyal,
         "dogrulanmis_fiyat": fiyat_var,
+        # Doğrulamadan geçen fiyat metni (fiyat kilidiyle aynı kaynak).
+        "dogrulanmis_fiyat_metni": fiyat_metni,
         "video_gozlem_sayisi": len(video_gozlem),
         "gerekce": gerekce,
     }
