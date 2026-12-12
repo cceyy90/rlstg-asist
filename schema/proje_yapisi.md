@@ -89,8 +89,11 @@ qa_result, qa_pass, content_tone, pipeline_state{...}, input_media?, output_medi
     döner. DUO yanıtında `duo_check`, `tts_check` ve `repetition_check` alanlarının
     her biri başında tek açık PASS/FAIL kararı taşımak ve devamında ikinci bağımsız
     PASS/FAIL hükmü içermemek zorundadır; eksik/boş/belirsiz/çok hükümlü alan
-    `schema_error` + `unverified` olur. `overall=PASS` bu eksikliği ya da açık FAIL
-    kontrollerini/hedeflerini geçersiz kılmaz. SOLO için bu üçlü koşulu uygulanmaz.
+    `schema_error` + `unverified` olur. `overall` da tek açık PASS/FAIL hükmü taşır;
+    `PASS/FAIL` gibi çelişkili/boş genel kararlar `schema_error` olur. `overall=PASS`
+    bu eksikliği ya da açık FAIL kontrollerini/hedeflerini geçersiz kılmaz; açık FAIL
+    kontrollerinden türeyen hedefler model listesiyle birleştirilir (SOLO script
+    ihlali `VOICEOVER_FAIL` olarak kalır). SOLO için bu üçlü koşulu uygulanmaz.
   - **SOLO mod koruması:** `SOLO_FEMALE/SOLO_MALE` için yalnız mod-uyumsuz
     `DUO_SCRIPT_FAIL` (veya açıkça yalnız ikinci ses/friction/reaksiyon eksikliğini
     eleştiren `duo_check`) yok sayılır. Gerçek/ambiguous diyalog/başka-konuşmacı

@@ -912,14 +912,14 @@ def _solo_duo_qa_korumasini_uygula(qa_state, expected_mode, log):
     return qa_state
 
 
-def _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi=None):
+def _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi=None, expected_mode=None):
     """QA çıktısını (overall, desteklenen hedefler, FAIL kontrolleri) üçlüsüne indirger.
 
     * overall 'PASS: ...' / 'FAIL - ...' gibi serbest yazımlarda da doğru okunur.
     * FACT_FAIL, HASHTAG_FAIL, TONE_FAIL... gibi hedefler desteklenen yenileme
       hedeflerine eşlenir (FACT kapsamı gerekçeden çözülür).
-    * overall FAIL ama hedef listesi boş/tanınmıyorsa tekil kontrol alanlarından
-      (fact_check: 'FAIL: ...') hedef türetilir.
+    * Açık FAIL kontrollerinin hedefleri model hedef listesiyle her zaman
+      birleştirilir; eksik/çelişkili bir liste açık kalite hatasını düşürmez.
     * length_check FAIL, deterministik ölçüm (sıkı kelime aralığı + gerçek TTS
       süresi) uzunluğun kesin uygun olduğunu gösteriyorsa yok sayılır.
     """
@@ -959,9 +959,16 @@ def _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi=None):
             taninmayan.append(str(ham))
         hedefler |= eslesen
 
-    if overall != "PASS" and not hedefler:
-        for check in failing:
-            hedefler |= _esle(check)
+    # Model listesi eksik/çelişkili olsa bile açık FAIL kontrolleri kaybolmaz.
+    # Özellikle yalnız sosyal hedef verilen bir yanıt, aynı yanıttaki DUO/TTS/
+    # tekrar hatasını sosyal nonblocking yoluna taşıyamaz.
+    for check in failing:
+        eslesen = _esle(check)
+        if check == "duo_check" and expected_mode in {"SOLO_FEMALE", "SOLO_MALE"}:
+            # SOLO koruması gerçek diyalog ihlalini zaten VOICEOVER_FAIL'e çevirir;
+            # kontrol-hedef birleştirmesi DUO hedefini geri eklememeli.
+            eslesen = {"VOICEOVER_FAIL"}
+        hedefler |= eslesen
 
     # Yalnız length_check yüzünden işaretlenmiş VOICEOVER_FAIL (ve length yok
     # sayıldıysa) düşürülür.
@@ -1086,21 +1093,30 @@ def _qa_hata_turu(exc):
     return "api_error"
 
 
+def _qa_ikinci_hukum_var_mi(value):
+    # Kelime parçaları (DUO_SCRIPT_FAIL) veya düz metindeki "FAIL bulgusu"
+    # yeni hüküm değildir; etiketli ya da bağımsız ikinci PASS/FAIL reddedilir.
+    return re.search(
+        r"(?<!\w)(?:PASS|FAIL)(?=\s*:|\s*(?:$|[;/.!?|]))",
+        value,
+        re.IGNORECASE | re.MULTILINE,
+    ) is not None
+
+
 def _qa_acik_karar_mi(value):
     """Başta tek açık hüküm bulunur ve açıklamada ikinci bağımsız hüküm yok mu?"""
     if not isinstance(value, str):
         return False
     ilk_hukum = re.match(r"^\s*(PASS|FAIL)(?:\s*:|\s*$)", value, re.IGNORECASE)
-    if not ilk_hukum:
+    return bool(ilk_hukum and not _qa_ikinci_hukum_var_mi(value[ilk_hukum.end():]))
+
+
+def _qa_overall_acik_karar_mi(value):
+    """Genel karar da PASS/FAIL, 'PASS: ...' veya 'FAIL - ...' olarak tek hüküm taşır."""
+    if not isinstance(value, str):
         return False
-    # Kelime parçaları (DUO_SCRIPT_FAIL) veya düz metindeki "FAIL bulgusu"
-    # yeni hüküm değildir; etiketli ya da bağımsız ikinci PASS/FAIL reddedilir.
-    ikinci_hukum = re.search(
-        r"(?<!\w)(?:PASS|FAIL)(?=\s*:|\s*(?:$|[;/|]))",
-        value[ilk_hukum.end():],
-        re.IGNORECASE | re.MULTILINE,
-    )
-    return ikinci_hukum is None
+    ilk_hukum = re.match(r"^\W*(PASS|FAIL)(?:\s*:|\s+[-–—]\s+|\s*$)", value, re.IGNORECASE)
+    return bool(ilk_hukum and not _qa_ikinci_hukum_var_mi(value[ilk_hukum.end():]))
 
 
 def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, caption_state, threads_state, sure_saniye, log, duo_plan=None, duo_script=None, ton=None, kullanici_notu=""):
@@ -1138,14 +1154,16 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
     except StructuredOutputValidationError as exc:
         return _qa_dogrulanamadi("schema_error", str(exc), log)
 
-    overall_raw = str(result.get("overall") or result.get("status") or "")
-    if not re.match(r"^\W*(PASS|FAIL)(?=\W|$)", overall_raw, re.IGNORECASE):
-        return _qa_dogrulanamadi("schema_error", "overall alanı açık PASS/FAIL kararı değil", log)
+    # QA_SCHEMA zorunlu `overall` alanını tanımlar; boş overall yerine şema dışı
+    # bir `status` alanını karar saymak fail-open kapısı oluşturur.
+    overall_raw = result.get("overall")
+    if not _qa_overall_acik_karar_mi(overall_raw):
+        return _qa_dogrulanamadi("schema_error", "overall alanı tek açık PASS/FAIL kararı değil", log)
     overall = _qa_overall_coz(result)
     if (duo_plan or duo_script) and _beklenen_gercek_mod(duo_plan, duo_script) == "DUO":
         for check in ("duo_check", "tts_check", "repetition_check"):
             if not _qa_acik_karar_mi(result.get(check)):
-                return _qa_dogrulanamadi("schema_error", f"DUO için {check} açık PASS/FAIL içermiyor", log)
+                return _qa_dogrulanamadi("schema_error", f"DUO için {check} tek açık PASS/FAIL hükmü içermiyor", log)
     failing_checks = [
         check for check in QA_CHECK_TARGETS if _qa_check_fail_mi(result.get(check))
     ]
@@ -1318,7 +1336,9 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
         if isinstance(targets_ham, str):
             targets_ham = re.split(r"[,\s]+", targets_ham)
         targets_ham = {str(x).strip().upper().replace(" ", "_") for x in targets_ham if str(x).strip()} if isinstance(targets_ham, list) else set()
-        overall, supported_targets, failing_checks = _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi)
+        overall, supported_targets, failing_checks = _qa_sonucunu_coz(
+            qa_state, reels_state, sure_saniye, log, ses_dosyasi, expected_mode=expected_mode,
+        )
         qa_state["regeneration_targets"] = list(supported_targets)
 
         if overall == 'PASS' and not supported_targets:

@@ -398,14 +398,21 @@ class QaRegenerationLoopTests(unittest.TestCase):
         self.assertIn("duo_check", result[10]["ignored_qa_checks"])
 
     def test_solo_mode_explicit_dialogue_shaped_failure_is_not_silenced(self):
-        qa_result = {
-            "overall": "FAIL",
-            "regeneration_targets": ["DUO_SCRIPT_FAIL"],
-            "duo_check": "FAIL: metin hâlâ soru-cevap kalıbında",
-        }
-        result = self._run_loop(qa_result, mode="SOLO_FEMALE")
+        for raw_targets, expected in (
+            (["DUO_SCRIPT_FAIL"], {"VOICEOVER_FAIL"}),
+            (["CAPTION_FAIL"], {"VOICEOVER_FAIL", "CAPTION_FAIL"}),
+        ):
+            with self.subTest(raw_targets=raw_targets):
+                qa_result = {
+                    "overall": "FAIL",
+                    "regeneration_targets": raw_targets,
+                    "duo_check": "FAIL: metin hâlâ soru-cevap kalıbında",
+                }
+                result = self._run_loop(qa_result, mode="SOLO_FEMALE")
 
-        self.assertFalse(result[14], "Açık script FAIL'i SOLO modda da render'ı durdurmalı")
+                self.assertFalse(result[14], "Açık script FAIL'i SOLO modda da render'ı durdurmalı")
+                self.assertEqual(expected, set(result[10]["regeneration_targets"]))
+                self.assertNotIn("DUO_SCRIPT_FAIL", result[10]["regeneration_targets"])
 
 
 class FinalQaFailureTests(unittest.TestCase):
@@ -448,6 +455,12 @@ class FinalQaFailureTests(unittest.TestCase):
         state, _model, _logs = self._run_qa(bare_verdicts)
         self.assertEqual("PASS", state["overall"])
         self.assertNotIn("qa_unavailable", state)
+
+        for overall in ("PASS: tüm kontroller geçti", "✅ PASS: tüm kontroller geçti"):
+            with self.subTest(overall=overall):
+                state, _model, _logs = self._run_qa({**_qa_pass(), "overall": overall})
+                self.assertEqual(overall, state["overall"])
+                self.assertNotIn("qa_unavailable", state)
 
     def test_qa_api_error_is_fail_not_pass_and_valid_tts_does_not_complete_qa(self):
         state, model, _logs = self._run_qa(exc=RuntimeError("503 UNAVAILABLE"))
@@ -499,13 +512,25 @@ class FinalQaFailureTests(unittest.TestCase):
                 self.assertNotIn("qa_unavailable", state)
 
     def test_ambiguous_overall_prefix_is_not_a_qa_verdict(self):
-        for value in ("PASSWORD", "FAILSAFE", "belirsiz"):
+        for value in (
+            "PASSWORD", "FAILSAFE", "belirsiz", "PASS/FAIL", "FAIL/PASS",
+            "PASS veya FAIL", "PASS or FAIL", "PASS değil",
+            "PASS: iyi; FAIL: kötü", "PASS. FAIL.",
+        ):
             with self.subTest(value=value):
                 qa = _qa_pass()
                 qa["overall"] = value
                 state, _model, _logs = self._run_qa(qa)
                 self.assertEqual("FAIL", state["overall"])
                 self.assertEqual("schema_error", state["qa_error_type"])
+
+        state, _model, _logs = self._run_qa({**_qa_pass(), "overall": "", "status": "PASS"})
+        self.assertEqual("schema_error", state["qa_error_type"], "boş overall yerine ek status alanı PASS üretmemeli")
+
+        result, _logs = self._run_real_qa_loop({**_qa_pass(), "overall": "PASS/FAIL"})
+        self.assertFalse(result[14], "çelişkili overall gerçek QA döngüsünde PASS'e dönüşmemeli")
+        self.assertEqual("schema_error", result[10]["qa_error_type"])
+        self.assertEqual("unverified", result[10]["qa_status"])
 
     def test_duo_qa_requires_explicit_duo_tts_and_repetition_verdicts(self):
         invalid_values = (None, "", "   ", "belirsiz", "N/A", "PASSWORD", "FAILSAFE", "PASS/FAIL", "PASS veya FAIL")
@@ -543,6 +568,9 @@ class FinalQaFailureTests(unittest.TestCase):
             "PASS: açıklama; FAIL",
             "FAIL: açıklama\nPASS",
             "PASS: açıklama PASS/FAIL",
+            "PASS: ilk hüküm. FAIL.",
+            "FAIL: ilk hüküm. PASS!",
+            "PASS: ilk hüküm. PASS?",
         )
         for check in ("duo_check", "tts_check", "repetition_check"):
             for value in double_verdicts:
@@ -614,6 +642,40 @@ class FinalQaFailureTests(unittest.TestCase):
                     self.assertEqual("PASS", state["overall"])
                     self.assertNotIn("qa_unavailable", state)
                     self.assertEqual("fake-model", model)
+
+    def test_duo_required_fail_cannot_hide_behind_social_regeneration_target(self):
+        cases = (
+            ("duo_check", "DUO_SCRIPT_FAIL"),
+            ("tts_check", "VOICEOVER_FAIL"),
+            ("repetition_check", "VOICEOVER_FAIL"),
+        )
+        for check, blocking_target in cases:
+            with self.subTest(check=check):
+                wav = _make_wav(gecici_ses_yolu())
+                qa = _qa_pass()
+                qa[check] = "FAIL: açık DUO/ses kalite sorunu"
+                qa["regeneration_targets"] = ["CAPTION_FAIL"]
+                router = _FakeRouter(qa)
+                try:
+                    with patch("core.pipeline.agentic_icerik_uretimi", return_value=_agentic_result(wav)) as agentic, \
+                         patch("core.pipeline._threads_calistir", return_value=({"threads_aciklamasi": "t"}, "m-threads")), \
+                         patch("core.pipeline._caption_calistir", return_value=({"reels_aciklamasi": "yeni", "reels_hashtagleri": ["#a"]}, "m-caption")) as caption:
+                        result = _qa_regeneration_loop(
+                            router, {}, {}, {}, {}, {}, {}, {}, {},
+                            30, "dengeli", "Autonoe", lambda *_: None,
+                        )
+                    self.assertFalse(result[14], "sosyal hedef/nonblocking açık DUO kalite hatasını PASS yapamaz")
+                    self.assertEqual("FAIL", result[10]["overall"])
+                    self.assertEqual("PASS", result[10]["overall_model"])
+                    self.assertEqual({blocking_target, "CAPTION_FAIL"}, set(result[10]["regeneration_targets"]))
+                    self.assertNotIn("nonblocking_targets", result[10])
+                    self.assertEqual(1, result[11], "blocking DUO/ses hedefi sosyal ek turuna dönüşmemeli")
+                    self.assertEqual(2, router.calls, "ilk hata + tek sınırlı yenileme sonrası QA")
+                    self.assertEqual(2, agentic.call_count, "açık DUO/ses hatası gerçek yenileme zincirine girmeli")
+                    self.assertEqual(1, caption.call_count)
+                finally:
+                    if os.path.exists(wav):
+                        os.remove(wav)
 
     def test_qa_parse_failure_with_valid_tts_does_not_trigger_unbounded_regeneration(self):
         result, _logs = self._run_real_qa_loop("bozuk-json")
