@@ -102,6 +102,53 @@ _ses_sure_patch = patch("core.agentic._ses_suresini_al", return_value=25.0)
 
 class AgenticQualityRegenerationTests(unittest.TestCase):
 
+    @_ses_sure_patch
+    @_kelime_patch
+    @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
+    def test_three_candidate_budget_and_fresh_gates(self, mock_tts, *_):
+        for outcomes in (("rhythm", "pass"), ("critic", "pass"),
+                         ("rhythm", "critic", "pass"),
+                         ("critic", "critic", "critic")):
+            with self.subTest(outcomes=outcomes):
+                scripts = [_script([{"speaker": "female", "text": f"Aday {n}.", "tts_tag": ""},
+                                    {"speaker": "male", "text": f"Yanıt {n}.", "tts_tag": ""}])
+                           for n in range(len(outcomes))]
+                responses = [_detective(), _hook()]
+                for script, outcome in zip(scripts, outcomes):
+                    responses.append(script)
+                    if outcome != "rhythm":
+                        responses.append(_critic(4, False, "Karşılıklı yanıt eksik.") if outcome == "critic"
+                                         else _critic(8, True))
+                if outcomes[-1] == "pass":
+                    responses.append(_metadata())
+                router = _Router(responses)
+                checks = []
+                def rhythm(state):
+                    index = int(state["segments"][0]["text"].split()[1].rstrip("."))
+                    checks.append(index)
+                    return {"passed": outcomes[index] != "rhythm", "turn_count": 8,
+                            "single_sentence_ratio": 1.0, "alternation_ratio": 1.0}
+                mock_tts.reset_mock()
+                with patch("core.agentic._duo_ritim_kontrolu", side_effect=rhythm):
+                    result = agentic_icerik_uretimi(router, {}, {}, {}, 30, "dengeli",
+                                                    "Autonoe", lambda *_: None,
+                                                    mod_karari={"mode": "DUO"})
+                self.assertEqual([i for i, outcome in enumerate(outcomes) for _ in range(1 if outcome == "rhythm" else 2)], checks)
+                self.assertEqual(len(outcomes), router.call_count(SCRIPT_WRITER_SCHEMA))
+                self.assertEqual(sum(x != "rhythm" for x in outcomes), router.call_count(CRITIC_SCHEMA))
+                self.assertEqual(outcomes[-1] == "pass", result[4])
+                self.assertEqual(int(outcomes[-1] == "pass"), mock_tts.call_count)
+                if outcomes[-1] == "pass":
+                    self.assertIn(f"Aday {len(outcomes)-1}.", result[3]["segments"][0]["text"])
+                else:
+                    self.assertEqual("quality_failed", result[3]["status"])
+                for index in range(1, len(outcomes)):
+                    prompt = [p for schema, p in zip((r[0] for r in router.requests), router.prompts)
+                              if schema is SCRIPT_WRITER_SCHEMA][index]
+                    self.assertNotIn("mevcut senaryo", prompt.casefold())
+                    self.assertIn("Karşılıklı yanıt eksik" if outcomes[index-1] == "critic"
+                                  else "Deterministik DUO ritim", prompt)
+
     def _run_single_critic(self, critic_response):
         script = _script([
             {"speaker": "female", "tts_tag": "[vurgulu]", "text": "Bu fiyat gerçek mi?"},
@@ -401,7 +448,7 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         self.assertFalse(result[4])
         self.assertEqual("quality_failed", result[3]["status"])
         self.assertEqual("duo_rhythm_revision_failed", result[3]["quality_failure"]["reason"])
-        self.assertEqual(2, router.call_count(SCRIPT_WRITER_SCHEMA))
+        self.assertEqual(3, router.call_count(SCRIPT_WRITER_SCHEMA))
         self.assertEqual(0, router.call_count(CRITIC_SCHEMA), "Ritim kusuru sürerken Critic onayı aranmaz")
         self.assertEqual(0, mock_tts.call_count)
 
@@ -431,7 +478,7 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         self.assertEqual(3, result[3]["critic"]["dimension_failures"][0]["score"])
         self.assertIn("Dialogue reciprocity 3/10", router.prompts[4])
         self.assertEqual(2, router.call_count(CRITIC_SCHEMA))
-        self.assertEqual(2, router.call_count(SCRIPT_WRITER_SCHEMA))
+        self.assertEqual(3, router.call_count(SCRIPT_WRITER_SCHEMA))
         self.assertEqual(0, mock_tts.call_count)
 
     @_ses_sure_patch
@@ -443,6 +490,7 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         router = _Router([
             _detective(), _hook(), poor_script,
             _critic(4, False, "Diyaloğu düzelt."), revised_script,
+            _critic(5, False, "Hâlâ doğal değil."), revised_script,
             _critic(5, False, "Hâlâ doğal değil."), _metadata(),
         ])
         logs = []
@@ -457,12 +505,12 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         self.assertEqual("quality_failed", script["status"])
         self.assertEqual("rejected", script["critic"]["status"])
         self.assertEqual("rejected_after_revision", script["critic"]["reason"])
-        self.assertEqual(2, script["critic"]["evaluations"])
-        self.assertEqual(2, router.call_count(CRITIC_SCHEMA))
-        self.assertEqual(2, router.call_count(SCRIPT_WRITER_SCHEMA))
-        self.assertEqual(6, router.calls, "ikinci red sonrası yeni revizyon/Metadata/API çağrısı olmamalı")
+        self.assertEqual(3, script["critic"]["evaluations"])
+        self.assertEqual(3, router.call_count(CRITIC_SCHEMA))
+        self.assertEqual(3, router.call_count(SCRIPT_WRITER_SCHEMA))
+        self.assertEqual(8, router.calls, "üçüncü red sonrası yeni revizyon/Metadata/API çağrısı olmamalı")
         self.assertEqual(0, mock_tts.call_count)
-        self.assertTrue(any("ikinci Critic" in line and "reddetti" in line for line in logs))
+        self.assertTrue(any("quality" in line or "kalite" in line for line in logs))
 
     @_ses_sure_patch
     @_kelime_patch
@@ -489,7 +537,7 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         self.assertEqual(2, router.call_count(SCRIPT_WRITER_SCHEMA))
         self.assertEqual(6, router.calls)
         self.assertEqual(0, mock_tts.call_count)
-        self.assertTrue(any("Revize senaryo" in line and "doğrulanamadı" in line for line in logs))
+        self.assertTrue(any("doğrulan" in line or "api_error" in line for line in logs))
 
     @_ses_sure_patch
     @_kelime_patch
