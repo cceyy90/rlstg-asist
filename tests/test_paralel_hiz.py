@@ -97,7 +97,15 @@ class _CountingRouter:
                      "yorum_tetikleyici_soru": "Siz alır mıydınız?"}
         elif "score" in props:
             name = "critic"
-            value = {"score": 9, "approved": True, "feedback": ""}
+            value = {
+                "score": 9,
+                "dimensions": {
+                    name: {"score": 8, "reason": "boyut yeterli."}
+                    for name in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
+                },
+                "approved": True,
+                "feedback": "",
+            }
         else:
             name = "metadata"
             value = {"reels_baslik": "T", "reels_aciklama": "açıklama", "reels_hashtag": ["#oto"]}
@@ -137,9 +145,9 @@ class AgenticReuseTests(unittest.TestCase):
         self.assertEqual(sorted(router.schemas), ["critic", "metadata", "script"])
         script_prompt = next(p for p in router.prompts if "Sohbet Yazarı" in p)
         self.assertIn("fazla resmi", script_prompt)
-        critic_prompt = next(p for p in router.prompts if "trol, şüpheci" in p)
+        critic_prompt = next(p for p in router.prompts if "Beş boyutu birbirinden BAĞIMSIZ" in p)
         self.assertIn("fazla resmi", critic_prompt)
-        self.assertIn("GERİ ALDIRMAMALI", critic_prompt)
+        self.assertIn("Düzeltmeyi geri alma", critic_prompt)
 
     @_kelime
     @_sure

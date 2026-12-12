@@ -7,7 +7,7 @@ bu haritadaki tek voice'a iner.
 from typing import Dict, List
 
 from core.config import SES_HIZ_CARPANI
-from core.tts_delivery import segment_konusma, teslimat_blogu
+from core.tts_delivery import dusunce_bloklarini_birlestir, segment_konusma, teslimat_blogu
 
 # Karakter kimliği → Gemini prebuilt voice (tek gerçek kaynak).
 CHARACTER_VOICES = {
@@ -25,9 +25,11 @@ def voice_for_character(character: str) -> str:
 
 
 def _duo_transcript(segments: List[Dict[str, str]]) -> str:
-    """Konuşmacı etiketli, yönergesiz transkript. `[vurgulu]` gibi etiketler okunmaz."""
+    """Konuşmacı etiketli, yönergesiz transkript. Aynı sesin kesintisiz sözünü
+    tek satırda tutar; `[vurgulu]` gibi etiketler okunmaz.
+    """
     lines = []
-    for segment in segments or []:
+    for segment in dusunce_bloklarini_birlestir(segments):
         if not isinstance(segment, dict):
             continue
         text, _stil = segment_konusma(segment)
@@ -40,7 +42,13 @@ def _duo_transcript(segments: List[Dict[str, str]]) -> str:
 
 def duo_ses_uret(router, segments, output_path, log_ekle, hiz_carpani=SES_HIZ_CARPANI):
     """Tek Gemini multi-speaker çağrısıyla DUO WAV üretir; tek sesli fallback YOK."""
-    valid = [s for s in (segments or []) if isinstance(s, dict) and str(s.get("text", "")).strip() and str(s.get("speaker", "")).strip().lower() in ("female", "male")]
+    valid = [
+        s for s in (segments or [])
+        if isinstance(s, dict)
+        and str(s.get("text", "")).strip()
+        and str(s.get("speaker", "")).strip().lower() in ("female", "male")
+    ]
+    valid = dusunce_bloklarini_birlestir(valid)
     if not valid:
         return False, None
 

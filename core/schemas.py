@@ -93,7 +93,22 @@ CAPTION_SCHEMA = {"type": "object", "properties": {"reels_aciklamasi": {"type": 
 THREADS_SCHEMA = {"type": "object", "properties": {"threads_aciklamasi": {"type": "string", "description": "Max 500 karakter. Soru cümlesi ve hashtag yok."}}, "required": ["threads_aciklamasi"]}
 QA_SCHEMA = {
     "type": "object",
-    "properties": {"fact_check": {"type": "string"}, "model_check": {"type": "string"}, "video_check": {"type": "string"}, "current_data_check": {"type": "string"}, "cover_check": {"type": "string"}, "hook_check": {"type": "string"}, "visual_match_check": {"type": "string"}, "repetition_check": {"type": "string"}, "tts_check": {"type": "string"}, "length_check": {"type": "string"}, "caption_check": {"type": "string"}, "hashtag_check": {"type": "string"}, "threads_check": {"type": "string"}, "brand_check": {"type": "string"}, "tone_check": {"type": "string"}, "viral_priority_check": {"type": "string"}, "duo_check": {"type": "string"}, "overall": {"type": "string"}, "regeneration_targets": {"type": "array", "items": {"type": "string"}}},
+    "properties": {
+        "fact_check": {"type": "string"}, "model_check": {"type": "string"}, "video_check": {"type": "string"},
+        "current_data_check": {"type": "string"}, "cover_check": {"type": "string"},
+        "hook_check": {"type": "string", "description": "DUO'da Fact Lock destekli somut vaat ve cevabın hemen tüketilmemesi; SOLO'da mevcut genel hook ölçütü."},
+        "curiosity_arc_check": {"type": "string", "description": "DUO-only: açılış vaadi orta bölümde aşamalı gelişiyor mu; SOLO'da uygulanmaz ve kararı etkilemez."},
+        "payoff_check": {"type": "string", "description": "DUO-only: final açılış vaadini karşılıyor mu; SOLO'da uygulanmaz ve kararı etkilemez."},
+        "visual_match_check": {"type": "string"},
+        "repetition_check": {"type": "string", "description": "Çıktı katmanlarında gereksiz tekrarı değerlendir; DUO'da callback'i yanlışlıkla tekrar sayma, SOLO'da mevcut ölçütü koru."},
+        "tts_check": {"type": "string", "description": "DUO'da temiz TTS transkriptinde söz alma ritmi ve aynı-speaker düşünce bloklarını değerlendir; SOLO'da mevcut genel TTS/doğallık ölçütünü uygula."},
+        "length_check": {"type": "string"}, "caption_check": {"type": "string"}, "hashtag_check": {"type": "string"},
+        "threads_check": {"type": "string"}, "brand_check": {"type": "string"}, "tone_check": {"type": "string"},
+        "viral_priority_check": {"type": "string"},
+        "duo_check": {"type": "string", "description": "DUO'da anlamlı/bağımlı cevapları bağımsız monologlardan ayır; SOLO'da yalnız gerçek tek-speaker ihlalini değerlendir."},
+        "overall": {"type": "string"},
+        "regeneration_targets": {"type": "array", "items": {"type": "string"}}
+    },
     "required": ["tone_check", "viral_priority_check", "overall", "regeneration_targets"],
 }
 
@@ -143,6 +158,7 @@ SCRIPT_WRITER_SCHEMA = {
     "properties": {
         "segments": {
             "type": "array",
+            "description": "DUO modunda her segment aynı konuşmacının kesintisiz söz aldığı tek düşünce bloğudur; yalnız anlamlı söz değişiminde yeni segment aç. SOLO modunda bu DUO kuralını uygulama; mevcut tek-anlatıcı talimatını izle.",
             "items": {
                 "type": "object",
                 "properties": {
@@ -158,14 +174,50 @@ SCRIPT_WRITER_SCHEMA = {
     "required": ["segments", "yorum_tetikleyici_soru"]
 }
 
-CRITIC_SCHEMA = {
+CRITIC_SCALAR_SCHEMA = {
     "type": "object",
     "properties": {
         "score": {"type": "integer", "minimum": 1, "maximum": 10},
         "approved": {"type": "boolean"},
-        "feedback": {"type": "string", "description": "Onaylanmadıysa yazar ajana verilecek tek ve net revize talimatı."}
+        "feedback": {"type": "string", "description": "Onaylanmadıysa yazar ajana verilecek tek ve net revize talimatı."},
     },
-    "required": ["score", "approved", "feedback"]
+    "required": ["score", "approved", "feedback"],
+}
+
+CRITIC_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "score": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Boyut puanlarından bağımsız genel senaryo puanı."},
+        "dimensions": {
+            "type": "object",
+            "properties": {
+                "hook": {
+                    "type": "object", "properties": {"score": {"type": "integer", "minimum": 1, "maximum": 10}, "reason": {"type": "string", "minLength": 1}},
+                    "required": ["score", "reason"],
+                },
+                "curiosity_arc": {
+                    "type": "object", "properties": {"score": {"type": "integer", "minimum": 1, "maximum": 10}, "reason": {"type": "string", "minLength": 1}},
+                    "required": ["score", "reason"],
+                },
+                "dialogue_reciprocity": {
+                    "type": "object", "properties": {"score": {"type": "integer", "minimum": 1, "maximum": 10}, "reason": {"type": "string", "minLength": 1}},
+                    "required": ["score", "reason"],
+                },
+                "rhythm": {
+                    "type": "object", "properties": {"score": {"type": "integer", "minimum": 1, "maximum": 10}, "reason": {"type": "string", "minLength": 1}},
+                    "required": ["score", "reason"],
+                },
+                "payoff": {
+                    "type": "object", "properties": {"score": {"type": "integer", "minimum": 1, "maximum": 10}, "reason": {"type": "string", "minLength": 1}},
+                    "required": ["score", "reason"],
+                },
+            },
+            "required": ["hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff"],
+        },
+        "approved": {"type": "boolean", "description": "Yalnızca genel puan >= 7 VE mod için gerekli her kalite boyutu >= 6 ise true."},
+        "feedback": {"type": "string", "description": "Red durumunda başarısız boyutu ve Writer'ın uygulayacağı kısa düzeltmeyi söyle."}
+    },
+    "required": ["score", "dimensions", "approved", "feedback"]
 }
 
 METADATA_GEN_SCHEMA = {
