@@ -532,6 +532,52 @@ class FinalQaFailureTests(unittest.TestCase):
                     self.assertIn(check, state["reason"])
                     self.assertEqual("qa-schema-error", model)
 
+    def test_duo_qa_rejects_second_independent_verdict_in_required_check(self):
+        double_verdicts = (
+            "PASS: diyalog doğal. FAIL: son replik tekrarlı.",
+            "FAIL: mekanik ritim. PASS: kapanış doğal.",
+            "PASS: ilk hüküm\nFAIL: ikinci hüküm",
+            "FAIL: ilk hüküm; PASS: ikinci hüküm",
+            "PASS: ilk hüküm. PASS: aynı hükmün tekrarı",
+            "FAIL: ilk hüküm. FAIL: aynı hükmün tekrarı",
+            "PASS: açıklama; FAIL",
+            "FAIL: açıklama\nPASS",
+            "PASS: açıklama PASS/FAIL",
+        )
+        for check in ("duo_check", "tts_check", "repetition_check"):
+            for value in double_verdicts:
+                with self.subTest(check=check, value=value):
+                    qa = _qa_pass()
+                    qa[check] = value
+                    state, model, _logs = self._run_qa(qa)
+                    self.assertEqual("FAIL", state["overall"])
+                    self.assertEqual("schema_error", state["qa_error_type"])
+                    self.assertEqual("unverified", state["qa_status"])
+                    self.assertTrue(state["qa_unavailable"])
+                    self.assertIn(check, state["reason"])
+                    self.assertEqual("qa-schema-error", model)
+
+    def test_duo_qa_accepts_single_verdict_with_natural_explanation(self):
+        examples = (
+            ("PASS", "PASS"),
+            ("PASS: karşılıklı ve doğal diyalog", "PASS"),
+            ("pass: küçük harf hüküm ve açıklama", "PASS"),
+            ("PASS: Önceki FAIL bulgusu giderildi; DUO_SCRIPT_FAIL hedefi yok.", "PASS"),
+            ("FAIL", "FAIL"),
+            ("FAIL: iki bağımsız monolog", "FAIL"),
+            ("fail: tekrar var; önceki PASS artık geçerli değil", "FAIL"),
+        )
+        for check in ("duo_check", "tts_check", "repetition_check"):
+            for value, overall in examples:
+                with self.subTest(check=check, value=value):
+                    qa = _qa_pass()
+                    qa[check] = value
+                    qa["overall"] = overall
+                    state, model, _logs = self._run_qa(qa)
+                    self.assertEqual(overall, state["overall"])
+                    self.assertNotIn("qa_unavailable", state)
+                    self.assertEqual("fake-model", model)
+
     def test_duo_missing_required_check_stops_real_qa_loop_without_regen(self):
         for check in ("duo_check", "tts_check", "repetition_check"):
             with self.subTest(check=check):
@@ -553,12 +599,17 @@ class FinalQaFailureTests(unittest.TestCase):
             "regeneration_targets": [],
         }
         variants = (
-            {},
-            {"duo_check": "belirsiz", "tts_check": "belirsiz", "repetition_check": "belirsiz"},
+            ("missing", {}),
+            ("ambiguous", {"duo_check": "belirsiz", "tts_check": "belirsiz", "repetition_check": "belirsiz"}),
+            ("duo_only_guard", {
+                "duo_check": "PASS: serbest metin FAIL: SOLO'da ayrıca ayrıştırılmaz",
+                "tts_check": "PASS: serbest metin FAIL: SOLO'da ayrıca ayrıştırılmaz",
+                "repetition_check": "PASS: serbest metin FAIL: SOLO'da ayrıca ayrıştırılmaz",
+            }),
         )
         for mode in ("SOLO_FEMALE", "SOLO_MALE"):
-            for extra in variants:
-                with self.subTest(mode=mode, fields="ambiguous" if extra else "missing"):
+            for kind, extra in variants:
+                with self.subTest(mode=mode, fields=kind):
                     state, model, _logs = self._run_qa({**base, **extra}, mode=mode)
                     self.assertEqual("PASS", state["overall"])
                     self.assertNotIn("qa_unavailable", state)

@@ -1087,8 +1087,20 @@ def _qa_hata_turu(exc):
 
 
 def _qa_acik_karar_mi(value):
-    """Kontrol alanı prompt sözleşmesindeki açık PASS/FAIL hükmünü taşıyor mu?"""
-    return isinstance(value, str) and bool(re.match(r"^\s*(PASS|FAIL)(?:\s*:|\s*$)", value, re.IGNORECASE))
+    """Başta tek açık hüküm bulunur ve açıklamada ikinci bağımsız hüküm yok mu?"""
+    if not isinstance(value, str):
+        return False
+    ilk_hukum = re.match(r"^\s*(PASS|FAIL)(?:\s*:|\s*$)", value, re.IGNORECASE)
+    if not ilk_hukum:
+        return False
+    # Kelime parçaları (DUO_SCRIPT_FAIL) veya düz metindeki "FAIL bulgusu"
+    # yeni hüküm değildir; etiketli ya da bağımsız ikinci PASS/FAIL reddedilir.
+    ikinci_hukum = re.search(
+        r"(?<!\w)(?:PASS|FAIL)(?=\s*:|\s*(?:$|[;/|]))",
+        value[ilk_hukum.end():],
+        re.IGNORECASE | re.MULTILINE,
+    )
+    return ikinci_hukum is None
 
 
 def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, caption_state, threads_state, sure_saniye, log, duo_plan=None, duo_script=None, ton=None, kullanici_notu=""):

@@ -87,7 +87,8 @@ qa_result, qa_pass, content_tone, pipeline_state{...}, input_media?, output_medi
   - Hiç hedef çıkarılamazsa bu açıkça loglanır ve render durdurulur (sessiz FAIL yok).
   - API/boş/parse/şema hatası `qa_error_type` ile `overall=FAIL` + `qa_unavailable=True`
     döner. DUO yanıtında `duo_check`, `tts_check` ve `repetition_check` alanlarının
-    her biri açık PASS/FAIL kararı taşımak zorundadır; eksik/boş/belirsiz alan
+    her biri başında tek açık PASS/FAIL kararı taşımak ve devamında ikinci bağımsız
+    PASS/FAIL hükmü içermemek zorundadır; eksik/boş/belirsiz/çok hükümlü alan
     `schema_error` + `unverified` olur. `overall=PASS` bu eksikliği ya da açık FAIL
     kontrollerini/hedeflerini geçersiz kılmaz. SOLO için bu üçlü koşulu uygulanmaz.
   - **SOLO mod koruması:** `SOLO_FEMALE/SOLO_MALE` için yalnız mod-uyumsuz
