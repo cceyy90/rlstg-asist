@@ -11,6 +11,7 @@ os.environ.setdefault("GEMINI_API_KEY", "test-only-not-a-real-key")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from telegram.telegram_pipeline_worker import (
+    _duo_quality_lines,
     _final_report,
     _pipeline_result_document,
     _qa_final_label,
@@ -63,6 +64,42 @@ class PipelineResultDiagnosticsTests(unittest.TestCase):
         }
         self.assertIn("rejected_after_revision", _final_report({}, [], [], critic_failed, "dengeli"))
         self.assertIn("rejected_after_revision", _text_final_report({}, [], [], critic_failed, "dengeli", {}))
+
+    def test_duo_candidate_diagnostics_are_in_json_and_readable_final_report(self):
+        duo_script = {
+            "status": "quality_failed",
+            "contract": {"mode": "DUO"},
+            "candidate_diagnostics": [{
+                "candidate_number": 3,
+                "writer_result": "received",
+                "revision_feedback": "Önceki eleştiriyi düzelt.",
+                "rhythm_check": {"passed": True, "turn_count": 8,
+                                 "single_sentence_ratio": 0.5, "alternation_ratio": 0.4},
+                "critic_called": True,
+                "critic": {
+                    "status": "rejected", "reason": "critical_dimension_failed", "score": 6,
+                    "dimensions": {"payoff": {"score": 3, "reason": "Final vaat karşılanmadı."}},
+                    "dimension_failures": [{"dimension": "payoff", "score": 3,
+                                             "reason": "Final vaat karşılanmadı."}],
+                    "feedback": "Final vaadi doğrulanmış içerikle tamamla.",
+                },
+                "decision": "rejected", "rejection_reason": "rejected_after_revision",
+            }],
+            "critic": {"status": "rejected", "reason": "rejected_after_revision", "score": 6,
+                       "feedback": "Final vaadi doğrulanmış içerikle tamamla."},
+            "quality_failure": {"reason": "rejected_after_revision", "target": "DUO_SCRIPT_FAIL"},
+        }
+        result = {"duo_script": duo_script, "pipeline_state": {"duo_script": duo_script}}
+        document = _pipeline_result_document("video.mp4", "teknik", result=result)
+        self.assertEqual(3, document["duo_quality_diagnostics"]["candidates"][0]["candidate_number"])
+        self.assertEqual("rejected_after_revision", document["duo_quality_diagnostics"]["final_critic"]["reason"])
+        self.assertIn("rejected_after_revision", _final_report({}, [], [], result, "dengeli"))
+        self.assertIn("Final vaat karşılanmadı", "\n".join(_duo_quality_lines(result)))
+        solo_document = _pipeline_result_document(
+            "video.mp4", "teknik",
+            result={"duo_script": {"contract": {"mode": "SOLO_FEMALE"}, "critic": {"score": 4}}},
+        )
+        self.assertNotIn("duo_quality_diagnostics", solo_document)
 
     def test_failure_document_keeps_useful_context_and_status(self):
         result = {

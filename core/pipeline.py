@@ -1388,6 +1388,9 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                 "critic_evaluations": critic_state.get("evaluations", 0) if isinstance(critic_state, dict) else 0,
                 "reason": f"critic_{critic_reason}"[:200],
             }
+            if expected_mode == "DUO":
+                qa_state["critic_detail"] = dict(critic_state) if isinstance(critic_state, dict) else {}
+                qa_state["candidate_diagnostics"] = duo_script.get("candidate_diagnostics", []) if isinstance(duo_script, dict) else []
             log(
                 f"❌ Critic kalite kontrolü tamamlanmadı/onay vermedi ({critic_status}:{critic_reason}); "
                 "geçerli TTS bulunsa bile üretim PASS sayılmıyor."

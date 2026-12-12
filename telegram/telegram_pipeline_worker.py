@@ -121,6 +121,16 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
         "warnings": [_scrub(x) for x in (warnings or [])],
         "errors": [_scrub(x) for x in (errors or [])],
     }
+    duo_script = result.get("duo_script") if isinstance(result.get("duo_script"), dict) else {}
+    if not duo_script and isinstance(pipeline_state.get("duo_script"), dict):
+        duo_script = pipeline_state["duo_script"]
+    duo_mode = str((duo_script.get("contract") or {}).get("mode") or (result.get("duo_plan") or {}).get("mode") or "").upper() == "DUO"
+    if duo_mode and (duo_script.get("candidate_diagnostics") or duo_script.get("critic") or duo_script.get("quality_failure")):
+        document["duo_quality_diagnostics"] = {
+            "candidates": duo_script.get("candidate_diagnostics", []),
+            "final_critic": duo_script.get("critic", {}),
+            "quality_failure": duo_script.get("quality_failure", {}),
+        }
     if source == "text":
         document.update({
             "caption": caption if caption is not None else result.get("reels_aciklamasi", ""),
@@ -376,6 +386,68 @@ def _caption_mesaji(description, hashtags):
     return govde
 
 
+def _duo_quality_lines(result):
+    """DUO'nun aday bazlı, içerik metnini taşımayan kalite teşhisini raporla."""
+    result = result if isinstance(result, dict) else {}
+    script = result.get("duo_script") if isinstance(result.get("duo_script"), dict) else {}
+    state = result.get("pipeline_state") if isinstance(result.get("pipeline_state"), dict) else {}
+    if not script and isinstance(state.get("duo_script"), dict):
+        script = state["duo_script"]
+    candidates = script.get("candidate_diagnostics") or []
+    if not candidates:
+        return []
+    lines = ["🎭 DUO ADAY TEŞHİSİ"]
+    for candidate in candidates[:3]:
+        if not isinstance(candidate, dict):
+            continue
+        number = candidate.get("candidate_number", "?")
+        writer_result = candidate.get("writer_result", "unknown")
+        rhythm = candidate.get("rhythm_check")
+        if isinstance(rhythm, dict):
+            rhythm_label = "PASS" if rhythm.get("passed") else "FAIL"
+            rhythm_summary = (
+                f"ritim {rhythm_label} (blok={rhythm.get('turn_count', '?')}, "
+                f"tek-cümle={rhythm.get('single_sentence_ratio', '?')}, "
+                f"geçiş={rhythm.get('alternation_ratio', '?')})"
+            )
+        else:
+            rhythm_summary = "ritim ölçülmedi"
+        critic = candidate.get("critic") if isinstance(candidate.get("critic"), dict) else {}
+        if candidate.get("critic_called"):
+            critic_summary = (
+                f"Critic {critic.get('status', 'unknown')} score={critic.get('score', '?')} "
+                f"reason={critic.get('reason', '')}"
+            )
+        else:
+            critic_summary = f"Critic çağrılmadı: {candidate.get('critic_not_called_reason') or 'belirtilmedi'}"
+        lines.append(
+            f"• Aday {number}: Writer={writer_result}; {rhythm_summary}; {critic_summary}; "
+            f"karar={candidate.get('decision', 'unknown')} ({candidate.get('rejection_reason') or '—'})"
+        )
+        dimensions = critic.get("dimensions") if isinstance(critic.get("dimensions"), dict) else {}
+        for name, detail in dimensions.items():
+            if isinstance(detail, dict):
+                lines.append(
+                    f"  - {name}: {detail.get('score', '?')}/10 — "
+                    f"{_scrub(detail.get('reason', ''))[:180]}"
+                )
+        feedback = critic.get("feedback") or candidate.get("revision_feedback")
+        if feedback:
+            lines.append(f"  - Geri bildirim: {_scrub(feedback)[:240]}")
+    final_critic = script.get("critic") if isinstance(script.get("critic"), dict) else {}
+    failure = script.get("quality_failure") if isinstance(script.get("quality_failure"), dict) else {}
+    if failure:
+        lines.append(f"• Nihai red: {failure.get('reason') or 'quality_gate_failed'}")
+    if final_critic:
+        lines.append(
+            f"• Nihai Critic: {final_critic.get('status', 'unknown')} "
+            f"score={final_critic.get('score', '?')} reason={final_critic.get('reason', '')}"
+        )
+        if final_critic.get("feedback"):
+            lines.append(f"  - Geri bildirim: {_scrub(final_critic['feedback'])[:240]}")
+    return lines
+
+
 def _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=""):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
@@ -424,6 +496,9 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     qa_lines = _qa_issue_lines(result.get("qa_result"))
     if qa_lines:
         lines += ["", "🔍 QA BULGULARI"] + qa_lines
+    duo_lines = _duo_quality_lines(result)
+    if duo_lines:
+        lines += ["", *duo_lines]
     if warnings:
         lines += ["", "⚠️ UYARILAR"] + [f"• {x}" for x in warnings[:8]]
     if errors:
@@ -514,6 +589,9 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
     qa_lines = _qa_issue_lines(result.get("qa_result"))
     if qa_lines:
         lines += ["", "🔍 QA BULGULARI"] + qa_lines
+    duo_lines = _duo_quality_lines(result)
+    if duo_lines:
+        lines += ["", *duo_lines]
     if warnings:
         lines += ["", "⚠️ UYARILAR"] + [f"• {item}" for item in warnings[:6]]
     if errors:

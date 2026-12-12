@@ -177,6 +177,9 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         self.assertEqual("unverified", script["critic"]["status"])
         self.assertEqual(expected_reason, script["critic"]["reason"])
         self.assertNotIn("approved", script["critic"])
+        candidate = script["candidate_diagnostics"][0]
+        self.assertTrue(candidate["critic_called"])
+        self.assertEqual(expected_reason, candidate["critic"]["reason"])
         self.assertEqual(1, router.call_count(CRITIC_SCHEMA))
         self.assertEqual(1, router.call_count(SCRIPT_WRITER_SCHEMA))
         self.assertEqual(4, router.calls, "doğrulanamayan Critic revizyon veya Metadata çağrısı başlatmamalı")
@@ -278,6 +281,8 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         self.assertTrue(_critic_onayladi_mi(_critic(8, True)))
         self.assertEqual("ready", script["status"])
         self.assertEqual("approved", script["critic"]["status"])
+        self.assertEqual("accepted", script["candidate_diagnostics"][0]["decision"])
+        self.assertTrue(script["candidate_diagnostics"][0]["critic_called"])
         self.assertEqual(1, router.call_count(CRITIC_SCHEMA))
         self.assertEqual(1, router.call_count(SCRIPT_WRITER_SCHEMA))
         self.assertFalse(any("Revize başlatılıyor" in line for line in logs))
@@ -672,6 +677,102 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         self.assertEqual("ready", script["status"])
         speakers = {seg.get("speaker") for seg in script["segments"]}
         self.assertEqual({"female"}, speakers)
+
+    @_ses_sure_patch
+    @_kelime_patch
+    def test_all_three_rejected_candidates_keep_full_diagnostics_and_final_rejection(self, mock_kelime, mock_ses):
+        scripts = [
+            _script([{"speaker": "female", "text": f"Özel aday metni {i}.", "tts_tag": ""},
+                     {"speaker": "male", "text": "Bu doğrulanmış yanıttır.", "tts_tag": ""}])
+            for i in range(1, 4)
+        ]
+        critics = [
+            _critic(4 + i, False, f"Aday {i} için hedefli geri bildirim.",
+                    {"payoff": {"score": 3, "reason": f"Aday {i} final vaadini karşılamıyor."}})
+            for i in range(3)
+        ]
+        router = _Router([_detective(), _hook(), *critics])
+        writer_outputs = iter(scripts)
+        logs = []
+        with patch("core.agentic._script_writer_calistir", side_effect=lambda *a, **k: (next(writer_outputs), "writer")), \
+             patch("core.agentic._duo_ritim_kontrolu", return_value={
+                 "passed": True, "turn_count": 8, "total_words": 80,
+                 "single_sentence_ratio": 0.5, "alternation_ratio": 0.4,
+             }):
+            result = agentic_icerik_uretimi(
+                router, {}, {}, {}, 30, "dengeli", "Autonoe", logs.append,
+                mod_karari={"mode": "DUO"},
+            )
+
+        script = result[3]
+        candidates = script["candidate_diagnostics"]
+        self.assertEqual("quality_failed", script["status"])
+        self.assertEqual(3, len(candidates))
+        self.assertEqual([1, 2, 3], [item["candidate_number"] for item in candidates])
+        self.assertEqual(["received"] * 3, [item["writer_result"] for item in candidates])
+        self.assertEqual(["rejected"] * 3, [item["decision"] for item in candidates])
+        self.assertTrue(all(item["rhythm_check"]["passed"] for item in candidates))
+        self.assertTrue(all(item["critic_called"] for item in candidates))
+        self.assertEqual("", candidates[0]["revision_feedback"])
+        self.assertEqual(candidates[0]["critic"]["feedback"], candidates[1]["revision_feedback"])
+        self.assertEqual(candidates[1]["critic"]["feedback"], candidates[2]["revision_feedback"])
+        self.assertEqual(6, script["critic"]["score"])
+        self.assertEqual("rejected_after_revision", script["critic"]["reason"])
+        self.assertEqual("Aday 2 final vaadini karşılamıyor.", script["critic"]["dimensions"]["payoff"]["reason"])
+        self.assertIn("Aday 2 final vaadini karşılamıyor.", script["critic"]["feedback"])
+        self.assertTrue(all("Özel aday metni" not in line for line in logs), "loglara script metni sızmamalı")
+        self.assertTrue(any('"candidate_number": 3' in line for line in logs))
+
+    @_ses_sure_patch
+    @_kelime_patch
+    def test_writer_api_error_and_empty_response_are_distinct_and_skip_critic(self, mock_kelime, mock_ses):
+        for writer_result, side_effect, expected_reason in (
+            ("api_error", RuntimeError("writer transport failed"), "writer_api_error"),
+            ("empty_response", ({}, "writer"), "writer_empty_response"),
+        ):
+            with self.subTest(writer_result=writer_result):
+                router = _Router([_detective(), _hook()])
+                logs = []
+                writer_patch = (patch("core.agentic._script_writer_calistir", side_effect=side_effect)
+                                if isinstance(side_effect, Exception)
+                                else patch("core.agentic._script_writer_calistir", return_value=side_effect))
+                with writer_patch:
+                    result = agentic_icerik_uretimi(
+                        router, {}, {}, {}, 30, "dengeli", "Autonoe", logs.append,
+                        mod_karari={"mode": "DUO"},
+                    )
+                script = result[3]
+                candidate = script["candidate_diagnostics"][0]
+                self.assertEqual(writer_result, candidate["writer_result"])
+                self.assertFalse(candidate["critic_called"])
+                self.assertEqual(expected_reason, candidate["critic_not_called_reason"])
+                self.assertEqual(expected_reason, script["quality_failure"]["reason"])
+                self.assertEqual(0, router.call_count(CRITIC_SCHEMA))
+                self.assertTrue(any("Script Writer API hatası" in line for line in logs) if writer_result == "api_error"
+                                else any("boş senaryo" in line for line in logs))
+
+    @_ses_sure_patch
+    @_kelime_patch
+    def test_rhythm_rejection_is_recorded_and_explains_critic_skip(self, mock_kelime, mock_ses):
+        router = _Router([_detective(), _hook()])
+        script_state = _script([{"speaker": "female", "text": "Aday metni.", "tts_tag": ""}])
+        with patch("core.agentic._script_writer_calistir", return_value=(script_state, "writer")), \
+             patch("core.agentic._duo_ritim_kontrolu", return_value={
+                 "passed": False, "reason": "mechanical_single_sentence_alternation",
+                 "turn_count": 8, "total_words": 80, "single_sentence_ratio": 1.0,
+                 "alternation_ratio": 1.0, "sentence_counts": [1] * 8,
+                 "short_video_or_reaction_exception": False,
+             }):
+            result = agentic_icerik_uretimi(
+                router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+                mod_karari={"mode": "DUO"},
+            )
+        candidate = result[3]["candidate_diagnostics"][0]
+        self.assertEqual("rhythm_gate_failed", candidate["critic_not_called_reason"])
+        self.assertFalse(candidate["critic_called"])
+        self.assertEqual(1.0, candidate["rhythm_check"]["single_sentence_ratio"])
+        self.assertEqual("duo_rhythm_revision_failed", candidate["rejection_reason"])
+        self.assertEqual(0, router.call_count(CRITIC_SCHEMA))
 
     @_ses_sure_patch
     @_kelime_patch
