@@ -495,38 +495,25 @@ def _birikimli_geri_bildirim_metni(birikim, limit=1200):
 
 
 def _duo_ritim_kapisi(router, script_state, hook_state, detective_state, fact_state, editorial_state, video_state, sure_saniye, log, *, mod, hedef_kelime, hedef_kelime_bilgisi, segment_butcesi, qa_geri_bildirimi="", production_notes=""):
-    """DUO ritmi Writer'a en fazla bir hedefli rewrite yaptırıp yeniden denetle."""
+    """TTS'e gidecek metni normalize eder ve (DUO dışı modlarda) ritim kapısını açar.
+
+    BULGU F (Ocak 2026): bu fonksiyonun DUO "bir hedefli rewrite yaptır ve yeniden
+    ölç" gövdesi ULAŞILAMAZ durumdaydı — iki çağrı yeri de yalnız mod != "DUO"
+    dalından (`agentic_icerik_uretimi` içindeki `else`) çalışıyor; DUO adayları
+    kendi döngüsünde ritim ölçümünden ve Writer revizyonundan geçiyor. Ölü gövde
+    kaldırıldı; ÇALIŞAN yol (normalize + geçiş) birebir korundu.
+
+    DUO ile çağrılırsa "geçti" demek fail-open olurdu; onun yerine adayın
+    onaylanmaması yönünde döner (fail-closed).
+    """
     prepared = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
-    if mod != "DUO":
-        return prepared, None, {"passed": True, "reason": "not_duo"}, False, None
-
-    result = _duo_ritim_kontrolu(prepared)
-    if result["passed"]:
-        return prepared, None, result, False, None
-
-    feedback = _duo_ritim_geri_bildirimi(result)
-    log(
-        "⚠️ Deterministik DUO ritim kapısı Writer revizyonu istiyor "
-        f"({result['turn_count']} anlamlı tek-cümle/söz alma; mekanik dönüşümlülük)."
-    )
-    try:
-        revised, model = _script_writer_calistir(
-            router, hook_state, detective_state, fact_state, editorial_state,
-            video_state, sure_saniye, log, feedback=feedback,
-            hedef_kelime_bilgisi=hedef_kelime_bilgisi, mod=mod,
-            qa_geri_bildirimi=qa_geri_bildirimi, hedef_kelime=hedef_kelime,
-            segment_butcesi=segment_butcesi, production_notes=production_notes,
+    if mod == "DUO":
+        log(
+            "⚠️ Ritim kapısı DUO için yanlış yerden çağrıldı; ölçüm aday döngüsünde "
+            "yapılmalı. Bu yol fail-closed dönüyor."
         )
-    except Exception as exc:  # noqa: BLE001 - fail closed on any Writer revision error.
-        return prepared, None, result, True, exc
-
-    revised = _object_state_or_empty(revised)
-    revised = _kapanis_sorusunu_ayristir(revised, log)
-    if not revised.get("segments"):
-        return prepared, model, result, True, "empty_response"
-    revised = _scripti_tts_icin_hazirla(revised, fact_state, log, mod)
-    revised_result = _duo_ritim_kontrolu(revised)
-    return revised, model, revised_result, True, None
+        return prepared, None, {"passed": False, "reason": "duo_rhythm_gate_misrouted"}, False, None
+    return prepared, None, {"passed": True, "reason": "not_duo"}, False, None
 
 
 def _segment_butcesi_olustur(hedef, minimum, maksimum, mod):
@@ -1793,7 +1780,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             script_state = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
             critic_durumu = {**onceki_critic_durumu, "reused": True}
             log("♻️ TTS yeniden denemesi: onaylı metin değişmedi; Writer/Critic çağrılmıyor.")
-        if mod == "DUO" and strateji != "tts_tekrar":
+        elif mod == "DUO":
             # Kalite adayları VOICE_REGEN_MAX kelime/boş/TTS döngüsünden bağımsızdır.
             # İlk Writer dahil en fazla üç sıfırdan yazılmış aday; her aday kendi
             # normalize edilmiş metniyle ritim ve (ritim geçerse) Critic görür.
