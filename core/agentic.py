@@ -265,8 +265,31 @@ def _duo_cumle_sayisi(metin):
     return max(1, len(re.findall(r"[.!?…]+(?=\s|$)", konusma)))
 
 
+def _duo_etiket_tepki_mi(segment, word_count):
+    """Seslendirme ETİKETİ kısa tepki diyorsa true.
+
+    KÖK NEDEN (Ocak 2026): etiket eşleşmesi ALT-DİZGİ ile yapılıyordu ve
+    `"gül"` → `"gul"` dönüşümü `"[vurgulu]"` etiketinin içinde geçiyordu. Bu
+    yüzden `[vurgulu]` taşıyan her kısa replik "doğal kısa tepki" sayılıp ritim
+    ölçümünden düşülüyordu: 10 bloklu, kusursuz kadın-erkek salınımlı mekanik
+    bir metin `turn_count=0` ile ölçüsüz kalıyordu. Artık etiket TAM KELİME
+    olarak eşlenir ("gul" ≠ "vurgulu").
+    """
+    if word_count > 4:
+        return False
+    tag = str(segment.get("tts_tag") or "").casefold().translate(_DUO_RHYTHM_TEXT_FOLD)
+    return any(
+        re.search(rf"(?<![0-9a-z]){re.escape(token.translate(_DUO_RHYTHM_TEXT_FOLD))}(?![0-9a-z])", tag)
+        for token in _DUO_REACTION_TAGS
+    )
+
+
 def _duo_kisa_dogal_tepki_mi(segment):
-    """Kısa, işlevsel backchannel'ları ritim kusuru sayacından çıkar."""
+    """Kısa, işlevsel backchannel'ları ritim kusuru sayacından çıkarır.
+
+    Ölçüm GERÇEK konuşma metni üzerinden yapılır: `tts_tag` yalnız "bu kısa
+    replik tepki mi" kararına yardım eder, replik metninin yerine geçmez.
+    """
     text, _ = replik_tts_hazirla(segment.get("text"), "")
     word_count = _kelime_sayisi(text)
     if not text or word_count > 5:
@@ -275,8 +298,7 @@ def _duo_kisa_dogal_tepki_mi(segment):
     folded = re.sub(r"\s+", " ", folded).strip().translate(_DUO_RHYTHM_TEXT_FOLD)
     if folded in {phrase.translate(_DUO_RHYTHM_TEXT_FOLD) for phrase in _DUO_SHORT_REACTIONS}:
         return True
-    tag = str(segment.get("tts_tag") or "").casefold().translate(_DUO_RHYTHM_TEXT_FOLD)
-    return word_count <= 4 and any(token.translate(_DUO_RHYTHM_TEXT_FOLD) in tag for token in _DUO_REACTION_TAGS)
+    return _duo_etiket_tepki_mi(segment, word_count)
 
 
 def _duo_ritim_kontrolu(script_state):
@@ -325,15 +347,30 @@ def _duo_ritim_kontrolu(script_state):
     # tek cümlelik %100 salınım gösteriyorsa mekaniktir. (Önceden `total_words
     # < 50` tek başına muafiyet veriyordu; Tesla'daki 4 bloklu aday bu yüzden
     # hiç denetlenmeden geçti.)
-    short_exception = turn_count < 4 or reaction_word_share >= 0.5
+    #
+    # ÖLÇÜLEMEDİ: anlamlı söz alma yoksa hiçbir oran hesaplanamaz. Bu durumu
+    # `passed=True` diye sunmak (Ocak 2026: "tek-cümle oranı 0%" satırıyla
+    # Critic'e geçiyordu) ölçülmemiş metni onaylanmış gibi gösterir. Ayrı
+    # `not_measured` durumu ve nötr reason kullanılır; kapı onay vermez.
+    not_measured = turn_count == 0
+    short_exception = not not_measured and (turn_count < 4 or reaction_word_share >= 0.5)
     mechanical = (
-        not short_exception
+        not not_measured
+        and not short_exception
         and single_sentence_ratio >= 0.80
         and alternation_ratio >= 0.80
     )
+    if not_measured:
+        reason = "not_measured_no_substantive_turn"
+    elif mechanical:
+        reason = "mechanical_single_sentence_alternation"
+    else:
+        reason = ""
     return {
-        "passed": not mechanical,
-        "reason": "mechanical_single_sentence_alternation" if mechanical else "",
+        # Kapı yalnız GERÇEKTEN ölçülmüş ve mekanik olmayan metne geçer verir.
+        "passed": not mechanical and not not_measured,
+        "reason": reason,
+        "not_measured": not_measured,
         "turn_count": turn_count,
         "total_words": total_words,
         "single_sentence_ratio": round(single_sentence_ratio, 3),
@@ -343,7 +380,8 @@ def _duo_ritim_kontrolu(script_state):
         # Kısa metin istisnası sayesinde geçtiyse Critic'e "bu metin ritim
         # kapısından muaf, karşılıklılığı sen denetle" bilgisi verilir.
         "exception_reason": (
-            "reaction_dominant" if reaction_word_share >= 0.5
+            "not_measured" if not_measured
+            else "reaction_dominant" if reaction_word_share >= 0.5
             else "too_few_turns" if turn_count < 4
             else ""
         ),
@@ -1021,13 +1059,23 @@ def _critic_calistir(router, script_state, hook_state, log, qa_geri_bildirimi=""
             "ayrıntı, şaşkınlık ve doğal komiklik değerli içeriktir. İki konuşmacı aynı olayı bağımsız iki monolog gibi anlatıyorsa "
             "dialogue_reciprocity düşük olmalı; sabit tur/cümle sayısı, zorunlu kısa tepki veya mekanik uzun blok önerme."
         )
-        if rhythm and not rhythm["passed"]:
+        if rhythm and rhythm.get("not_measured"):
+            # Ölçüm yapılamadı: oran YOK. "0%" yazmak ölçülmemiş metni
+            # "oranlar sıfır" gibi gösterip Critic'i yanıltıyordu.
             prompt += (
-                "\n\nDETERMINİSTİK RİTİM ÖLÇÜMÜ DE FAIL: "
+                "\n\nDETERMİNİSTİK RİTİM ÖLÇÜMÜ YAPILAMADI: metinde ölçülebilir anlamlı "
+                f"söz alma bulunamadı ({rhythm.get('total_words', 0)} kelime; tamamı kısa tepki veya "
+                "etiket). Oran bilgisi YOKTUR (tek-cümle/geçiş oranı hesaplanmadı). "
+                "Bunu doğallık kanıtı sayma: bloklar yalnız kısa tepkilerden kuruluyorsa ve "
+                "düşünce geliştirmiyorsa rhythm ve dialogue_reciprocity boyutlarını 6'nın altında puanla."
+            )
+        elif rhythm and not rhythm["passed"]:
+            prompt += (
+                "\n\nDETERMİNİSTİK RİTİM ÖLÇÜMÜ DE FAIL: "
                 f"{rhythm['turn_count']} anlamlı blok, tek-cümle oranı {rhythm['single_sentence_ratio']:.0%}, "
                 f"konuşmacı değişim oranı {rhythm['alternation_ratio']:.0%}."
             )
-        elif rhythm and rhythm.get("exception_reason"):
+        elif rhythm and rhythm.get("exception_reason") and not rhythm.get("not_measured"):
             # Kısa metinler ritim kapısından muaf geçer; bu durumda mekanik
             # tek-cümleli salınımı YALNIZ Critic yakalayabilir.
             prompt += (

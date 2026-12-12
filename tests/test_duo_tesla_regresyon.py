@@ -740,3 +740,81 @@ class CriticDogrulamaAyrimiTestleri(unittest.TestCase):
         self.assertEqual("unverified", ilk["critic"]["status"])
         self.assertNotIn("score", ilk["critic"])
         self.assertNotEqual("critical_dimension_failed", ilk["rejection_reason"])
+
+
+class RitimEtiketAyrimiTestleri(unittest.TestCase):
+    """Bulgu B: seslendirme etiketi ritim ölçümünün yerine geçmemeli.
+
+    Kök neden (Ocak 2026): `_DUO_REACTION_TAGS` eşleşmesi ALT-DİZGİ ile
+    yapılıyordu; `"gül"` → `"gul"` dönüşümü `"[vurgulu]"` içinde geçtiği için
+    `[vurgulu]` etiketli her kısa replik "doğal kısa tepki" sayılıp ölçümden
+    düşüyordu. Writer promptu `[vurgulu]`'yu birincil örnek olarak öneriyor;
+    yani üretimde en sık bu etiket kullanılıyor.
+    """
+
+    MEKANIK = ["Bu fiyat gerçek mi?", "Sis her yeri kapladı.", "Ekran çizim yapıyor.",
+               "Bu gerçekten tuhaf.", "Marka iyi ama pahalı.", "Yine de ilginç.",
+               "Sonuç ne olacak?", "Bence de öyle.", "Fiyatı çok yüksek.", "Ama kaliteli görünüyor."]
+
+    def _script(self, tag):
+        return {"segments": [
+            _blok("female" if i % 2 == 0 else "male", metin, tag)
+            for i, metin in enumerate(self.MEKANIK)
+        ]}
+
+    def test_vurgulu_etiketli_mekanik_kisa_replikler_olcumden_kacmaz(self):
+        for tag in ("[vurgulu]", "[meraklı]", "[şaşırarak]", "[gülerek]", "[alaycı]", ""):
+            with self.subTest(tag=tag):
+                sonuc = _duo_ritim_kontrolu(self._script(tag))
+                self.assertFalse(sonuc["not_measured"], "anlamlı bloklar ölçülmeli")
+                self.assertEqual(len(self.MEKANIK), sonuc["turn_count"])
+                self.assertEqual(1.0, sonuc["single_sentence_ratio"])
+                self.assertEqual(1.0, sonuc["alternation_ratio"])
+                self.assertFalse(sonuc["passed"])
+                self.assertEqual("mechanical_single_sentence_alternation", sonuc["reason"])
+
+    def test_gercek_kisa_tepkiler_istisnayi_kullanmaya_devam_eder(self):
+        script = {"segments": [
+            _blok("female", "Bu doğru mu?", "[meraklı]"),
+            _blok("male", "Oha!", "[tepki]"),
+            _blok("female", "Yok artık!", "[şaşırarak]"),
+            _blok("male", "Evet.", "[onaylayarak]"),
+        ]}
+        sonuc = _duo_ritim_kontrolu(script)
+        self.assertTrue(sonuc["passed"])
+        self.assertFalse(sonuc["not_measured"])
+        self.assertEqual("reaction_dominant", sonuc["exception_reason"])
+
+    def test_olculemeyen_metin_basarili_sayilmaz(self):
+        # Tamamı sözlük anlamlı kısa tepki: ölçülecek anlamlı blok yok.
+        script = {"segments": [_blok("female", "Oha!", "[tepki]"), _blok("male", "Vay!", "[tepki]")]}
+        sonuc = _duo_ritim_kontrolu(script)
+        self.assertEqual(0, sonuc["turn_count"])
+        self.assertTrue(sonuc["not_measured"])
+        self.assertFalse(sonuc["passed"], "ölçülmemiş metin onaylanmış sayılamaz")
+        self.assertEqual("not_measured_no_substantive_turn", sonuc["reason"])
+        self.assertEqual("not_measured", sonuc["exception_reason"])
+
+    def test_critic_e_olculmemis_oran_sifir_diye_sunulmaz(self):
+        script = {"segments": [_blok("female", "Oha!", "[tepki]"), _blok("male", "Vay!", "[tepki]")]}
+        ritim = _duo_ritim_kontrolu(script)
+        router = _Router([_critic(4, False, "Düşünce gelişmiyor.", {"rhythm": 4})])
+        _critic_calistir(router, script, {}, lambda *_: None,
+                         video_state=TESLA_VIDEO, fact_state=TESLA_FACT, ritim_sonucu=ritim)
+        prompt = router.prompts[0]
+        self.assertIn("DETERMİNİSTİK RİTİM ÖLÇÜMÜ YAPILAMADI", prompt)
+        self.assertIn("Oran bilgisi YOKTUR", prompt)
+        self.assertNotIn("tek-cümle oranı 0%", prompt)
+        self.assertNotIn("geçiş oranı 0%", prompt)
+
+    def test_olculen_metinde_muafiyet_notu_hala_gider(self):
+        script = {"segments": [
+            _blok("female", "Sis var ya. Ekran çiziyor.", "[meraklı]"),
+            _blok("male", "Fiyatı yüksek.", "[vurgulu]"),
+            _blok("female", "Oha!", "[tepki]"),
+        ]}
+        ritim = _duo_ritim_kontrolu(script)
+        self.assertEqual("too_few_turns", ritim["exception_reason"])
+        router = _Router([{"score": 8, "approved": True, "feedback": ""}])
+        _critic_calistir(router, script, {}, lambda *_: None, ritim_sonucu=ritim)
+        self.assertIn("RİTİM KAPISI MUAFİYETİ", router.prompts[0])
