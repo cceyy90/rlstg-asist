@@ -108,6 +108,8 @@ class _KayitRouter:
                 "tone_check": "PASS",
                 "viral_priority_check": "PASS",
                 "duo_check": "PASS",
+                "tts_check": "PASS",
+                "repetition_check": "PASS",
                 "overall": "PASS",
                 "regeneration_targets": [],
             }, "m"

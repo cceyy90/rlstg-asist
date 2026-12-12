@@ -34,7 +34,6 @@ def _agentic_ret(wav, text="metin"):
             "segments": [{"speaker": "female", "text": "a"}, {"speaker": "male", "text": "b"}],
             "contract": {"mode": "DUO"},
             "critic": {"status": "approved", "score": 8, "approved": True, "evaluations": 1},
-            "conversation_quality_issues": [],
         },
         True,
         "m-ses",

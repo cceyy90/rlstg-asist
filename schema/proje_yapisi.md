@@ -86,8 +86,10 @@ qa_result, qa_pass, content_tone, pipeline_state{...}, input_media?, output_medi
     Gerekçeler Script Writer'a `qa_geri_bildirimi` olarak ve Telegram raporuna gider.
   - Hiç hedef çıkarılamazsa bu açıkça loglanır ve render durdurulur (sessiz FAIL yok).
   - API/boş/parse/şema hatası `qa_error_type` ile `overall=FAIL` + `qa_unavailable=True`
-    döner. DUO yanıtında ayrıca açık `duo_check` PASS/FAIL kararı zorunludur; `overall=PASS`
-    açık FAIL kontrollerini/hedeflerini geçersiz kılmaz.
+    döner. DUO yanıtında `duo_check`, `tts_check` ve `repetition_check` alanlarının
+    her biri açık PASS/FAIL kararı taşımak zorundadır; eksik/boş/belirsiz alan
+    `schema_error` + `unverified` olur. `overall=PASS` bu eksikliği ya da açık FAIL
+    kontrollerini/hedeflerini geçersiz kılmaz. SOLO için bu üçlü koşulu uygulanmaz.
   - **SOLO mod koruması:** `SOLO_FEMALE/SOLO_MALE` için yalnız mod-uyumsuz
     `DUO_SCRIPT_FAIL` (veya açıkça yalnız ikinci ses/friction/reaksiyon eksikliğini
     eleştiren `duo_check`) yok sayılır. Gerçek/ambiguous diyalog/başka-konuşmacı
@@ -113,14 +115,13 @@ qa_result, qa_pass, content_tone, pipeline_state{...}, input_media?, output_medi
   yalnız sosyal katmansa (caption/threads/kapak) video yeniden üretilmeden bir
   düzeltme turu + QA daha yapılır.
 - **DUO fail-closed:** `expected_mode == DUO` iken `ses_modu != DUO` veya WAV yoksa
-  PASS bile olsa `DUO_SCRIPT_FAIL` → FAIL.
+  PASS bile olsa `DUO_SCRIPT_FAIL` → FAIL. Yenileme sonunda kalan `DUO_SCRIPT_FAIL`
+  her durumda blockingdir; Critic onayı veya geçerli DUO WAV bunu nonblocking yapmaz.
 - **Non-blocking (`_nonblocking_qa_mi`):** sosyal ek turdan sonra da kalan hedefler yalnız
-  videoyu değiştirmeyen katmanlarsa (`CAPTION_FAIL`/`THREADS_FAIL`/`COVER_FAIL`) ve/veya
-  `DUO_SCRIPT_FAIL` + geçerli **DUO** WAV + onaylı Critic + açık
-  `conversation_quality_issues=[]` kanıtı ise → `qa_pass=True`, `nonblocking_targets`
-  (+ `social_nonblocking_fallback` / `duo_nonblocking_fallback`) işaretlenir; alan yoksa,
-  `None`/yanlış tipse ya da Critic onaysızsa DUO fail-closed kalır; worker
-  bunları raporda uyarı olarak gösterir. `VOICEOVER_FAIL` (gerçeklik dahil) fail-closed kalır.
+  videoyu değiştirmeyen sosyal katmanlarsa (`CAPTION_FAIL`/`THREADS_FAIL`/`COVER_FAIL`)
+  ve geçerli TTS varsa → `qa_pass=True`, `nonblocking_targets` +
+  `social_nonblocking_fallback` işaretlenir; worker bunları raporda uyarı olarak gösterir.
+  `DUO_SCRIPT_FAIL` ve `VOICEOVER_FAIL` (gerçeklik dahil) fail-closed kalır.
 - Anlatım modu kararı döngüye `editorial_hazirlayici` (future `.result`) ile tembel verilir.
 - Dönüş **15'li tuple, sabit sıralama**:
   `(reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli,

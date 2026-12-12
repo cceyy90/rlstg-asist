@@ -6,8 +6,8 @@ Katmanlar:
   2. metin_pipeline_calistir: video analizi olmadan metin girdili üretim.
   3. _qa_regeneration_loop  : agentic üretim + caption/threads + final QA;
      bir olağan yenileme ve yalnız sosyal hedeflerde bir ek yenileme hakkı vardır.
-     QA yalnızca açıkça temiz doğrulanmış DUO scripti ve geçerli DUO TTS varsa
-     kalan DUO_SCRIPT_FAIL hedefinde render'ı boğmaz.
+     Yenileme sonrası yalnız sosyal hedefler nonblocking olabilir; DUO_SCRIPT_FAIL
+     ve VOICEOVER_FAIL her durumda fail-closed kalır.
 
 Sosyal korumalar (artifact/boş çıktı doğrulaması + Fact Lock tabanlı fallback)
 bu modülde NİTELEMSİZ (native) uygulanır; ayrı monkey-patch katmanı yoktur.
@@ -996,18 +996,15 @@ def _qa_geri_bildirimi_olustur(failing_checks, targets, limit=1500):
 
 
 def _nonblocking_qa_mi(kalan, ses_basarili, ses_modu, ses_dosyasi, duo_plan, duo_script, log):
-    """Yenileme sonrası kalan QA hedefleri render'ı durdurmalı mı?"""
+    """Yalnız sosyal QA hedefleri nonblocking olur; DUO ve seslendirme fail-closed kalır."""
     if not kalan or not ses_basarili or not ses_dosyasi or not os.path.exists(ses_dosyasi):
         return False
-    if not kalan <= (QA_SOCIAL_NONBLOCKING_TARGETS | {"DUO_SCRIPT_FAIL"}):
+    if not kalan <= QA_SOCIAL_NONBLOCKING_TARGETS:
         return False
     if _beklenen_gercek_mod(duo_plan, duo_script) == "DUO" and ses_modu != "DUO":
         return False
-    if "DUO_SCRIPT_FAIL" in kalan and not _duo_qa_nonblocking_mi(ses_basarili, ses_modu, ses_dosyasi, duo_script, log):
-        return False
-    sosyal = sorted(kalan & QA_SOCIAL_NONBLOCKING_TARGETS)
-    if sosyal and callable(log):
-        log(f"⚠️ QA yenileme sonrası yalnız videoyu değiştirmeyen katmanları işaretledi ({', '.join(sosyal)}); geçerli TTS bulunduğu için render uyarıyla devam ediyor.")
+    if callable(log):
+        log(f"⚠️ QA yenileme sonrası yalnız videoyu değiştirmeyen katmanları işaretledi ({', '.join(sorted(kalan))}); geçerli TTS bulunduğu için render uyarıyla devam ediyor.")
     return True
 
 
@@ -1089,6 +1086,11 @@ def _qa_hata_turu(exc):
     return "api_error"
 
 
+def _qa_acik_karar_mi(value):
+    """Kontrol alanı prompt sözleşmesindeki açık PASS/FAIL hükmünü taşıyor mu?"""
+    return isinstance(value, str) and bool(re.match(r"^\s*(PASS|FAIL)(?:\s*:|\s*$)", value, re.IGNORECASE))
+
+
 def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, caption_state, threads_state, sure_saniye, log, duo_plan=None, duo_script=None, ton=None, kullanici_notu=""):
     kullanici_notu = kullanici_notu_temizle(kullanici_notu)
     # QA'nın denetlediği Threads metni, kullanıcıya teslim edilecek 500-char
@@ -1129,9 +1131,9 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
         return _qa_dogrulanamadi("schema_error", "overall alanı açık PASS/FAIL kararı değil", log)
     overall = _qa_overall_coz(result)
     if (duo_plan or duo_script) and _beklenen_gercek_mod(duo_plan, duo_script) == "DUO":
-        duo_check = result.get("duo_check")
-        if not isinstance(duo_check, str) or not re.match(r"\s*(PASS|FAIL)\b", duo_check, re.IGNORECASE):
-            return _qa_dogrulanamadi("schema_error", "DUO için duo_check açık PASS/FAIL içermiyor", log)
+        for check in ("duo_check", "tts_check", "repetition_check"):
+            if not _qa_acik_karar_mi(result.get(check)):
+                return _qa_dogrulanamadi("schema_error", f"DUO için {check} açık PASS/FAIL içermiyor", log)
     failing_checks = [
         check for check in QA_CHECK_TARGETS if _qa_check_fail_mi(result.get(check))
     ]
@@ -1164,32 +1166,6 @@ def _caption_eksikse_tamamla(router, caption_state, model_caption, reels_state, 
         "reels_aciklamasi": caption_state.get("reels_aciklamasi") or yeni.get("reels_aciklamasi", ""),
         "reels_hashtagleri": caption_state.get("reels_hashtagleri") or yeni.get("reels_hashtagleri", []),
     }, model
-
-
-def _duo_qa_nonblocking_mi(ses_basarili, ses_modu, ses_dosyasi, duo_script, log):
-    """Yalnız açıkça temiz doğrulanmış DUO scripti + geçerli DUO TTS nonblocking olur.
-
-    `conversation_quality_issues` alanının yokluğu, None/başka tip olması ya da
-    Critic'in onaysız olması temiz sonuç kanıtı değildir ve blocking kalır.
-    """
-    if ses_modu != "DUO" or not ses_basarili or not ses_dosyasi or not os.path.exists(ses_dosyasi):
-        return False
-    critic = duo_script.get("critic") if isinstance(duo_script, dict) else None
-    if not _critic_kayitli_onay_gecerli_mi(critic):
-        if callable(log):
-            log("❌ DUO QA nonblocking uygulanmadı: geçerli Critic onayı yok; DUO_SCRIPT_FAIL blocking kalıyor.")
-        return False
-    issues = duo_script.get("conversation_quality_issues") if isinstance(duo_script, dict) else None
-    if not isinstance(issues, list) or issues:
-        if callable(log):
-            log(
-                "❌ DUO QA nonblocking uygulanmadı: conversation_quality_issues açıkça boş liste değil "
-                "veya doğrulanmış sorunlar var; DUO_SCRIPT_FAIL blocking kalıyor."
-            )
-        return False
-    if callable(log):
-        log("⚠️ QA yalnızca açıkça temiz doğrulanmış Duo script katmanını işaretledi; geçerli TTS bulunduğu için render uyarıyla devam ediyor.")
-    return True
 
 
 def _arka_planda(fn, *args, **kwargs):
@@ -1456,10 +1432,10 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
         reels_state, caption_state, threads_state, fact_state, log,
     )
 
-    # Yenileme bitti ama QA yalnızca videoyu DEĞİŞTİRMEYEN katmanları işaretledi
-    # (caption / threads / kapak metni) ya da yalnız DUO scriptini işaretledi ve
-    # elde geçerli bir TTS varsa render boğulmaz; sorunlar raporda uyarı olarak
-    # kalır. Seslendirme/gerçeklik (VOICEOVER) hataları fail-closed kalır.
+    # Yenileme bitti ama QA yalnızca videoyu DEĞİŞTİRMEYEN sosyal katmanları
+    # (caption / threads / kapak metni) işaretledi ve geçerli TTS varsa sorunlar
+    # raporda uyarı olarak kalır. DUO script ve seslendirme/gerçeklik hataları
+    # her durumda fail-closed kalır.
     kalan = {str(x).strip().upper() for x in (qa_state.get('regeneration_targets') or []) if str(x).strip()}
     if kalan and not qa_state.get("qa_unavailable") and _nonblocking_qa_mi(kalan, ses_basarili, ses_modu, ses_dosyasi, duo_plan, duo_script, log):
         qa_state = dict(qa_state)
@@ -1467,10 +1443,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
         qa_state["overall"] = "PASS"
         qa_state["regeneration_targets"] = []
         qa_state["nonblocking_targets"] = sorted(kalan)
-        if "DUO_SCRIPT_FAIL" in kalan:
-            qa_state["duo_nonblocking_fallback"] = True
-        if kalan & QA_SOCIAL_NONBLOCKING_TARGETS:
-            qa_state["social_nonblocking_fallback"] = True
+        qa_state["social_nonblocking_fallback"] = True
         return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, True
 
     return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, False

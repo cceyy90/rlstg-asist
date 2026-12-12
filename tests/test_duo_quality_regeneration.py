@@ -112,7 +112,6 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         self.assertEqual(1, router.call_count(SCRIPT_WRITER_SCHEMA))
         self.assertEqual(4, router.calls, "doğrulanamayan Critic revizyon veya Metadata çağrısı başlatmamalı")
         self.assertEqual(0, mock_tts.call_count)
-        self.assertNotIn("conversation_quality_issues", script)
 
     @_ses_sure_patch
     @_kelime_patch
@@ -145,7 +144,6 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         self.assertEqual("ready", script["status"])
         self.assertEqual("approved", script["critic"]["status"])
         self.assertEqual(2, script["critic"]["evaluations"])
-        self.assertNotIn("conversation_quality_issues", script, "Critic onayı ayrı bir temiz-DUO kanıtı uydurmamalı")
         self.assertEqual(2, router.call_count(CRITIC_SCHEMA))
         self.assertEqual(2, router.call_count(SCRIPT_WRITER_SCHEMA))
         critic_inputs = [content for schema, content in router.requests if schema is CRITIC_SCHEMA]
