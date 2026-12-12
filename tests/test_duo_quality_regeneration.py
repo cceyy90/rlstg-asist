@@ -108,6 +108,8 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
     def test_three_candidate_budget_and_fresh_gates(self, mock_tts, *_):
         for outcomes in (("rhythm", "pass"), ("critic", "pass"),
                          ("rhythm", "critic", "pass"),
+                         ("critic", "rhythm", "pass"),
+                         ("rhythm", "rhythm", "rhythm"),
                          ("critic", "critic", "critic")):
             with self.subTest(outcomes=outcomes):
                 scripts = [_script([{"speaker": "female", "text": f"Aday {n}.", "tts_tag": ""},
@@ -135,7 +137,9 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
                                                     mod_karari={"mode": "DUO"})
                 self.assertEqual([i for i, outcome in enumerate(outcomes) for _ in range(1 if outcome == "rhythm" else 2)], checks)
                 self.assertEqual(len(outcomes), router.call_count(SCRIPT_WRITER_SCHEMA))
-                self.assertEqual(sum(x != "rhythm" for x in outcomes), router.call_count(CRITIC_SCHEMA))
+                critic_calls = sum(x != "rhythm" for x in outcomes)
+                self.assertEqual(critic_calls, router.call_count(CRITIC_SCHEMA))
+                self.assertEqual(critic_calls, result[3]["critic"]["evaluations"])
                 self.assertEqual(outcomes[-1] == "pass", result[4])
                 self.assertEqual(int(outcomes[-1] == "pass"), mock_tts.call_count)
                 if outcomes[-1] == "pass":

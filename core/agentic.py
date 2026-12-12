@@ -1504,6 +1504,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             # Kalite adayları VOICE_REGEN_MAX kelime/boş/TTS döngüsünden bağımsızdır.
             # İlk Writer dahil en fazla üç sıfırdan yazılmış aday; her aday kendi
             # normalize edilmiş metniyle ritim ve (ritim geçerse) Critic görür.
+            critic_cagri_sayisi = 0
             for aday in range(3):
                 script_state = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
                 rhythm_check = _duo_ritim_kontrolu(script_state)
@@ -1512,7 +1513,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     critic_durumu = {
                         "status": "rejected", "reason": "duo_rhythm_revision_failed",
                         "approved": False, "feedback": _duo_ritim_geri_bildirimi(rhythm_check),
-                        "evaluations": aday, "rhythm_check": rhythm_check,
+                        "evaluations": critic_cagri_sayisi, "rhythm_check": rhythm_check,
                     }
                 elif (kritik_atla and aday == 0
                       and _critic_kayitli_onay_gecerli_mi(onceki_critic_durumu, mod=mod)):
@@ -1520,9 +1521,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     # aday üretilmedi, aynı metnin kayıtlı onayı geçerlidir.
                     critic_durumu = {**onceki_critic_durumu, "reused": True}
                 else:
+                    critic_cagri_sayisi += 1
                     critic_durumu = _critic_kontrolu(
                         router, script_state, hook_state, log, qa_geri_bildirimi,
-                        evaluation=aday + 1, mod=mod,
+                        evaluation=critic_cagri_sayisi, mod=mod,
                     )
                 if critic_durumu["status"] != "rejected" or aday == 2:
                     break
