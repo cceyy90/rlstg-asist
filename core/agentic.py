@@ -1059,7 +1059,7 @@ def _critic_kayitli_onay_gecerli_mi(critic, mod="DUO"):
     if not (
         type(score) is int and CRITIC_ONAY_ESIGI <= score <= 10
         and critic.get("approved") is True
-        and type(evaluations) is int and 1 <= evaluations <= 2
+        and type(evaluations) is int and 1 <= evaluations <= (2 if str(mod or "DUO").strip().upper().startswith("SOLO_") else 3)
     ):
         return False
     mode = str(mod or "DUO").strip().upper()
@@ -1500,114 +1500,166 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             script_state = _kapanis_sorusunu_ayristir(script_state, log)
         son_model = model_script
 
-        # TTS'e gidecek gerçek metin/segment sırası önce normalize edilir. Aynı
-        # konuşmacının ardışık devamı tek düşünce bloğudur; DUO ritim kapısı
-        # gerekiyorsa Writer'a bir hedefli revizyon yaptırır ve tekrar ölçer.
-        script_state, rhythm_model, rhythm_check, rhythm_rewrite_attempted, rhythm_error = _duo_ritim_kapisi(
-            router, script_state, hook_state, detective_state, fact_state, editorial_state,
-            video_state, sure_saniye, log, mod=mod, hedef_kelime=hedef,
-            hedef_kelime_bilgisi=hedef_kelime_bilgisi, segment_butcesi=segment_butcesi,
-            qa_geri_bildirimi=qa_geri_bildirimi, production_notes=kullanici_notu,
-        )
-        if rhythm_model:
-            son_model = rhythm_model
-        rhythm_failed = not rhythm_check.get("passed", False)
-        if rhythm_rewrite_attempted and not rhythm_failed:
-            # Önceki metin için saklanan onay, Writer'ın yeni metnine taşınamaz.
-            kritik_atla = False
-        if rhythm_failed:
-            rhythm_feedback = _duo_ritim_geri_bildirimi(rhythm_check)
-            critic_durumu = {
-                "status": "rejected",
-                "reason": "duo_rhythm_revision_failed",
-                "approved": False,
-                "feedback": rhythm_feedback,
-                "evaluations": 0,
-                "rhythm_check": rhythm_check,
-            }
-            if rhythm_error:
-                critic_durumu["revision_error"] = str(rhythm_error)[:120]
-            log("❌ DUO ritim revizyonu sonrası mekanik söz alma devam ediyor; senaryo onaylanmadı.")
-        # 4. Critic: yalnız ritim kapısını geçen, TTS'e gidecek aynı içeriği
-        # değerlendirir. Geçersiz uzatma ve değişmeyen metin için eski onay ancak
-        # aynı ritim-kapılı içerikte yeniden kullanılabilir.
-        elif kritik_atla and _critic_kayitli_onay_gecerli_mi(onceki_critic_durumu, mod=mod):
-            critic_durumu = {**onceki_critic_durumu, "reused": True}
-            log("♻️ Senaryo değişmedi; önceki geçerli Critic onayı yeniden kullanılıyor (API çağrısı yok).")
-        elif kritik_atla:
-            critic_durumu = {
-                "status": "skipped", "reason": "unchanged_script_without_approval", "evaluations": 0,
-            }
-            log("❌ Değişmeyen senaryo için doğrulanmış önceki Critic onayı yok; senaryo onaylanmadı.")
-        else:
-            critic_durumu = _critic_kontrolu(
-                router, script_state, hook_state, log, qa_geri_bildirimi,
-                evaluation=1, mod=mod,
-            )
-
-        # Yalnız geçerli Critic reddi Writer revizyonunu tetikler. Revize script
-        # önce normalize edilir ve ritim kapısından yeniden geçer; ikinci Critic
-        # değerlendirmesi de başarısızsa mevcut fail-closed sözleşme korunur.
-        if not rhythm_failed and critic_durumu["status"] == "rejected":
-            feedback = critic_durumu.get("feedback") or "Başarısız kalite boyutlarını somut biçimde düzelt."
-            log(f"⚠️ Critic onaylamadı (Score: {critic_durumu.get('score')}). Revize başlatılıyor...")
-            revize_state = None
-            try:
-                revize_state, revize_model = _script_writer_calistir(
-                    router, hook_state, detective_state, fact_state, editorial_state,
-                    video_state, sure_saniye, log, feedback=feedback,
-                    hedef_kelime_bilgisi=hedef_kelime_bilgisi, mod=mod,
-                    qa_geri_bildirimi=qa_geri_bildirimi, hedef_kelime=hedef,
-                    segment_butcesi=segment_butcesi, production_notes=kullanici_notu,
-                )
-                revize_state = _object_state_or_empty(revize_state)
-            except Exception as exc:
-                critic_durumu["revision_status"] = "api_error"
-                log(f"⚠️ Critic revizesi üretilemedi; ilk senaryo korunuyor: {type(exc).__name__}: {str(exc)[:160]}")
-            if revize_state is not None and not revize_state.get("segments"):
-                critic_durumu["revision_status"] = "empty_response"
-                log("⚠️ Revize senaryo boş döndü; ilk senaryo korunuyor ve kalite onayı verilmiyor.")
-            if revize_state is not None and revize_state.get("segments"):
-                revize_state = _kapanis_sorusunu_ayristir(revize_state, log)
-                script_state, rhythm_model, rhythm_check, rhythm_rewrite_attempted, rhythm_error = _duo_ritim_kapisi(
-                    router, revize_state, hook_state, detective_state, fact_state, editorial_state,
-                    video_state, sure_saniye, log, mod=mod, hedef_kelime=hedef,
-                    hedef_kelime_bilgisi=hedef_kelime_bilgisi, segment_butcesi=segment_butcesi,
-                    qa_geri_bildirimi=qa_geri_bildirimi, production_notes=kullanici_notu,
-                )
-                son_model = rhythm_model or revize_model
-                if not rhythm_check.get("passed", False):
+        if mod == "DUO":
+            # Kalite adayları VOICE_REGEN_MAX kelime/boş/TTS döngüsünden bağımsızdır.
+            # İlk Writer dahil en fazla üç sıfırdan yazılmış aday; her aday kendi
+            # normalize edilmiş metniyle ritim ve (ritim geçerse) Critic görür.
+            critic_cagri_sayisi = 0
+            for aday in range(3):
+                script_state = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
+                rhythm_check = _duo_ritim_kontrolu(script_state)
+                rhythm_failed = not rhythm_check["passed"]
+                if rhythm_failed:
                     critic_durumu = {
-                        "status": "rejected",
-                        "reason": "duo_rhythm_revision_failed",
-                        "approved": False,
-                        "feedback": _duo_ritim_geri_bildirimi(rhythm_check),
-                        "evaluations": 1,
-                        "rhythm_check": rhythm_check,
-                        "revision_status": "rhythm_failed",
+                        "status": "rejected", "reason": "duo_rhythm_revision_failed",
+                        "approved": False, "feedback": _duo_ritim_geri_bildirimi(rhythm_check),
+                        "evaluations": critic_cagri_sayisi, "rhythm_check": rhythm_check,
                     }
-                    if rhythm_error:
-                        critic_durumu["revision_error"] = str(rhythm_error)[:120]
-                    rhythm_failed = True
-                    log("❌ Critic revizyonu sonrasında da DUO ritim kapısı geçilmedi; ikinci Critic/TTS çalıştırılmıyor.")
+                elif (kritik_atla and aday == 0
+                      and _critic_kayitli_onay_gecerli_mi(onceki_critic_durumu, mod=mod)):
+                    # Geçersiz kelime uzatması eski metni aynen korudu; yeni
+                    # aday üretilmedi, aynı metnin kayıtlı onayı geçerlidir.
+                    critic_durumu = {**onceki_critic_durumu, "reused": True}
                 else:
+                    critic_cagri_sayisi += 1
                     critic_durumu = _critic_kontrolu(
                         router, script_state, hook_state, log, qa_geri_bildirimi,
-                        evaluation=2, mod=mod,
+                        evaluation=critic_cagri_sayisi, mod=mod,
                     )
-                    if critic_durumu["status"] == "approved":
-                        log("✅ Revize senaryo ikinci Critic değerlendirmesinden onay aldı.")
-                    elif critic_durumu["status"] == "rejected":
-                        critic_durumu["reason"] = "rejected_after_revision"
-                        log(
-                            f"❌ Revize senaryo ikinci Critic kontrolünden de geçemedi; Critic senaryoyu reddetti "
-                            f"(Score: {critic_durumu.get('score')}). Revizyon hakkı tükendi."
-                        )
+                if critic_durumu["status"] != "rejected" or aday == 2:
+                    break
+                feedback = critic_durumu.get("feedback") or "Başarısız kalite boyutlarını somut biçimde düzelt."
+                log(f"⚠️ Critic/ritim onaylamadı (Score: {critic_durumu.get('score')}). Revize başlatılıyor...")
+                try:
+                    yeni, model_script = _script_writer_calistir(
+                        router, hook_state, detective_state, fact_state, editorial_state,
+                        video_state, sure_saniye, log, feedback=feedback,
+                        hedef_kelime_bilgisi=hedef_kelime_bilgisi, mod=mod,
+                        qa_geri_bildirimi=qa_geri_bildirimi, hedef_kelime=hedef,
+                        segment_butcesi=segment_butcesi, production_notes=kullanici_notu,
+                    )
+                    yeni = _kapanis_sorusunu_ayristir(_object_state_or_empty(yeni), log)
+                except Exception as exc:  # noqa: BLE001 - Writer hatası kalite onayı değildir.
+                    critic_durumu["revision_status"] = "api_error"
+                    log(f"⚠️ DUO Writer revizyonu üretilemedi: {type(exc).__name__}: {str(exc)[:160]}")
+                    break
+                if not yeni.get("segments"):
+                    critic_durumu["revision_status"] = "empty_response"
+                    log("⚠️ DUO Writer boş revizyon döndürdü; kalite onayı verilmiyor.")
+                    break
+                script_state = yeni
+                son_model = model_script
+            if critic_durumu["status"] == "rejected" and not rhythm_failed and aday:
+                critic_durumu["reason"] = "rejected_after_revision"
+        else:
+            # TTS'e gidecek gerçek metin/segment sırası önce normalize edilir. Aynı
+            # konuşmacının ardışık devamı tek düşünce bloğudur; DUO ritim kapısı
+            # gerekiyorsa Writer'a bir hedefli revizyon yaptırır ve tekrar ölçer.
+            script_state, rhythm_model, rhythm_check, rhythm_rewrite_attempted, rhythm_error = _duo_ritim_kapisi(
+                router, script_state, hook_state, detective_state, fact_state, editorial_state,
+                video_state, sure_saniye, log, mod=mod, hedef_kelime=hedef,
+                hedef_kelime_bilgisi=hedef_kelime_bilgisi, segment_butcesi=segment_butcesi,
+                qa_geri_bildirimi=qa_geri_bildirimi, production_notes=kullanici_notu,
+            )
+            if rhythm_model:
+                son_model = rhythm_model
+            rhythm_failed = not rhythm_check.get("passed", False)
+            if rhythm_rewrite_attempted and not rhythm_failed:
+                # Önceki metin için saklanan onay, Writer'ın yeni metnine taşınamaz.
+                kritik_atla = False
+            if rhythm_failed:
+                rhythm_feedback = _duo_ritim_geri_bildirimi(rhythm_check)
+                critic_durumu = {
+                    "status": "rejected",
+                    "reason": "duo_rhythm_revision_failed",
+                    "approved": False,
+                    "feedback": rhythm_feedback,
+                    "evaluations": 0,
+                    "rhythm_check": rhythm_check,
+                }
+                if rhythm_error:
+                    critic_durumu["revision_error"] = str(rhythm_error)[:120]
+                log("❌ DUO ritim revizyonu sonrası mekanik söz alma devam ediyor; senaryo onaylanmadı.")
+            # 4. Critic: yalnız ritim kapısını geçen, TTS'e gidecek aynı içeriği
+            # değerlendirir. Geçersiz uzatma ve değişmeyen metin için eski onay ancak
+            # aynı ritim-kapılı içerikte yeniden kullanılabilir.
+            elif kritik_atla and _critic_kayitli_onay_gecerli_mi(onceki_critic_durumu, mod=mod):
+                critic_durumu = {**onceki_critic_durumu, "reused": True}
+                log("♻️ Senaryo değişmedi; önceki geçerli Critic onayı yeniden kullanılıyor (API çağrısı yok).")
+            elif kritik_atla:
+                critic_durumu = {
+                    "status": "skipped", "reason": "unchanged_script_without_approval", "evaluations": 0,
+                }
+                log("❌ Değişmeyen senaryo için doğrulanmış önceki Critic onayı yok; senaryo onaylanmadı.")
+            else:
+                critic_durumu = _critic_kontrolu(
+                    router, script_state, hook_state, log, qa_geri_bildirimi,
+                    evaluation=1, mod=mod,
+                )
+
+            # Yalnız geçerli Critic reddi Writer revizyonunu tetikler. Revize script
+            # önce normalize edilir ve ritim kapısından yeniden geçer; ikinci Critic
+            # değerlendirmesi de başarısızsa mevcut fail-closed sözleşme korunur.
+            if not rhythm_failed and critic_durumu["status"] == "rejected":
+                feedback = critic_durumu.get("feedback") or "Başarısız kalite boyutlarını somut biçimde düzelt."
+                log(f"⚠️ Critic onaylamadı (Score: {critic_durumu.get('score')}). Revize başlatılıyor...")
+                revize_state = None
+                try:
+                    revize_state, revize_model = _script_writer_calistir(
+                        router, hook_state, detective_state, fact_state, editorial_state,
+                        video_state, sure_saniye, log, feedback=feedback,
+                        hedef_kelime_bilgisi=hedef_kelime_bilgisi, mod=mod,
+                        qa_geri_bildirimi=qa_geri_bildirimi, hedef_kelime=hedef,
+                        segment_butcesi=segment_butcesi, production_notes=kullanici_notu,
+                    )
+                    revize_state = _object_state_or_empty(revize_state)
+                except Exception as exc:
+                    critic_durumu["revision_status"] = "api_error"
+                    log(f"⚠️ Critic revizesi üretilemedi; ilk senaryo korunuyor: {type(exc).__name__}: {str(exc)[:160]}")
+                if revize_state is not None and not revize_state.get("segments"):
+                    critic_durumu["revision_status"] = "empty_response"
+                    log("⚠️ Revize senaryo boş döndü; ilk senaryo korunuyor ve kalite onayı verilmiyor.")
+                if revize_state is not None and revize_state.get("segments"):
+                    revize_state = _kapanis_sorusunu_ayristir(revize_state, log)
+                    script_state, rhythm_model, rhythm_check, rhythm_rewrite_attempted, rhythm_error = _duo_ritim_kapisi(
+                        router, revize_state, hook_state, detective_state, fact_state, editorial_state,
+                        video_state, sure_saniye, log, mod=mod, hedef_kelime=hedef,
+                        hedef_kelime_bilgisi=hedef_kelime_bilgisi, segment_butcesi=segment_butcesi,
+                        qa_geri_bildirimi=qa_geri_bildirimi, production_notes=kullanici_notu,
+                    )
+                    son_model = rhythm_model or revize_model
+                    if not rhythm_check.get("passed", False):
+                        critic_durumu = {
+                            "status": "rejected",
+                            "reason": "duo_rhythm_revision_failed",
+                            "approved": False,
+                            "feedback": _duo_ritim_geri_bildirimi(rhythm_check),
+                            "evaluations": 1,
+                            "rhythm_check": rhythm_check,
+                            "revision_status": "rhythm_failed",
+                        }
+                        if rhythm_error:
+                            critic_durumu["revision_error"] = str(rhythm_error)[:120]
+                        rhythm_failed = True
+                        log("❌ Critic revizyonu sonrasında da DUO ritim kapısı geçilmedi; ikinci Critic/TTS çalıştırılmıyor.")
                     else:
-                        log(
-                            f"❌ Revize senaryo ikinci Critic değerlendirmesinde doğrulanamadı "
-                            f"({critic_durumu.get('reason')}); kalite onayı verilmiyor."
+                        critic_durumu = _critic_kontrolu(
+                            router, script_state, hook_state, log, qa_geri_bildirimi,
+                            evaluation=2, mod=mod,
                         )
+                        if critic_durumu["status"] == "approved":
+                            log("✅ Revize senaryo ikinci Critic değerlendirmesinden onay aldı.")
+                        elif critic_durumu["status"] == "rejected":
+                            critic_durumu["reason"] = "rejected_after_revision"
+                            log(
+                                f"❌ Revize senaryo ikinci Critic kontrolünden de geçemedi; Critic senaryoyu reddetti "
+                                f"(Score: {critic_durumu.get('score')}). Revizyon hakkı tükendi."
+                            )
+                        else:
+                            log(
+                                f"❌ Revize senaryo ikinci Critic değerlendirmesinde doğrulanamadı "
+                                f"({critic_durumu.get('reason')}); kalite onayı verilmiyor."
+                            )
         onceki_critic_durumu = dict(critic_durumu)
 
         # script_state burada zaten TTS'e gidecek biçime normalize edildi; Critic
