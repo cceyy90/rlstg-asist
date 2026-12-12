@@ -527,12 +527,50 @@ class BirikimliGeriBildirimButceTestleri(unittest.TestCase):
             self.assertIn(f"Aday {no} gerekçesi.", metin)
         self.assertIn("birbirine karşıt değil", metin)
 
-    def test_kucuk_butcede_bile_kapanis_talimati_korunur(self):
+    def test_cok_kucuk_butcede_cikti_siniri_asilmaz_ve_bos_donmez(self):
+        """300 karakterlik bütçede YALNIZ sınır ve boş olmama garanti edilir.
+
+        Kapanış talimatı (~330 karakter) bu bütçeye sığmaz; bu yüzden küçük
+        bütçede "kapanış korunur" iddiası kurulmaz. Kırpma `…` ile işaretlenir,
+        yani kesildiği metinden görülür. Kapanışın tam korunduğu garanti
+        üretim varsayılanı olan 1200 karakterde test edilir
+        (bkz. `test_varsayilan_butcede_kapanis_talimati_eksiksiz_korunur`).
+        """
         metin = _birikimli_geri_bildirim_metni(
             [{"candidate": 1, "source": "Critic", "text": "y" * 800}], limit=300
         )
         self.assertLessEqual(len(metin), 300)
         self.assertTrue(metin.strip())
+        self.assertTrue(metin.endswith("…"), "kesilen metin kırpıldığı belli olmalı")
+
+    def test_varsayilan_butcede_kapanis_talimati_eksiksiz_korunur(self):
+        """Üretim varsayılanı (1200) ile kapanış talimatı TAM olarak korunur.
+
+        Girdi bilinçli olarak bütçeyi aşan gerekçelerden oluşur: kırpma
+        gerekçelere uygulanır, zorunlu kapanış talimatına dokunulmaz.
+        """
+        birikim = [
+            {"candidate": 1, "source": "Critic", "text": "A" * 900},
+            {"candidate": 2, "source": "ritim kapısı", "text": "B" * 900},
+            {"candidate": 3, "source": "Critic", "text": "C" * 900},
+        ]
+        metin = _birikimli_geri_bildirim_metni(birikim)
+        self.assertLessEqual(len(metin), 1200)
+        self.assertTrue(
+            metin.endswith(
+                "Açılıştaki somut ayrıntıyı ve finalde onu karşılayan sonucu KORU."
+            ),
+            "varsayılan bütçede kapanış talimatı kesilmemeli",
+        )
+        self.assertIn(
+            "Bu maddeler birbirine karşıt değil: ritim maddesi yalnız söz alma "
+            "biçimini (tek cümlelik mekanik paslaşma yerine tamamlanan düşünce "
+            "blokları) düzeltir; içerik maddeleri merak/karşılıklılık/payoff "
+            "eksenini korur. Birini düzeltirken diğerini bozma.",
+            metin,
+        )
+        for no in (1, 2, 3):
+            self.assertIn(f"[Aday {no} · ", metin)
 
     def test_farkli_adaylarin_benzer_gerekcesi_tek_maddeye_indirgenmez(self):
         birikim = [
