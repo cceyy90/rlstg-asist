@@ -58,7 +58,15 @@ class _DetectiveRouter:
             }, "m"
         if "approved" in schema.get("properties", {}):
             self.critic_calls += 1
-            return {"score": 8, "approved": True, "feedback": ""}, "m"
+            return {
+                "score": 8,
+                "dimensions": {
+                    name: {"score": 8, "reason": "boyut yeterli."}
+                    for name in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
+                },
+                "approved": True,
+                "feedback": "",
+            }, "m"
         return {"reels_baslik": "T", "reels_aciklama": "açıklama", "reels_hashtag": ["#oto"]}, "m"
 
 

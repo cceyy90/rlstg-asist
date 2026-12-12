@@ -33,7 +33,13 @@ def _agentic_ret(wav, text="metin"):
             "status": "ready",
             "segments": [{"speaker": "female", "text": "a"}, {"speaker": "male", "text": "b"}],
             "contract": {"mode": "DUO"},
-            "critic": {"status": "approved", "score": 8, "approved": True, "evaluations": 1},
+            "critic": {
+                    "status": "approved", "score": 8, "approved": True, "evaluations": 1,
+                    "dimensions": {
+                        name: {"score": 8, "reason": "boyut yeterli."}
+                        for name in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
+                    },
+                },
         },
         True,
         "m-ses",
@@ -210,7 +216,13 @@ class QaFactFailTests(unittest.TestCase):
                 "status": "ready",
                 "segments": [{"speaker": "female", "text": "a"}],
                 "contract": {"mode": "SOLO_FEMALE"},
-                "critic": {"status": "approved", "score": 8, "approved": True, "evaluations": 1},
+                "critic": {
+                    "status": "approved", "score": 8, "approved": True, "evaluations": 1,
+                    "dimensions": {
+                        name: {"score": 8, "reason": "boyut yeterli."}
+                        for name in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
+                    },
+                },
             },
             basarili,
             "m-ses" if basarili else None,

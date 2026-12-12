@@ -739,11 +739,14 @@ QA_TARGET_ALIASES = {
     "HASHTAG_FAIL": "CAPTION_FAIL",
     "VISUAL_MATCH_FAIL": "COVER_FAIL",
     "DUO_FAIL": "DUO_SCRIPT_FAIL",
+    "CURIOSITY_ARC_FAIL": "DUO_SCRIPT_FAIL",
+    "PAYOFF_FAIL": "DUO_SCRIPT_FAIL",
 }
 # Tekil kontrol alanı → hedef (hedef listesi boş/eksik geldiğinde kullanılır).
 QA_CHECK_TARGETS = {
     "fact_check": "FACT", "model_check": "FACT", "video_check": "FACT", "current_data_check": "FACT",
     "hook_check": "VOICEOVER_FAIL", "length_check": "VOICEOVER_FAIL", "tts_check": "VOICEOVER_FAIL",
+    "curiosity_arc_check": "DUO_SCRIPT_FAIL", "payoff_check": "DUO_SCRIPT_FAIL",
     "repetition_check": "VOICEOVER_FAIL", "brand_check": "VOICEOVER_FAIL", "tone_check": "VOICEOVER_FAIL",
     "viral_priority_check": "VOICEOVER_FAIL",
     "cover_check": "COVER_FAIL", "visual_match_check": "COVER_FAIL",
@@ -751,6 +754,10 @@ QA_CHECK_TARGETS = {
     "threads_check": "THREADS_FAIL",
     "duo_check": "DUO_SCRIPT_FAIL",
 }
+QA_DUO_ONLY_CHECKS = frozenset({"curiosity_arc_check", "payoff_check"})
+QA_DUO_ONLY_TARGETS = frozenset({
+    "CURIOSITY_ARC_CHECK", "PAYOFF_CHECK", "CURIOSITY_ARC_FAIL", "PAYOFF_FAIL",
+})
 QA_FACT_CHECKS = ("fact_check", "model_check", "video_check", "current_data_check")
 QA_EMPTY_TARGETS = {"", "NONE", "YOK", "-", "N/A", "NA", "NULL", "PASS", "[]"}
 # Videonun kendisini (ses + görüntü) değiştirmeyen hedefler: yenilemeden sonra
@@ -851,13 +858,7 @@ def _solo_qa_duo_eksiklik_kontrolu_mu(reason):
 
 
 def _solo_duo_qa_korumasini_uygula(qa_state, expected_mode, log):
-    """SOLO modda DUO_SCRIPT_FAIL hedefinin yanlışlıkla render'ı kilitlemesini önler.
-
-    SOLO üretimde eksik ikinci konuşmacı / sürtüşme / duo ritmi QA hatası değildir.
-    Bu mod-uyumsuz hedefi veya açıkça yalnızca duo özelliklerinin yokluğunu eleştiren
-    `duo_check` FAIL'ini kaldırır. Gerçek/ambiguous bir SOLO script FAIL'i ve diğer
-    voiceover, fact, caption kontrolleri blocking kalır.
-    """
+    """SOLO modda DUO'ya özgü hedefleri yok sayıp gerçek kontrolleri korur."""
     if expected_mode not in {"SOLO_FEMALE", "SOLO_MALE"} or not isinstance(qa_state, dict):
         return qa_state
 
@@ -872,6 +873,17 @@ def _solo_duo_qa_korumasini_uygula(qa_state, expected_mode, log):
 
     duo_targets = {"DUO_SCRIPT_FAIL", "DUO_FAIL"}
     has_duo_target = any(_normalize(target) in duo_targets for target in raw_targets)
+    solo_duo_only_targets = set(QA_DUO_ONLY_TARGETS)
+    ignored_arc_targets = {
+        _normalize(target) for target in raw_targets
+        if _normalize(target) in solo_duo_only_targets
+    }
+    ignored_arc_checks = {
+        check for check in QA_DUO_ONLY_CHECKS
+        if _qa_check_fail_mi(qa_state.get(check))
+    }
+    has_solo_duo_only_issue = bool(ignored_arc_targets or ignored_arc_checks)
+
     duo_check = qa_state.get("duo_check")
     explicit_duo_fail = _qa_check_fail_mi(duo_check)
     ignored_duo_check = explicit_duo_fail and _solo_qa_duo_eksiklik_kontrolu_mu(duo_check)
@@ -882,10 +894,21 @@ def _solo_duo_qa_korumasini_uygula(qa_state, expected_mode, log):
             ignored_checks = [ignored_checks]
         qa_state["ignored_qa_checks"] = sorted(set(ignored_checks) | {"duo_check"})
         explicit_duo_fail = False
-    if not has_duo_target and not explicit_duo_fail and not ignored_duo_check:
+
+    if not has_duo_target and not explicit_duo_fail and not ignored_duo_check and not has_solo_duo_only_issue:
         return qa_state
 
-    cleaned = [target for target in raw_targets if _normalize(target) not in duo_targets]
+    qa_state = dict(qa_state)
+    for check in ignored_arc_checks:
+        qa_state[check] = "PASS: SOLO modda bu DUO-özgü kontrol uygulanamaz."
+    if ignored_arc_checks:
+        ignored_checks = qa_state.get("ignored_qa_checks") or []
+        if isinstance(ignored_checks, str):
+            ignored_checks = [ignored_checks]
+        qa_state["ignored_qa_checks"] = sorted(set(ignored_checks) | ignored_arc_checks)
+
+    excluded_targets = duo_targets | solo_duo_only_targets
+    cleaned = [target for target in raw_targets if _normalize(target) not in excluded_targets]
     if explicit_duo_fail:
         # Somut/ambiguous SOLO script eleştirisini kapatma: yenilemeye yönlendir.
         if not any(_normalize(target) == "VOICEOVER_FAIL" for target in cleaned):
@@ -899,16 +922,20 @@ def _solo_duo_qa_korumasini_uygula(qa_state, expected_mode, log):
     ignored_targets = qa_state.get("ignored_qa_targets") or []
     if isinstance(ignored_targets, str):
         ignored_targets = [ignored_targets]
-    qa_state["ignored_qa_targets"] = sorted(set(ignored_targets) | {"DUO_SCRIPT_FAIL"})
+    ignored_targets = set(ignored_targets)
+    if has_duo_target:
+        ignored_targets.add("DUO_SCRIPT_FAIL")
+    ignored_targets.update(ignored_arc_targets)
+    qa_state["ignored_qa_targets"] = sorted(ignored_targets)
     concrete_fail = any(
-        _qa_check_fail_mi(qa_state.get(check))
+        check not in QA_DUO_ONLY_CHECKS and _qa_check_fail_mi(qa_state.get(check))
         for check in QA_CHECK_TARGETS
     )
     if not cleaned and not concrete_fail and _qa_overall_coz(qa_state) == "FAIL":
         qa_state["overall_model"] = qa_state.get("overall")
         qa_state["overall"] = "PASS"
     if callable(log):
-        log(f"⚠️ QA {expected_mode} seçiliyken DUO_SCRIPT_FAIL hedefi döndürdü; yalnızca mod-uyumsuz duo hedefi/eksik duo kriteri yok sayıldı, diğer FAIL kontrolleri korunuyor.")
+        log(f"⚠️ QA SOLO modda DUO-özgü kontrol/hedefleri yok saydı; gerçek voiceover, fact ve sosyal FAIL kontrolleri korunuyor ({expected_mode}).")
     return qa_state
 
 
@@ -924,7 +951,13 @@ def _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi=None, 
       süresi) uzunluğun kesin uygun olduğunu gösteriyorsa yok sayılır.
     """
     overall = _qa_overall_coz(qa_state)
-    failing = {k: str(v) for k, v in qa_state.items() if k in QA_CHECK_TARGETS and _qa_check_fail_mi(v)}
+    solo_mode = expected_mode in {"SOLO_FEMALE", "SOLO_MALE"}
+    failing = {
+        key: str(value) for key, value in qa_state.items()
+        if key in QA_CHECK_TARGETS
+        and not (solo_mode and key in QA_DUO_ONLY_CHECKS)
+        and _qa_check_fail_mi(value)
+    }
     if "length_check" in failing and _uzunluk_uygun_mu(reels_state, sure_saniye, ses_dosyasi):
         log("📏 QA length_check FAIL dedi ama kelime sayısı hedef aralıkta ve gerçek TTS süresi videoya uygun; bu kontrol yok sayıldı.")
         failing.pop("length_check")
@@ -939,7 +972,7 @@ def _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi=None, 
 
     def _esle(hedef):
         hedef = str(hedef or "").strip().upper().replace(" ", "_")
-        if hedef in QA_EMPTY_TARGETS:
+        if hedef in QA_EMPTY_TARGETS or (solo_mode and hedef in QA_DUO_ONLY_TARGETS):
             return set()
         if hedef in QA_REGEN_TARGETS:
             return {hedef}
@@ -954,8 +987,11 @@ def _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi=None, 
     hedefler = set()
     taninmayan = []
     for ham in targets_raw:
+        normalized = str(ham or "").strip().upper().replace(" ", "_")
+        if solo_mode and normalized in QA_DUO_ONLY_TARGETS:
+            continue
         eslesen = _esle(ham)
-        if not eslesen and str(ham or "").strip().upper() not in QA_EMPTY_TARGETS:
+        if not eslesen and normalized not in QA_EMPTY_TARGETS:
             taninmayan.append(str(ham))
         hedefler |= eslesen
 
@@ -1104,11 +1140,21 @@ def _qa_ikinci_hukum_var_mi(value):
 
 
 def _qa_acik_karar_mi(value):
-    """Başta tek açık hüküm bulunur ve açıklamada ikinci bağımsız hüküm yok mu?"""
+    """Tek açık PASS/FAIL hükmü ve metne bağlı kısa gerekçe bulunmalı.
+
+    Bare verdicts (or a one-word placeholder such as "ok") are not evidence
+    that a required independent QA check was actually evaluated.
+    """
     if not isinstance(value, str):
         return False
-    ilk_hukum = re.match(r"^\s*(PASS|FAIL)(?:\s*:|\s*$)", value, re.IGNORECASE)
-    return bool(ilk_hukum and not _qa_ikinci_hukum_var_mi(value[ilk_hukum.end():]))
+    ilk_hukum = re.match(r"^\s*(PASS|FAIL)\s*:\s*(.+?)\s*$", value, re.IGNORECASE | re.DOTALL)
+    if not ilk_hukum:
+        return False
+    gerekce = ilk_hukum.group(2).strip()
+    if _qa_ikinci_hukum_var_mi(gerekce):
+        return False
+    kelimeler = re.findall(r"[\wÇĞİÖŞÜçğıöşüÀ-ÿ]+", gerekce, re.UNICODE)
+    return len(kelimeler) >= 2 and sum(char.isalnum() for char in gerekce) >= 8
 
 
 def _qa_overall_acik_karar_mi(value):
@@ -1160,12 +1206,23 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
     if not _qa_overall_acik_karar_mi(overall_raw):
         return _qa_dogrulanamadi("schema_error", "overall alanı tek açık PASS/FAIL kararı değil", log)
     overall = _qa_overall_coz(result)
-    if (duo_plan or duo_script) and _beklenen_gercek_mod(duo_plan, duo_script) == "DUO":
-        for check in ("duo_check", "tts_check", "repetition_check"):
+    expected_mode = _beklenen_gercek_mod(duo_plan, duo_script) if (duo_plan or duo_script) else "DUO"
+    if expected_mode == "DUO" and (duo_plan or duo_script):
+        for check in (
+            "hook_check", "curiosity_arc_check", "payoff_check",
+            "duo_check", "tts_check", "repetition_check",
+        ):
             if not _qa_acik_karar_mi(result.get(check)):
-                return _qa_dogrulanamadi("schema_error", f"DUO için {check} tek açık PASS/FAIL hükmü içermiyor", log)
+                return _qa_dogrulanamadi(
+                    "schema_error",
+                    f"DUO için {check} tek bir PASS/FAIL hükmü ve metne bağlı kısa gerekçe içermiyor",
+                    log,
+                )
+    solo_mode = expected_mode in {"SOLO_FEMALE", "SOLO_MALE"}
     failing_checks = [
-        check for check in QA_CHECK_TARGETS if _qa_check_fail_mi(result.get(check))
+        check for check in QA_CHECK_TARGETS
+        if not (solo_mode and check in QA_DUO_ONLY_CHECKS)
+        and _qa_check_fail_mi(result.get(check))
     ]
     active_targets = [
         target for target in result["regeneration_targets"]
@@ -1296,8 +1353,28 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
     for qa_round in range(MAX_QA_REGEN + SOCIAL_QA_EXTRA_REGEN + 1):
         qa_rounds = qa_round
         expected_mode = _beklenen_gercek_mod(duo_plan, duo_script)
+        quality_failure = duo_script.get("quality_failure") if isinstance(duo_script, dict) else None
+        if isinstance(quality_failure, dict):
+            reason = str(quality_failure.get("reason") or "quality_gate_failed")
+            target = str(quality_failure.get("target") or ("DUO_SCRIPT_FAIL" if expected_mode == "DUO" else "VOICEOVER_FAIL"))
+            qa_state = {
+                "overall": "FAIL",
+                "regeneration_targets": [target],
+                "quality_failure": dict(quality_failure),
+                "reason": f"agentic_{reason}"[:200],
+            }
+            if reason == "word_count_outside_tolerance":
+                qa_state["length_check"] = (
+                    "FAIL: metin, iki Script Writer yeniden yazımından sonra da kelime toleransının dışında; "
+                    f"{quality_failure.get('word_count')} / hedef {quality_failure.get('target_words')} kelime."
+                )
+            elif reason == "duo_rhythm_revision_failed":
+                qa_state["duo_check"] = "FAIL: hedefli Writer revizyonundan sonra da mekanik tek-cümleli dönüşümlü ritim sürüyor."
+            log(f"❌ Agentic kalite kapısı başarısız ({reason}); Final QA PASS/TTS üretimi atlanıyor.")
+            break
+
         critic_state = duo_script.get("critic") if isinstance(duo_script, dict) else None
-        if not _critic_kayitli_onay_gecerli_mi(critic_state):
+        if not _critic_kayitli_onay_gecerli_mi(critic_state, mod=expected_mode):
             critic_status = str(critic_state.get("status") or "missing") if isinstance(critic_state, dict) else "missing"
             critic_reason = str(critic_state.get("reason") or critic_status) if isinstance(critic_state, dict) else "missing"
             if critic_status == "approved":
@@ -1404,7 +1481,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                     production_notes=kullanici_notu,
                 )
                 yeni_critic = duo_script.get("critic") if isinstance(duo_script, dict) else None
-                yeni_critic_onayli = _critic_kayitli_onay_gecerli_mi(yeni_critic)
+                yeni_critic_onayli = _critic_kayitli_onay_gecerli_mi(yeni_critic, mod=expected_mode)
                 if not ses_basarili and onceki[4] and yeni_critic_onayli:
                     # Critic'i geçen aday yalnız TTS aşamasında düştüyse önceki üretim korunur.
                     log("⚠️ QA yenilemesi geçerli TTS üretemedi; önceki agentic çıktı korunuyor.")

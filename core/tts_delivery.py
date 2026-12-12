@@ -153,6 +153,49 @@ def replik_tts_hazirla(metin: str, tts_tag: str = "") -> tuple:
     return konusma, "; ".join(benzersiz)
 
 
+def dusunce_bloklarini_birlestir(segments):
+    """Bitişik aynı-konuşmacı segmentlerini tek, kesintisiz düşünce bloğu yap.
+
+    Konuşmacı değişimlerinin sırası korunur; araya giren gerçek bir söz sırası
+    asla birleştirilmez. İlk dolu tts_tag korunur; farklı devam etiketleri mevcut
+    TTS style notlarına çevrilerek eklenir.
+    """
+    birlesik = []
+    for segment in segments or []:
+        if not isinstance(segment, dict):
+            continue
+        metin = str(segment.get("text") or "").strip()
+        if not metin:
+            continue
+        kopya = dict(segment)
+        konusmaci = str(kopya.get("speaker") or "").strip().lower()
+        kopya["speaker"] = konusmaci
+        if birlesik and konusmaci in {"female", "male"} and birlesik[-1].get("speaker") == konusmaci:
+            onceki = birlesik[-1]
+            onceki["text"] = f"{str(onceki.get('text') or '').strip()} {metin}".strip()
+            onceki_tag = str(onceki.get("tts_tag") or "").strip()
+            yeni_tag = str(kopya.get("tts_tag") or "").strip()
+            if yeni_tag and not onceki_tag:
+                onceki["tts_tag"] = kopya["tts_tag"]
+            elif yeni_tag and yeni_tag != onceki_tag:
+                _, onceki_tag_stili = replik_tts_hazirla("", onceki_tag)
+                _, yeni_tag_stili = replik_tts_hazirla("", yeni_tag)
+                onceki_style = str(onceki.get("style") or "").strip()
+                if (
+                    yeni_tag_stili
+                    and yeni_tag_stili != onceki_tag_stili
+                    and yeni_tag_stili not in onceki_style
+                ):
+                    onceki["style"] = f"{onceki_style}; {yeni_tag_stili}".strip("; ")
+            onceki_style = str(onceki.get("style") or "").strip()
+            yeni_style = str(kopya.get("style") or "").strip()
+            if yeni_style and yeni_style not in onceki_style:
+                onceki["style"] = f"{onceki_style}; {yeni_style}".strip("; ")
+        else:
+            birlesik.append(kopya)
+    return birlesik
+
+
 def script_metnini_konusmaya_cek(script_state: dict) -> dict:
     """Segment `text` alanından sahne yönergesini siler; `tts_tag` durur."""
     if not isinstance(script_state, dict):

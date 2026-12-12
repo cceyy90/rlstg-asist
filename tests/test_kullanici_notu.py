@@ -98,7 +98,15 @@ class _KayitRouter:
                                  {"speaker": "male", "tts_tag": "", "text": "Sürüş hissi bunu doğruluyor."}],
                     "yorum_tetikleyici_soru": "Siz alır mıydınız?"}, "m"
         if ad == "critic":
-            return {"score": 9, "approved": True, "feedback": ""}, "m"
+            return {
+                "score": 9,
+                "dimensions": {
+                    name: {"score": 8, "reason": "boyut yeterli."}
+                    for name in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
+                },
+                "approved": True,
+                "feedback": "",
+            }, "m"
         if ad == "metadata":
             return {"reels_baslik": "T", "reels_aciklama": "açıklama", "reels_hashtag": ["#oto"]}, "m"
         if ad == "research":

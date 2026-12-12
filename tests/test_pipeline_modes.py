@@ -49,8 +49,14 @@ def _script():
     }
 
 
-def _critic():
-    return {"score": 8, "approved": True, "feedback": ""}
+def _critic(mode="DUO"):
+    response = {"score": 8, "approved": True, "feedback": ""}
+    if mode == "DUO":
+        response["dimensions"] = {
+            name: {"score": 8, "reason": "boyut yeterli."}
+            for name in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
+        }
+    return response
 
 
 def _metadata():
@@ -110,7 +116,7 @@ def test_explicit_voice_choice_is_persisted_in_canonical_editorial_state():
 @_ses_sure_patch
 @_kelime_patch
 def test_agentic_solo_female_mode(mock_kelime, mock_ses):
-    router = _Router([_detective(), _hook(), _script(), _critic(), _metadata()])
+    router = _Router([_detective(), _hook(), _script(), _critic("SOLO_FEMALE"), _metadata()])
     logs = []
 
     reels, model, plan, script, ses_ok, ses_model, ses_modu, ses_dosyasi, meta = agentic_icerik_uretimi(
@@ -118,6 +124,8 @@ def test_agentic_solo_female_mode(mock_kelime, mock_ses):
     )
 
     assert plan["mode"] == "SOLO_FEMALE"
+    assert ses_ok
+    assert script["critic"]["status"] == "approved", "SOLO keeps the PR #13 scalar Critic contract"
     speakers = {seg.get("speaker") for seg in script["segments"]}
     assert speakers == {"female"}
 
@@ -125,7 +133,7 @@ def test_agentic_solo_female_mode(mock_kelime, mock_ses):
 @_ses_sure_patch
 @_kelime_patch
 def test_agentic_solo_male_mode(mock_kelime, mock_ses):
-    router = _Router([_detective(), _hook(), _script(), _critic(), _metadata()])
+    router = _Router([_detective(), _hook(), _script(), _critic("SOLO_MALE"), _metadata()])
     logs = []
 
     reels, model, plan, script, ses_ok, ses_model, ses_modu, ses_dosyasi, meta = agentic_icerik_uretimi(
@@ -133,6 +141,8 @@ def test_agentic_solo_male_mode(mock_kelime, mock_ses):
     )
 
     assert plan["mode"] == "SOLO_MALE"
+    assert ses_ok
+    assert script["critic"]["status"] == "approved", "SOLO keeps the PR #13 scalar Critic contract"
     speakers = {seg.get("speaker") for seg in script["segments"]}
     assert speakers == {"male"}
 

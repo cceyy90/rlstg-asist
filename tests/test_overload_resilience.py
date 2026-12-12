@@ -170,7 +170,15 @@ class _FlakyAgentRouter:
         if schema is SCRIPT_WRITER_SCHEMA:
             return dict(_SCRIPT), "fake-script"
         if schema is CRITIC_SCHEMA and self.critic_available:
-            return {"score": 8, "approved": True, "feedback": ""}, "fake-critic"
+            return {
+                "score": 8,
+                "dimensions": {
+                    name: {"score": 8, "reason": "boyut yeterli."}
+                    for name in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
+                },
+                "approved": True,
+                "feedback": "",
+            }, "fake-critic"
         raise Exception("503 UNAVAILABLE high demand")
 
 

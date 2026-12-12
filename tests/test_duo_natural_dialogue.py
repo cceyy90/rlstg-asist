@@ -15,6 +15,7 @@ os.environ.setdefault("GEMINI_API_KEY", "test-only")
 
 from core.agentic import (
     _critic_calistir,
+    _duo_ritim_kontrolu,
     _script_writer_calistir,
     _segment_butcesi_olustur,
 )
@@ -182,6 +183,79 @@ class DuoDiyalogPromptTestleri(unittest.TestCase):
         self.assertNotIn("ATIŞMA VE KIŞKIRTMA", solo)
 
 
+class DuoRitimDavranisTestleri(unittest.TestCase):
+    """Gerçek segment içeriğinde ritim kapısının kararlarını sınar."""
+
+    def test_repeated_single_sentence_female_male_exchange_is_rejected(self):
+        lines = [
+            ("female", "Bu otomobil ilk bakışta söylediğimizden daha farklı görünüyor."),
+            ("male", "Ama teknik ayrıntıyı görmeden kesin sonuca varmayalım."),
+            ("female", "Çünkü açılıştaki iddianın kapsamı burada değişmeye başlıyor."),
+            ("male", "Yine de görüntü tek başına bu sonucu kanıtlamıyor."),
+            ("female", "Önce doğrulanmış bilgiyi tahminden dikkatlice ayıralım."),
+            ("male", "O zaman ilk sorunun cevabını birlikte bulabiliriz."),
+            ("female", "Finalde bu ayrımın neden önemli olduğu anlaşılacak."),
+            ("male", "Yani her görünen ayrıntı kesin bilgi değildir."),
+        ]
+        script = {"segments": [
+            {"speaker": speaker, "tts_tag": "", "text": text}
+            for speaker, text in lines
+        ]}
+        result = _duo_ritim_kontrolu(script)
+        self.assertFalse(result["passed"])
+        self.assertEqual("mechanical_single_sentence_alternation", result["reason"])
+        self.assertEqual(8, result["turn_count"])
+        self.assertEqual(1.0, result["single_sentence_ratio"])
+        self.assertEqual(1.0, result["alternation_ratio"])
+
+    def test_multisentence_thought_and_reasoned_reply_are_not_rejected_for_length(self):
+        script = {"segments": [
+            {
+                "speaker": "female", "tts_tag": "[meraklı]",
+                "text": (
+                    "Evde şarj edememek benim için asıl mesele. "
+                    "Aracı seçerken yalnız menzile bakmak yetmiyor. "
+                    "Haftanın planını da buna göre yapmak istemiyorum."
+                ),
+            },
+            {
+                "speaker": "male", "tts_tag": "[düşünerek]",
+                "text": (
+                    "O plan meselesinde sana katılıyorum. "
+                    "Ben de önce nerede şarj edeceğime bakardım. "
+                    "Menzil rakamı tek başına o derdi çözmüyor. "
+                    "Ama kullanımını konuşmadan kesin hüküm vermeyelim. "
+                    "Asıl hesabı kendi rutinin üzerinden yapmak lazım."
+                ),
+            },
+        ]}
+        result = _duo_ritim_kontrolu(script)
+        self.assertTrue(result["passed"])
+        self.assertEqual([3, 5], result["sentence_counts"])
+
+    def test_short_natural_reactions_are_not_ritim_failures(self):
+        script = {"segments": [
+            {"speaker": "female", "tts_tag": "[meraklı]", "text": "Bu doğru mu?"},
+            {"speaker": "male", "tts_tag": "[tepki]", "text": "Oha!"},
+            {"speaker": "female", "tts_tag": "[şaşırarak]", "text": "Yok artık!"},
+            {"speaker": "male", "tts_tag": "[onaylayarak]", "text": "Evet."},
+        ]}
+        result = _duo_ritim_kontrolu(script)
+        self.assertTrue(result["passed"])
+        self.assertTrue(result["short_video_or_reaction_exception"])
+
+    def test_adjacent_same_speaker_segments_are_one_thought_block(self):
+        script = {"segments": [
+            {"speaker": "female", "tts_tag": "[meraklı]", "text": "Bir ayrıntı var."},
+            {"speaker": "female", "tts_tag": "[vurgulu]", "text": "Asıl mesele burada."},
+            {"speaker": "male", "tts_tag": "[düşünerek]", "text": "Onu açıklayayım."},
+        ]}
+        result = _duo_ritim_kontrolu(script)
+        self.assertTrue(result["passed"])
+        self.assertEqual(2, result["turn_count"])
+        self.assertEqual([2, 1], result["sentence_counts"])
+
+
 class TepkiStilleriTestleri(unittest.TestCase):
     """Yeni tepki stilleri İngilizce teslimat notuna çevrilmeli (okunmaz)."""
 
@@ -264,40 +338,39 @@ class QaMonotonlukKontrolTestleri(unittest.TestCase):
     def setUp(self):
         self.qa = qa_promptunu_olustur("dengeli")
 
-    def test_tepki_replikleri_sorgulanıyor(self):
-        self.assertIn("Kısa tepki replikleri", self.qa)
-        self.assertIn("karşılıklı atışma", self.qa)
+    def test_short_reactions_and_complete_turns_are_not_forced(self):
+        self.assertIn("Kısa tepki", self.qa)
+        self.assertIn("belirli tur sayısı zorunlu değil", self.qa)
+        self.assertIn("düşüncesi tamamlanmış replik de kusur değil", self.qa)
 
-    def test_ust_uste_konusma_ve_mekanik_okuma_fail(self):
-        self.assertIn("2-3 tur üst üste", self.qa)
-        self.assertIn("monoton ritim", self.qa)
-        self.assertIn("kadın-erkek-kadın-erkek", self.qa)
-        self.assertNotIn("kışkırtmayan düz anlatım da FAIL", self.qa)
-        self.assertIn("bunlar yok diye FAIL verme", self.qa)
-        self.assertIn("uzun diye FAIL verme", self.qa)
-        self.assertIn("kısa videoda uzun tur zorunlu değildir", self.qa)
-        self.assertIn("tek başına FAIL değildir", self.qa)
+    def test_mechanical_alternation_and_unpaid_hook_are_explicit_failures(self):
+        self.assertIn("1/1 tek-cümle paslaşması", self.qa.casefold())
+        self.assertIn("payoff_check", self.qa)
+        self.assertIn("gerçek payoff", self.qa)
+        self.assertIn("soru işareti", self.qa)
+        self.assertIn("soru", self.qa)
 
-    def test_segment_sayisi_degil_gercek_soz_alma_ve_anlam(self):
-        self.assertIn("SÖZ ALMA BAZINDA", self.qa)
-        self.assertIn("ardışık segmentlerini tek blok say", self.qa)
-        self.assertIn("cevabı değişmeden çalışıyorsa", self.qa)
+    def test_segment_count_does_not_substitute_for_semantic_reciprocity(self):
+        self.assertIn("ardışık segmentlerini tek düşünce bloğu say", self.qa)
+        self.assertIn("Birinin sözünü çıkarınca diğerinin cevabı değişmeden çalışıyorsa", self.qa)
+        self.assertIn("iki monolog", self.qa)
 
-    def test_mevcut_duo_kontrolleri_korunmus(self):
-        self.assertIn("hook→friction→proof→reversal→payoff", self.qa)
-        self.assertIn("şarkıcı düeti", self.qa)
+    def test_final_qa_does_not_inherit_critic_verdict(self):
+        self.assertIn("Critic'in PASS/puanını kanıt veya otomatik onay sayma", self.qa)
+        self.assertIn("curiosity_arc_check", self.qa)
 
 
 class CriticDusunceBlokTestleri(unittest.TestCase):
-    def test_elestirmen_yazari_kisa_paslasmaya_geri_itmez(self):
+    def test_critic_scores_dramaturgy_dimensions_independently(self):
         router = _Router({"score": 8, "approved": True, "feedback": ""})
         _critic_calistir(router, _bos_script(), {}, lambda *_: None)
         prompt = router.prompts[0]
-        self.assertIn("3-5 cümlelik veya daha uzun", prompt)
-        self.assertIn("kısa videoda uzun tur zorunlu değildir", prompt)
-        self.assertIn("eksiklikleri tek başına red gerekçesi değildir", prompt)
-        self.assertIn("önceki kişinin kaygısına/iddiasına", prompt)
-        self.assertIn("ardışık segmentlerini tek söz alma", prompt)
+        for dimension in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff"):
+            with self.subTest(dimension=dimension):
+                self.assertIn(dimension, prompt)
+        self.assertIn("tek bir kritik boyutun eksiğini örtemez", prompt)
+        self.assertIn("Sabit tur/cümle şablonu", prompt)
+        self.assertIn("Birbirinden bağımsız iki monolog düşük puan almalı", prompt)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,12 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("GEMINI_API_KEY", "test-only")
 
-from core.agentic import _critic_onayladi_mi, agentic_icerik_uretimi
+from core.agentic import (
+    _critic_kayitli_onay_gecerli_mi,
+    _critic_onayladi_mi,
+    _critic_yanitini_dogrula,
+    agentic_icerik_uretimi,
+)
 from core.schemas import CRITIC_SCHEMA, SCRIPT_WRITER_SCHEMA
 
 
@@ -16,10 +21,12 @@ class _Router:
         self.responses = list(responses)
         self.calls = 0
         self.requests = []
+        self.prompts = []
 
     def metin_uret(self, *args, **kwargs):
         schema = args[2] if len(args) > 2 else kwargs.get("schema")
         self.requests.append((schema, args[0] if args else kwargs.get("content")))
+        self.prompts.append(args[1] if len(args) > 1 else kwargs.get("prompt", ""))
         response = self.responses[self.calls % len(self.responses)]
         self.calls += 1
         if isinstance(response, Exception):
@@ -57,11 +64,22 @@ def _script(segments, question="Siz ne düşünüyorsunuz?"):
     }
 
 
-def _critic(score, approved, feedback=""):
+def _critic(score, approved, feedback="", dimensions=None):
+    names = ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
+    normalized = {
+        name: {"score": 8, "reason": f"{name} yeterli."}
+        for name in names
+    }
+    for name, value in (dimensions or {}).items():
+        if isinstance(value, dict):
+            normalized[name] = {**normalized.get(name, {}), **value}
+        else:
+            normalized[name] = {"score": value, "reason": f"{name} başarısız; hedefli revizyon gerekli."}
     return {
         "score": score,
+        "dimensions": normalized,
         "approved": approved,
-        "feedback": feedback
+        "feedback": feedback,
     }
 
 
@@ -158,6 +176,35 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
     @_ses_sure_patch
     @_kelime_patch
     @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
+    def test_failed_payoff_dimension_gets_targeted_revision_then_passes(self, mock_tts, mock_kelime, mock_ses):
+        no_payoff = _script([
+            {"speaker": "female", "tts_tag": "", "text": "Açılışta verilen somut soru burada hâlâ cevapsız."},
+            {"speaker": "male", "tts_tag": "", "text": "Siz bu araç hakkında ne düşünüyorsunuz?"},
+        ])
+        paid_off = _script([
+            {"speaker": "female", "tts_tag": "", "text": "Açılıştaki sorunun cevabı artık netleşti."},
+            {"speaker": "male", "tts_tag": "", "text": "Görüntü yalnız bu ayrıntıyı doğruluyor; daha büyük iddia için kanıt yok."},
+        ])
+        low_payoff = _critic(
+            9, True,
+            dimensions={"payoff": {"score": 3, "reason": "Final açılış vaadini karşılamıyor."}},
+        )
+        router = _Router([_detective(), _hook(), no_payoff, low_payoff, paid_off, _critic(8, True), _metadata()])
+        result = agentic_icerik_uretimi(
+            router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+            mod_karari={"mode": "DUO"},
+        )
+
+        self.assertTrue(result[4])
+        self.assertEqual("approved", result[3]["critic"]["status"])
+        self.assertEqual(2, router.call_count(SCRIPT_WRITER_SCHEMA))
+        self.assertEqual(2, router.call_count(CRITIC_SCHEMA))
+        self.assertIn("Payoff 3/10", router.prompts[4])
+        self.assertEqual(1, mock_tts.call_count)
+
+    @_ses_sure_patch
+    @_kelime_patch
+    @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
     def test_critic_approve_no_rewrite(self, mock_tts, mock_kelime, mock_ses):
         """Critic onay verirse yeniden yazım olmamalı."""
         good_script = _script([
@@ -236,6 +283,156 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         for response in (_critic(8, False, "Çelişkili"), _critic(4, True, "Çelişkili")):
             with self.subTest(response=response):
                 self._assert_unverified_critic(response, "inconsistent_decision", mock_tts)
+
+    def test_a_supported_paid_promise_can_pass_the_critic_payoff_dimension(self):
+        response = _critic(
+            9, True,
+            dimensions={"payoff": {"score": 8, "reason": "Final, açılıştaki soruyu doğrulanmış ayrıntıyla yanıtlıyor."}},
+        )
+        state, error = _critic_yanitini_dogrula(response)
+        self.assertIsNone(error)
+        self.assertTrue(state["approved"])
+        self.assertEqual(8, state["dimensions"]["payoff"]["score"])
+
+    def test_high_general_score_cannot_hide_a_failed_critical_dimension(self):
+        response = _critic(
+            9, True,
+            dimensions={"payoff": 3},
+        )
+        state, error = _critic_yanitini_dogrula(response)
+        self.assertIsNone(error)
+        self.assertFalse(state["approved"])
+        self.assertEqual(["payoff"], [item["dimension"] for item in state["dimension_failures"]])
+        self.assertIn("Payoff 3/10", state["feedback"])
+        self.assertFalse(_critic_onayladi_mi(response))
+        self.assertFalse(_critic_kayitli_onay_gecerli_mi({
+            "status": "approved", "score": 9, "approved": True, "evaluations": 1,
+            "dimensions": response["dimensions"],
+        }))
+
+    def test_critic_blank_dimension_reason_is_unverifiable(self):
+        response = _critic(8, True, dimensions={"payoff": {"score": 8, "reason": "   "}})
+        state, error = _critic_yanitini_dogrula(response)
+        self.assertIsNone(state)
+        self.assertEqual("schema_error", error)
+
+        stored = {
+            "status": "approved", "score": 8, "approved": True, "evaluations": 1,
+            "dimensions": response["dimensions"],
+        }
+        self.assertFalse(_critic_kayitli_onay_gecerli_mi(stored))
+
+    def test_solo_critic_keeps_pr13_scalar_approval_contract(self):
+        response = {"score": 8, "approved": True, "feedback": ""}
+        state, error = _critic_yanitini_dogrula(response, mod="SOLO_FEMALE")
+        self.assertIsNone(error)
+        self.assertTrue(state["approved"])
+        self.assertTrue(_critic_onayladi_mi(response, mod="SOLO_MALE"))
+        self.assertFalse(_critic_onayladi_mi(response, mod="DUO"))
+
+        stored = {"status": "approved", "score": 8, "approved": True, "evaluations": 1}
+        self.assertTrue(_critic_kayitli_onay_gecerli_mi(stored, mod="SOLO_FEMALE"))
+        self.assertFalse(_critic_kayitli_onay_gecerli_mi(stored, mod="DUO"))
+
+        with_low_duo_dimensions = _critic(8, True, dimensions={"payoff": 2})
+        self.assertTrue(_critic_onayladi_mi(with_low_duo_dimensions, mod="SOLO_FEMALE"))
+        self.assertFalse(_critic_onayladi_mi(with_low_duo_dimensions, mod="DUO"))
+
+    @_ses_sure_patch
+    @_kelime_patch
+    @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
+    def test_repeated_one_sentence_speaker_alternation_gets_targeted_writer_revision(self, mock_tts, mock_kelime, mock_ses):
+        mechanical = _script([
+            {"speaker": "female", "tts_tag": "", "text": "Bu otomobil ilk bakışta rakamlarıyla herkesi şaşırtıyor."},
+            {"speaker": "male", "tts_tag": "", "text": "Ama bu rakamın nereden geldiğini de birlikte anlamalıyız."},
+            {"speaker": "female", "tts_tag": "", "text": "Çünkü videoda görünen ayrıntı hikâyeyi başka yere götürüyor."},
+            {"speaker": "male", "tts_tag": "", "text": "Yine de asıl sonucu yalnızca görüntüden çıkarmak doğru olmaz."},
+            {"speaker": "female", "tts_tag": "", "text": "Önce doğrulanmış bilgiyi, tahminden dikkatlice ayırmak gerekiyor."},
+            {"speaker": "male", "tts_tag": "", "text": "Bu ayrım yapılınca ilk iddianın kapsamı da değişiyor."},
+            {"speaker": "female", "tts_tag": "", "text": "Son bölümde başlangıçtaki soruya daha sağlam cevap bulacağız."},
+            {"speaker": "male", "tts_tag": "", "text": "Yani gördüğümüz her şeyi kesin sonuç diye anlatamayız."},
+        ])
+        revised = _script([
+            {"speaker": "female", "tts_tag": "[meraklı]", "text": "Bu görüntü bana tek bir soru sorduruyor: ilk iddia gerçekten videonun gösterdiği şey mi? Önce cevabı vermeyeyim; çünkü küçük ayrıntı kararın yönünü değiştiriyor."},
+            {"speaker": "male", "tts_tag": "[düşünerek]", "text": "Haklısın, görüntü tek başına kesin sonucu kanıtlamıyor. Ama az önceki ayrıntı, iddianın hangi kısmını doğrulayabileceğimizi daraltıyor."},
+            {"speaker": "female", "tts_tag": "[net]", "text": "O zaman açılıştaki sorunun cevabı şu: görüntü merak uyandırıyor, fakat kanıtlamadığı sonucu vaat etmemeliyiz."},
+        ])
+        router = _Router([_detective(), _hook(), mechanical, revised, _critic(8, True), _metadata()])
+
+        with patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5)), \
+             patch("core.agentic._ses_suresini_al", return_value=25.0):
+            result = agentic_icerik_uretimi(
+                router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+                mod_karari={"mode": "DUO"},
+            )
+
+        self.assertTrue(result[4])
+        self.assertEqual("ready", result[3]["status"])
+        self.assertEqual(2, router.call_count(SCRIPT_WRITER_SCHEMA))
+        self.assertEqual(1, router.call_count(CRITIC_SCHEMA))
+        self.assertIn("Deterministik DUO ritim kapısı", router.prompts[3])
+        self.assertEqual(1, mock_tts.call_count)
+        self.assertTrue(result[3]["rhythm_check"]["passed"])
+
+    @_ses_sure_patch
+    @_kelime_patch
+    @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
+    def test_rhythm_revision_that_still_alternates_is_not_approved(self, mock_tts, mock_kelime, mock_ses):
+        lines = [
+            ("female", "Bu araç ilk bakışta söylediğimizden daha farklı görünüyor."),
+            ("male", "Ama teknik ayrıntıyı görmeden kesin sonuca varmayalım."),
+            ("female", "Çünkü açılıştaki iddianın kapsamı burada değişmeye başlıyor."),
+            ("male", "Yine de görüntü tek başına bu sonucu kanıtlamıyor."),
+            ("female", "Önce doğrulanmış bilgiyi tahminden dikkatlice ayıralım."),
+            ("male", "O zaman ilk sorunun cevabını birlikte bulabiliriz."),
+            ("female", "Finalde bu ayrımın neden önemli olduğu anlaşılacak."),
+            ("male", "Yani her görünen ayrıntı kesin bilgi değildir."),
+        ]
+        still_mechanical = _script([
+            {"speaker": speaker, "tts_tag": "", "text": text}
+            for speaker, text in lines
+        ])
+        router = _Router([_detective(), _hook(), still_mechanical, still_mechanical, _critic(9, True), _metadata()])
+        result = agentic_icerik_uretimi(
+            router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+            mod_karari={"mode": "DUO"},
+        )
+
+        self.assertFalse(result[4])
+        self.assertEqual("quality_failed", result[3]["status"])
+        self.assertEqual("duo_rhythm_revision_failed", result[3]["quality_failure"]["reason"])
+        self.assertEqual(2, router.call_count(SCRIPT_WRITER_SCHEMA))
+        self.assertEqual(0, router.call_count(CRITIC_SCHEMA), "Ritim kusuru sürerken Critic onayı aranmaz")
+        self.assertEqual(0, mock_tts.call_count)
+
+    @_ses_sure_patch
+    @_kelime_patch
+    @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
+    def test_independent_monologues_fail_reciprocity_and_never_reach_tts(self, mock_tts, mock_kelime, mock_ses):
+        monologues = _script([
+            {"speaker": "female", "tts_tag": "", "text": "Bu tasarımı beğeniyorum. Kabin ferah duruyor. Renkler de güzel seçilmiş."},
+            {"speaker": "male", "tts_tag": "", "text": "Motor hacmi iki litre. Şanzıman otomatik. Bagaj da geniş görünüyor."},
+            {"speaker": "female", "tts_tag": "", "text": "Benim için önemli olan günlük kullanım rahatlığı. Uzun yolda konfor isterim."},
+            {"speaker": "male", "tts_tag": "", "text": "Jantlar yirmi inç. Ekran büyük. Farlar da oldukça keskin."},
+        ])
+        low_reciprocity = _critic(9, True, dimensions={"dialogue_reciprocity": 3})
+        router = _Router([
+            _detective(), _hook(), monologues, low_reciprocity,
+            monologues, low_reciprocity, _metadata(),
+        ])
+        result = agentic_icerik_uretimi(
+            router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+            mod_karari={"mode": "DUO"},
+        )
+
+        self.assertFalse(result[4])
+        self.assertEqual("quality_failed", result[3]["status"])
+        self.assertEqual("rejected_after_revision", result[3]["critic"]["reason"])
+        self.assertEqual(3, result[3]["critic"]["dimension_failures"][0]["score"])
+        self.assertIn("Dialogue reciprocity 3/10", router.prompts[4])
+        self.assertEqual(2, router.call_count(CRITIC_SCHEMA))
+        self.assertEqual(2, router.call_count(SCRIPT_WRITER_SCHEMA))
+        self.assertEqual(0, mock_tts.call_count)
 
     @_ses_sure_patch
     @_kelime_patch
@@ -317,6 +514,37 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
                 self.assertEqual(5, router.calls)
                 self.assertEqual(0, mock_tts.call_count)
 
+    @patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(80, 72, 88, 2.5, 5))
+    @patch("core.agentic._ses_suresini_al", return_value=25.0)
+    @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
+    def test_avatr_80_88_126_word_budget_never_reaches_tts(self, mock_tts, mock_ses, mock_kelime):
+        # Depoda Avatr'ın kaynak senaryosu/konuşmacı etiketleri bulunmuyor; bu
+        # sentetik gövde yalnızca belirtilen 80/88/126 kelime sınırını sınar.
+        overlong = _script([
+            {"speaker": "female", "tts_tag": "", "text": " ".join(["sözcük"] * 126)},
+        ], question="")
+        router = _Router([
+            _detective(), _hook(), overlong, _critic(8, True),
+            overlong, _critic(8, True), overlong, _critic(8, True), _metadata(),
+        ])
+        logs = []
+
+        result = agentic_icerik_uretimi(
+            router, {}, {}, {}, 30, "dengeli", "Autonoe", logs.append,
+            mod_karari={"mode": "DUO"},
+        )
+
+        script = result[3]
+        self.assertFalse(result[4])
+        self.assertEqual("quality_failed", script["status"])
+        self.assertEqual("word_count_outside_tolerance", script["quality_failure"]["reason"])
+        self.assertEqual(126, script["quality_failure"]["word_count"])
+        self.assertEqual(80, script["quality_failure"]["target_words"])
+        self.assertEqual(3, router.call_count(SCRIPT_WRITER_SCHEMA), "ilk üretim + iki izinli yeniden yazım")
+        self.assertEqual(3, router.call_count(CRITIC_SCHEMA))
+        self.assertEqual(0, mock_tts.call_count, "kelime toleransı dışındaki son sürüm TTS'e ulaşmamalı")
+        self.assertTrue(any("TTS başlatılmıyor" in line for line in logs))
+
     @_ses_sure_patch
     @_kelime_patch
     @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
@@ -380,7 +608,7 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
 
         router = _Router([
             _detective(), _hook(), script_data,
-            _critic(8, True),
+            {"score": 8, "approved": True, "feedback": ""},
             _metadata()
         ])
         logs = []
@@ -404,7 +632,7 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
 
         router = _Router([
             _detective(), _hook(), script_data,
-            _critic(8, True),
+            {"score": 8, "approved": True, "feedback": ""},
             _metadata()
         ])
         logs = []

@@ -84,7 +84,15 @@ class _AgenticRouter:
                 "yorum_tetikleyici_soru": "Siz alır mıydınız?",
             }, "m"
         if "score" in props:
-            return {"score": 8, "approved": True, "feedback": ""}, "m"
+            return {
+                "score": 8,
+                "dimensions": {
+                    name: {"score": 8, "reason": "boyut yeterli."}
+                    for name in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
+                },
+                "approved": True,
+                "feedback": "",
+            }, "m"
         return {"reels_baslik": "T", "reels_aciklama": "açıklama", "reels_hashtag": ["#oto"]}, "m"
 
     def ses_uret(self, text, voice, output, log, hiz_carpani=1.0, **kwargs):
@@ -107,7 +115,13 @@ def _agentic_result(wav, mode="DUO"):
         "status": "ready",
         "segments": speakers,
         "contract": {"mode": mode},
-        "critic": {"status": "approved", "score": 8, "approved": True, "evaluations": 1},
+        "critic": {
+            "status": "approved", "score": 8, "approved": True, "evaluations": 1,
+            "dimensions": {
+                name: {"score": 8, "reason": "boyut yeterli."}
+                for name in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
+            },
+        },
     }
     return (
         {"seslendirme_metni": "metin", "kapak_basliklari": [], "turkiye_ilgi_kancasi": "kanca"},
@@ -126,8 +140,11 @@ def _qa_pass():
     return {
         "tone_check": "PASS: seçilen ton korunuyor",
         "viral_priority_check": "PASS: ana açı merkezde",
+        "hook_check": "PASS: somut vaat var ve cevap hemen verilmiyor",
+        "curiosity_arc_check": "PASS: bilgi aşamalı gelişiyor",
+        "payoff_check": "PASS: final açılış vaadini karşılıyor",
         "duo_check": "PASS: diyalog karşılıklı ve doğal",
-        "tts_check": "PASS: replikler doğal konuşma ritminde",
+        "tts_check": "PASS: söz alma ritmi doğal, TTS transkripti korunuyor",
         "repetition_check": "PASS: gereksiz tekrar yok",
         "overall": "PASS",
         "regeneration_targets": [],
@@ -443,18 +460,17 @@ class FinalQaFailureTests(unittest.TestCase):
             if os.path.exists(wav):
                 os.remove(wav)
 
-    def test_valid_qa_response_remains_pass(self):
-        state, model, _logs = self._run_qa(_qa_pass())
+    def test_final_qa_with_paid_opening_promise_and_curiosity_arc_remains_pass(self):
+        qa = _qa_pass()
+        qa.update({
+            "hook_check": "PASS: somut vaat açılışta kuruluyor, cevabı hemen vermiyor",
+            "curiosity_arc_check": "PASS: orta bölüm yeni kanıtla vaadi daraltıp geliştiriyor",
+            "payoff_check": "PASS: final başlangıçtaki soruyu kanıta dayalı biçimde yanıtlıyor",
+        })
+        state, model, _logs = self._run_qa(qa)
         self.assertEqual("PASS", state["overall"])
         self.assertNotIn("qa_unavailable", state)
         self.assertEqual("fake-model", model)
-
-        bare_verdicts = _qa_pass()
-        bare_verdicts["duo_check"] = "pass"
-        bare_verdicts["tts_check"] = "PASS   "
-        state, _model, _logs = self._run_qa(bare_verdicts)
-        self.assertEqual("PASS", state["overall"])
-        self.assertNotIn("qa_unavailable", state)
 
         for overall in ("PASS: tüm kontroller geçti", "✅ PASS: tüm kontroller geçti"):
             with self.subTest(overall=overall):
@@ -502,7 +518,7 @@ class FinalQaFailureTests(unittest.TestCase):
         self.assertEqual("parse_error", broken["qa_error_type"])
 
     def test_contradictory_qa_pass_with_any_failing_duo_required_check_is_not_pass(self):
-        for check in ("duo_check", "tts_check", "repetition_check"):
+        for check in ("hook_check", "curiosity_arc_check", "payoff_check", "duo_check", "tts_check", "repetition_check"):
             with self.subTest(check=check):
                 qa = _qa_pass()
                 qa[check] = "FAIL: somut kalite sorunu"
@@ -510,6 +526,26 @@ class FinalQaFailureTests(unittest.TestCase):
                 self.assertEqual("FAIL", state["overall"])
                 self.assertEqual("PASS", state["overall_model"])
                 self.assertNotIn("qa_unavailable", state)
+
+    def test_final_qa_mechanical_rhythm_and_unpaid_opening_block_pass(self):
+        qa = _qa_pass()
+        qa.update({
+            "tts_check": "FAIL: tek cümlelik kadın/erkek dönüşleri mekanik paslaşma yaratıyor.",
+            "payoff_check": "FAIL: açılışta verilen merak vaadi finalde karşılanmıyor.",
+            "overall": "PASS",  # Çelişkili genel karar iki FAIL'i örtemez.
+            "regeneration_targets": [],
+        })
+        state, _model, _logs = self._run_qa(qa)
+        overall, targets, failing = _qa_sonucunu_coz(
+            state, {"seslendirme_metni": "Başlangıç vaadi cevapsız kaldı."},
+            30, lambda *_: None, expected_mode="DUO",
+        )
+        self.assertEqual("FAIL", state["overall"])
+        self.assertEqual("FAIL", overall)
+        self.assertIn("tts_check", failing)
+        self.assertIn("payoff_check", failing)
+        self.assertIn("VOICEOVER_FAIL", targets)
+        self.assertIn("DUO_SCRIPT_FAIL", targets)
 
     def test_ambiguous_overall_prefix_is_not_a_qa_verdict(self):
         for value in (
@@ -532,9 +568,12 @@ class FinalQaFailureTests(unittest.TestCase):
         self.assertEqual("schema_error", result[10]["qa_error_type"])
         self.assertEqual("unverified", result[10]["qa_status"])
 
-    def test_duo_qa_requires_explicit_duo_tts_and_repetition_verdicts(self):
-        invalid_values = (None, "", "   ", "belirsiz", "N/A", "PASSWORD", "FAILSAFE", "PASS/FAIL", "PASS veya FAIL")
-        for check in ("duo_check", "tts_check", "repetition_check"):
+    def test_duo_qa_requires_verifiable_duo_hook_arc_tts_and_repetition_verdicts(self):
+        invalid_values = (
+            None, "", "   ", "belirsiz", "N/A", "PASSWORD", "FAILSAFE", "PASS/FAIL", "PASS veya FAIL",
+            "PASS", "FAIL", "PASS: ok", "FAIL: bad",
+        )
+        for check in ("hook_check", "curiosity_arc_check", "payoff_check", "duo_check", "tts_check", "repetition_check"):
             with self.subTest(check=check, kind="missing"):
                 qa = _qa_pass()
                 qa.pop(check)
@@ -572,7 +611,7 @@ class FinalQaFailureTests(unittest.TestCase):
             "FAIL: ilk hüküm. PASS!",
             "PASS: ilk hüküm. PASS?",
         )
-        for check in ("duo_check", "tts_check", "repetition_check"):
+        for check in ("hook_check", "curiosity_arc_check", "payoff_check", "duo_check", "tts_check", "repetition_check"):
             for value in double_verdicts:
                 with self.subTest(check=check, value=value):
                     qa = _qa_pass()
@@ -587,15 +626,13 @@ class FinalQaFailureTests(unittest.TestCase):
 
     def test_duo_qa_accepts_single_verdict_with_natural_explanation(self):
         examples = (
-            ("PASS", "PASS"),
-            ("PASS: karşılıklı ve doğal diyalog", "PASS"),
-            ("pass: küçük harf hüküm ve açıklama", "PASS"),
+            ("PASS: karşılıklı cevaplar önceki kaygıya bağlı", "PASS"),
+            ("pass: küçük harf hüküm; iki replik aynı konuya yanıt veriyor", "PASS"),
             ("PASS: Önceki FAIL bulgusu giderildi; DUO_SCRIPT_FAIL hedefi yok.", "PASS"),
-            ("FAIL", "FAIL"),
-            ("FAIL: iki bağımsız monolog", "FAIL"),
+            ("FAIL: iki bağımsız monolog var, önceki söz yanıtı değiştirmiyor", "FAIL"),
             ("fail: tekrar var; önceki PASS artık geçerli değil", "FAIL"),
         )
-        for check in ("duo_check", "tts_check", "repetition_check"):
+        for check in ("hook_check", "curiosity_arc_check", "payoff_check", "duo_check", "tts_check", "repetition_check"):
             for value, overall in examples:
                 with self.subTest(check=check, value=value):
                     qa = _qa_pass()
@@ -607,7 +644,7 @@ class FinalQaFailureTests(unittest.TestCase):
                     self.assertEqual("fake-model", model)
 
     def test_duo_missing_required_check_stops_real_qa_loop_without_regen(self):
-        for check in ("duo_check", "tts_check", "repetition_check"):
+        for check in ("hook_check", "curiosity_arc_check", "payoff_check", "duo_check", "tts_check", "repetition_check"):
             with self.subTest(check=check):
                 qa = _qa_pass()
                 qa.pop(check)
@@ -685,6 +722,42 @@ class FinalQaFailureTests(unittest.TestCase):
 
 
 class SoloDuoQaGuardTests(unittest.TestCase):
+    def test_solo_ignores_duo_only_curiosity_and_payoff_checks(self):
+        failures = (
+            ("curiosity_arc_check", "CURIOSITY_ARC_FAIL"),
+            ("payoff_check", "PAYOFF_FAIL"),
+        )
+        for mode in ("SOLO_FEMALE", "SOLO_MALE"):
+            for check, alias in failures:
+                with self.subTest(mode=mode, check=check):
+                    qa_state = {
+                        "overall": "FAIL",
+                        "regeneration_targets": [alias],
+                        check: "FAIL: açılış vaadi geliştirilmedi ve sonuçla karşılanmadı",
+                    }
+                    qa_state = _solo_duo_qa_korumasini_uygula(qa_state, mode, lambda *_: None)
+                    overall, targets, failing = _qa_sonucunu_coz(
+                        qa_state, {}, 30, lambda *_: None, expected_mode=mode,
+                    )
+                    self.assertEqual("PASS", overall)
+                    self.assertEqual([], targets)
+                    self.assertEqual({}, failing)
+                    self.assertIn(check, qa_state["ignored_qa_checks"])
+                    self.assertIn(alias, qa_state["ignored_qa_targets"])
+
+    def test_real_qa_does_not_apply_duo_only_arc_checks_to_solo(self):
+        for check in ("curiosity_arc_check", "payoff_check"):
+            with self.subTest(check=check):
+                qa = _qa_pass()
+                qa[check] = "FAIL: bu alan SOLO için uygulanamaz"
+                state, _model = _qa_calistir(
+                    _FakeRouter(qa), {}, {}, {}, {"seslendirme_metni": "metin"}, {}, {}, 30,
+                    lambda *_: None, duo_plan={"mode": "SOLO_FEMALE"},
+                    duo_script={"contract": {"mode": "SOLO_FEMALE"}},
+                )
+                self.assertEqual("PASS", state["overall"])
+                self.assertNotIn("qa_unavailable", state)
+
     def test_concrete_voiceover_fact_and_caption_failures_remain_blocking(self):
         failures = {
             "tts_check": ("FAIL: seslendirme cümlesi kesilmiş", "VOICEOVER_FAIL"),

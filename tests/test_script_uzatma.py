@@ -71,7 +71,15 @@ def _hook():
 
 
 def _critic(score=8, approved=True, feedback=""):
-    return {"score": score, "approved": approved, "feedback": feedback}
+    return {
+        "score": score,
+        "dimensions": {
+            name: {"score": 8, "reason": "boyut yeterli."}
+            for name in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
+        },
+        "approved": approved,
+        "feedback": feedback,
+    }
 
 
 def _metadata():
@@ -130,7 +138,9 @@ def _uzatmis_script(satir_sayisi=15):
     segments = [dict(s) for s in base["segments"]]
     speaker = "male"
     for i in range(satir_sayisi):
-        speaker = "female" if speaker == "male" else "male"
+        # Tests exercise word-count policy, not deliberate 1/1 alternation.
+        # Consecutive same-speaker continuation is normalized into a thought block.
+        speaker = "female" if (i // 2) % 2 == 0 else "male"
         segments.append({
             "speaker": speaker,
             "tts_tag": "[vurgulu]" if i % 3 == 0 else "",
@@ -154,7 +164,9 @@ def _uzun_script():
     segments = []
     speaker = "female"
     for i in range(2 * len(_DOLGU_SATIRLARI)):
-        speaker = "female" if speaker == "male" else "male"
+        # Long scripts used for the length gate keep multi-sentence thought blocks;
+        # mechanical sentence-by-sentence alternation has separate dedicated tests.
+        speaker = "female" if (i // 2) % 2 == 0 else "male"
         segments.append({"speaker": speaker, "tts_tag": "", "text": _DOLGU_SATIRLARI[i % len(_DOLGU_SATIRLARI)]})
     return {"segments": segments, "yorum_tetikleyici_soru": "Siz bu fiyata alırdınız mı?"}
 
@@ -201,7 +213,7 @@ class UzatmaStratejiTestleri(unittest.TestCase):
         self.assertIn("MÜKERRETTİR", uzatma_prompts[0])
         self.assertIn("Kapanış sorusu REPLİK DEĞİLDİR", uzatma_prompts[0])
         # Son senaryo uzatılmış hâli: TTS de uzatılmış senaryoyla bir kez üretildi.
-        self.assertEqual(len(script["segments"]), 18)  # 17 segment + kapanış sorusu
+        self.assertEqual(len(script["segments"]), 11)  # normalized thought blocks + closing question
         self.assertEqual(tts_n, 1)
         # Kelime kontrolü aralıkta bitti.
         son_kontrol = [l for l in logs if "uzunluk kontrolü" in l]
@@ -251,23 +263,23 @@ class UzatmaStratejiTestleri(unittest.TestCase):
         metin = reels["seslendirme_metni"]
         self.assertEqual(metin.count("Siz bu fiyata alırdınız mı?"), 1, "soru iki kez okunmamalı")
         self.assertTrue(metin.rstrip().endswith("Siz bu fiyata alırdınız mı?"))
-        # 17 gövde segment + 1 alan sorusu repliği
-        self.assertEqual(len(script["segments"]), 18)
+        # Same-speaker continuation is merged, then the single closing question remains.
+        self.assertEqual(len(script["segments"]), 11)
 
-    def test_tum_uzatmalar_gecersizse_onceki_senaryo_tssle_devam(self):
-        """İki uzatma da açılışı korumazsa: en iyi mevcut (orijinal) senaryo TTS'e gider, üretim ölmez."""
+    def test_tum_uzatmalar_gecersizse_kelime_toleransi_disindaki_orijinal_script_bloklanir(self):
+        """İki başarısız uzatmadan sonra kısa özgün metin korunur ama TTS'e geçmez."""
         reels, script, logs, router, tts_n = self._calistir([
             _detective(), _hook(), _kisali_script(), _critic(),
             _gecersiz_uzatma(), _gecersiz_uzatma(satir_sayisi=18), _metadata(),
         ])
-        self.assertTrue(any("Uzatma üretimi geçersiz" in l for l in logs))
-        self.assertTrue(any("hala düzeltilemedi" in l for l in logs))
-        self.assertTrue(any("en iyi mevcut senaryo ile devam" in l for l in logs))
-        # TTS orijinal kısa senaryoyla (2 segment + soru) yine de üretildi.
-        self.assertEqual(tts_n, 1)
-        self.assertEqual(len(script["segments"]), 3)
-        self.assertTrue(script["critic"]["reused"])
-        self.assertEqual(1, sum("trol, şüpheci" in prompt for prompt in router.prompts))
+        self.assertTrue(any("Uzatma üretimi geçersiz" in line for line in logs))
+        self.assertTrue(any("hala düzeltilemedi" in line for line in logs))
+        self.assertTrue(any("en iyi mevcut senaryo ile devam" in line for line in logs))
+        self.assertEqual(1, sum("Beş boyutu birbirinden BAĞIMSIZ" in prompt for prompt in router.prompts))
+        self.assertTrue(script.get("critic", {}).get("reused"), "değişmeyen senaryo aynı Critic onayını güvenle kullanabilir")
+        self.assertEqual("quality_failed", script["status"])
+        self.assertEqual("word_count_outside_tolerance", script["quality_failure"]["reason"])
+        self.assertEqual(0, tts_n, "kelime toleransı dışındaki son sürüm TTS'e ulaşmamalı")
 
     def test_uzun_script_kisaltma_ile_yeniden_yazilir(self):
         """Aralığın üstünde kalan senaryo 'ÇOK UZUN' talimatıyla yeniden yazar (uzatma kullanılmaz)."""
@@ -279,8 +291,10 @@ class UzatmaStratejiTestleri(unittest.TestCase):
         ])
         self.assertTrue(any("ÇOK UZUN" in p for p in router.prompts), "ikinci yazımda kısaltma talimatı olmalı")
         self.assertFalse(any("SENARYO UZATMA" in p for p in router.prompts), "uzun senaryoda uzatma stratejisi kullanılmaz")
-        self.assertTrue(any("hala düzeltilemedi" in l for l in logs))
-        self.assertEqual(tts_n, 1)
+        self.assertTrue(any("TTS başlatılmıyor" in line for line in logs))
+        self.assertEqual("quality_failed", script["status"])
+        self.assertEqual("word_count_outside_tolerance", script["quality_failure"]["reason"])
+        self.assertEqual(0, tts_n, "kelime toleransı dışındaki son sürüm TTS'e ulaşmamalı")
 
     def test_ilk_prompt_sure_soylesmesi_ve_cumle_butcesi_icerir(self):
         """İlk yazım promptu somut süre sözleşmesi + CÜMLE-TABANLI bütçe taşır;

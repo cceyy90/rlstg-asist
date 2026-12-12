@@ -32,7 +32,7 @@ class DuoAudioTests(unittest.TestCase):
         self.assertNotIn("[curious]", transcript)
         self.assertNotIn("[confident]", transcript)
 
-    def test_transcript_preserves_consecutive_speaker_turns(self):
+    def test_adjacent_same_speaker_segments_merge_without_losing_real_switches(self):
         segments = [
             {"speaker": "male", "text": "Bir saniye."},
             {"speaker": "male", "text": "Rakamın devamı daha ilginç."},
@@ -41,11 +41,63 @@ class DuoAudioTests(unittest.TestCase):
         self.assertEqual(
             _duo_transcript(segments).split("\n"),
             [
-                "Charon: Bir saniye.",
-                "Charon: Rakamın devamı daha ilginç.",
+                "Charon: Bir saniye. Rakamın devamı daha ilginç.",
                 "Autonoe: İşte şimdi oldu.",
             ],
         )
+
+    def test_duo_tts_payload_merges_same_speaker_continuation(self):
+        segments = [
+            {"speaker": "male", "text": "Bir saniye.", "tts_tag": "[meraklı]"},
+            {"speaker": "male", "text": "Rakamın devamı daha ilginç.", "tts_tag": "[vurgulu]"},
+            {"speaker": "male", "text": "İşte asıl ayrıntı bu.", "tts_tag": "[vurgulu]"},
+            {"speaker": "female", "text": "Şimdi anladım.", "tts_tag": "[şaşırarak]"},
+        ]
+        router = Mock()
+        router.coklu_ses_uret.return_value = (True, "fake-tts")
+        self.assertEqual(duo_ses_uret(router, segments, "unused.wav", lambda *_: None), (True, "fake-tts"))
+        transcript, _speakers, *_args = router.coklu_ses_uret.call_args.args
+        kwargs = router.coklu_ses_uret.call_args.kwargs
+        structured = kwargs["segments"]
+        self.assertEqual(transcript.split("\n"), [
+            "Charon: Bir saniye. Rakamın devamı daha ilginç. İşte asıl ayrıntı bu.",
+            "Autonoe: Şimdi anladım.",
+        ])
+        self.assertEqual(len(structured), 2)
+        self.assertEqual(structured[0]["text"], "Bir saniye. Rakamın devamı daha ilginç. İşte asıl ayrıntı bu.")
+        self.assertEqual(structured[0]["speaker"], "Charon")
+        self.assertEqual(structured[1]["speaker"], "Autonoe", "farklı konuşmacılar birleştirilmemeli")
+        self.assertEqual(structured[1]["text"], "Şimdi anladım.")
+
+        curious = "curious, a slight rise if the line is a question"
+        emphatic = "stress the key claim; slightly slower and firmer on the important words, then return to conversational pace"
+        male_style = structured[0]["style"]
+        self.assertIn(curious, male_style, "ilk tts_tag'in anlamı TTS style'ında kalmalı")
+        self.assertIn(emphatic, male_style, "sonraki farklı tts_tag'in anlamı TTS style'ına eklenmeli")
+        self.assertEqual(male_style.count(curious), 1)
+        self.assertEqual(male_style.count(emphatic), 1, "tekrarlanan etiket ikinci kez eklenmemeli")
+        self.assertIn("brief genuine surprise", structured[1]["style"])
+        self.assertNotIn("brief genuine surprise", male_style)
+        self.assertEqual(kwargs["teslimat"].count(curious), 1)
+        self.assertEqual(kwargs["teslimat"].count(emphatic), 1)
+
+    def test_invalid_intervening_speaker_does_not_split_a_valid_thought_block(self):
+        segments = [
+            {"speaker": "male", "text": "Bir saniye."},
+            {"speaker": "robot", "text": "Bu segment kullanılmamalı."},
+            {"speaker": "male", "text": "Rakamın devamı daha ilginç."},
+            {"speaker": "female", "text": "Şimdi anladım."},
+        ]
+        router = Mock()
+        router.coklu_ses_uret.return_value = (True, "fake-tts")
+        self.assertEqual(duo_ses_uret(router, segments, "unused.wav", lambda *_: None), (True, "fake-tts"))
+        transcript, *_args = router.coklu_ses_uret.call_args.args
+        structured = router.coklu_ses_uret.call_args.kwargs["segments"]
+        self.assertEqual(transcript.split("\n"), [
+            "Charon: Bir saniye. Rakamın devamı daha ilginç.",
+            "Autonoe: Şimdi anladım.",
+        ])
+        self.assertEqual(len(structured), 2)
 
     def test_three_sentence_thought_and_five_sentence_reply_reach_tts_intact(self):
         thought = (
