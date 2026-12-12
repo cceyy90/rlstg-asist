@@ -266,6 +266,8 @@ class UzatmaStratejiTestleri(unittest.TestCase):
         # TTS orijinal kısa senaryoyla (2 segment + soru) yine de üretildi.
         self.assertEqual(tts_n, 1)
         self.assertEqual(len(script["segments"]), 3)
+        self.assertTrue(script["critic"]["reused"])
+        self.assertEqual(1, sum("trol, şüpheci" in prompt for prompt in router.prompts))
 
     def test_uzun_script_kisaltma_ile_yeniden_yazilir(self):
         """Aralığın üstünde kalan senaryo 'ÇOK UZUN' talimatıyla yeniden yazar (uzatma kullanılmaz)."""

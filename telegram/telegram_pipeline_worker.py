@@ -287,10 +287,10 @@ def _extract_media_lines(warnings):
 
 def _qa_final_label(result):
     qa = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
+    if qa.get("qa_unavailable"):
+        return f"FAIL (QA doğrulanamadı: {qa.get('qa_error_type') or 'unknown'})"
     if not result.get("qa_pass"):
         return "FAIL"
-    if qa.get("qa_unavailable"):
-        return "PASS (QA modeli erişilemedi; yapısal kontroller)"
     nonblocking = qa.get("nonblocking_targets") or []
     if nonblocking:
         return f"PASS (uyarılı: {', '.join(str(x) for x in nonblocking)})"
@@ -303,6 +303,10 @@ def _qa_issue_lines(qa, limit=6):
     if not isinstance(qa, dict):
         return []
     lines = []
+    if qa.get("qa_unavailable"):
+        error_type = _scrub(str(qa.get("qa_error_type") or "unknown"))
+        reason = _scrub(str(qa.get("reason") or "Final QA sonucu kullanılamıyor"))[:180]
+        lines.append(f"• Final QA doğrulanamadı ({error_type}): {reason}")
     for key, value in qa.items():
         if not key.endswith("_check") or not isinstance(value, str):
             continue
@@ -507,6 +511,9 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
     for key, label in delivery_labels.items():
         lines.append(f"• {label}: {display_status.get(delivery_status.get(key), 'Bilinmiyor')}")
     lines += [f"⚠️ Uyarı: {len(warnings)}", f"❌ Hata: {len(errors)}"]
+    qa_lines = _qa_issue_lines(result.get("qa_result"))
+    if qa_lines:
+        lines += ["", "🔍 QA BULGULARI"] + qa_lines
     if warnings:
         lines += ["", "⚠️ UYARILAR"] + [f"• {item}" for item in warnings[:6]]
     if errors:

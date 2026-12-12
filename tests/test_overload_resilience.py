@@ -158,16 +158,19 @@ _SCRIPT = {
 
 
 class _FlakyAgentRouter:
-    """Script Writer dışındaki ajanlar 503 ile düşer."""
+    """Script Writer (ve istenirse Critic) dışındaki ajanlar 503 ile düşer."""
 
-    def __init__(self):
+    def __init__(self, critic_available=True):
         self.calls = []
+        self.critic_available = critic_available
 
     def metin_uret(self, content, prompt, schema, log, arama_kullan=False, **_):
-        from core.schemas import SCRIPT_WRITER_SCHEMA
+        from core.schemas import CRITIC_SCHEMA, SCRIPT_WRITER_SCHEMA
         self.calls.append(schema)
         if schema is SCRIPT_WRITER_SCHEMA:
             return dict(_SCRIPT), "fake-script"
+        if schema is CRITIC_SCHEMA and self.critic_available:
+            return {"score": 8, "approved": True, "feedback": ""}, "fake-critic"
         raise Exception("503 UNAVAILABLE high demand")
 
 
@@ -175,8 +178,8 @@ class AgenticDegradationTests(unittest.TestCase):
     @patch("core.agentic._ses_suresini_al", return_value=25.0)
     @patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5))
     @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
-    def test_optional_agents_failing_do_not_stop_production(self, *_):
-        router = _FlakyAgentRouter()
+    def test_non_critic_optional_agents_failing_do_not_stop_production(self, *_):
+        router = _FlakyAgentRouter(critic_available=True)
         logs = []
         editorial = {"potential_hook_territories": ["Bu fiyat Türkiye'de olmaz"], "core_story": "Fiyat"}
         reels, model, plan, script, ses_ok, _info, ses_modu, ses_dosyasi, meta = agentic_icerik_uretimi(
@@ -188,7 +191,27 @@ class AgenticDegradationTests(unittest.TestCase):
         self.assertEqual(script["status"], "ready")
         self.assertTrue(reels["kapak_basliklari"][0]["ana"])
         self.assertEqual(meta, {})
+        self.assertEqual("approved", script["critic"]["status"])
         self.assertTrue(any("Detective Ajan kullanılamadı" in line for line in logs))
+
+    @patch("core.agentic._ses_suresini_al", return_value=25.0)
+    @patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5))
+    @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
+    def test_critic_overload_is_reported_as_unverified_not_approved(self, mock_duo, *_):
+        router = _FlakyAgentRouter(critic_available=False)
+        logs = []
+
+        result = agentic_icerik_uretimi(
+            router, {}, {}, {"core_story": "Fiyat"}, 30, "dengeli", "Autonoe",
+            logs.append, mod_karari={"mode": "DUO"},
+        )
+
+        self.assertFalse(result[4])
+        self.assertEqual("unverified", result[3]["critic"]["status"])
+        self.assertEqual("api_error", result[3]["critic"]["reason"])
+        self.assertNotIn("approved", result[3]["critic"])
+        self.assertEqual(0, mock_duo.call_count)
+        self.assertTrue(any("Critic" in line and "onaylanmadı" in line for line in logs))
 
     @patch("core.agentic._ses_suresini_al", return_value=60.0)
     @patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5))

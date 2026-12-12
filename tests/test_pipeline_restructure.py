@@ -7,6 +7,7 @@ Korunan davranışlar:
   * Caption/Threads sosyal koruması: artifact/boş çıktı reddi + Fact Lock fallback'i.
   * Agentic reels_state'in turkiye_ilgi_kancasi alanını Fact Lock'tan doldurması.
 """
+import json
 import os
 import sys
 import unittest
@@ -18,6 +19,7 @@ os.environ.setdefault("GEMINI_API_KEY", "test-only")
 
 from core.pipeline import (
     _caption_calistir,
+    _duo_qa_nonblocking_mi,
     _qa_calistir,
     _qa_regeneration_loop,
     _qa_sonucunu_coz,
@@ -53,9 +55,11 @@ class _AgenticRouter:
 
     def __init__(self):
         self.calls = 0
+        self.schemas = []
 
     def metin_uret(self, content, prompt, schema, log, arama_kullan=False, **_):
         self.calls += 1
+        self.schemas.append(schema)
         props = schema.get("properties", {})
         if "kronik_sikayetler" in props:
             return {"kronik_sikayetler": [], "turkiye_ozel_magduriyet": "", "viral_kan_mali": ""}, "m"
@@ -94,27 +98,52 @@ def _mock_duo_ses(router, segments, output_path, log, hiz_carpani=1.0):
     return True, "fake-duo-tts"
 
 
+_DEFAULT_ISSUES = object()
+
+
+def _agentic_result(wav, mode="DUO", include_issues=True, issues=_DEFAULT_ISSUES):
+    speakers = [{"speaker": "female", "text": "a"}, {"speaker": "male", "text": "b"}]
+    if mode == "SOLO_FEMALE":
+        speakers = [{"speaker": "female", "text": "a"}, {"speaker": "female", "text": "b"}]
+    elif mode == "SOLO_MALE":
+        speakers = [{"speaker": "male", "text": "a"}, {"speaker": "male", "text": "b"}]
+    duo_script = {
+        "status": "ready",
+        "segments": speakers,
+        "contract": {"mode": mode},
+        "critic": {"status": "approved", "score": 8, "approved": True, "evaluations": 1},
+    }
+    if mode == "DUO" and include_issues:
+        duo_script["conversation_quality_issues"] = [] if issues is _DEFAULT_ISSUES else issues
+    return (
+        {"seslendirme_metni": "metin", "kapak_basliklari": [], "turkiye_ilgi_kancasi": "kanca"},
+        "m-reels",
+        {"mode": mode},
+        duo_script,
+        True,
+        "m-ses",
+        mode,
+        wav,
+        {"reels_aciklama": "caption", "reels_hashtag": ["#oto"]},
+    )
+
+
+def _qa_pass():
+    return {
+        "tone_check": "PASS: seçilen ton korunuyor",
+        "viral_priority_check": "PASS: ana açı merkezde",
+        "duo_check": "PASS: diyalog karşılıklı ve doğal",
+        "overall": "PASS",
+        "regeneration_targets": [],
+    }
+
+
 class QaRegenerationLoopTests(unittest.TestCase):
-    def _run_loop(self, qa_result, mode="DUO"):
+    def _run_loop(self, qa_result, mode="DUO", include_issues=True, issues=_DEFAULT_ISSUES):
         wav = _make_wav(gecici_ses_yolu())
         qa_results = qa_result if isinstance(qa_result, list) else [qa_result]
         qa_index = {"value": 0}
-        speakers = [{"speaker": "female", "text": "a"}, {"speaker": "male", "text": "b"}]
-        if mode == "SOLO_FEMALE":
-            speakers = [{"speaker": "female", "text": "a"}, {"speaker": "female", "text": "b"}]
-        elif mode == "SOLO_MALE":
-            speakers = [{"speaker": "male", "text": "a"}, {"speaker": "male", "text": "b"}]
-        agentic_ret = (
-            {"seslendirme_metni": "metin", "kapak_basliklari": [], "turkiye_ilgi_kancasi": "kanca"},
-            "m-reels",
-            {"mode": mode},
-            {"status": "ready", "segments": speakers, "contract": {"mode": mode}},
-            True,
-            "m-ses",
-            mode,
-            wav,
-            {"reels_aciklama": "caption", "reels_hashtag": ["#oto"]},
-        )
+        agentic_ret = _agentic_result(wav, mode, include_issues, issues)
 
         def _qa_response(*_args, **_kwargs):
             index = min(qa_index["value"], len(qa_results) - 1)
@@ -149,13 +178,151 @@ class QaRegenerationLoopTests(unittest.TestCase):
         self.assertEqual(model_threads, "m-threads")
         self.assertTrue(qa_pass)
 
-    def test_duo_script_only_fail_is_nonblocking_with_valid_duo_tts(self):
+    def test_duo_script_only_fail_is_nonblocking_with_explicitly_clean_result_and_valid_tts(self):
         r = self._run_loop({"overall": "FAIL", "regeneration_targets": ["DUO_SCRIPT_FAIL"]})
         qa_state, qa_pass = r[10], r[14]
         self.assertTrue(qa_pass)
         self.assertTrue(qa_state.get("duo_nonblocking_fallback"))
         self.assertEqual(qa_state["overall"], "PASS")
         self.assertEqual(qa_state["regeneration_targets"], [])
+
+    def test_duo_fail_is_blocking_when_quality_issues_field_is_missing(self):
+        r = self._run_loop(
+            {"overall": "FAIL", "regeneration_targets": ["DUO_SCRIPT_FAIL"]},
+            include_issues=False,
+        )
+        self.assertTrue(r[4], "senaryoda geçerli eski TTS mevcut")
+        self.assertFalse(r[14], "geçerli TTS, doğrulanmamış DUO scriptini render'a geçirmemeli")
+        self.assertEqual("FAIL", r[10]["overall"])
+        self.assertEqual(["DUO_SCRIPT_FAIL"], r[10]["regeneration_targets"])
+        self.assertNotIn("duo_nonblocking_fallback", r[10])
+
+    def test_real_agentic_duo_fail_is_not_silenced_by_tts_or_critic_approval(self):
+        router = _AgenticRouter()
+        wavs = []
+
+        def _duo(*args, **kwargs):
+            output = args[2] if len(args) > 2 else kwargs["output_path"]
+            wavs.append(output)
+            return _mock_duo_ses(*args, **kwargs)
+
+        try:
+            with patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5)), \
+                 patch("core.agentic._ses_suresini_al", return_value=25.0), \
+                 patch("core.agentic.duo_ses_uret", side_effect=_duo) as duo_tts, \
+                 patch("core.pipeline._qa_calistir", return_value=({"overall": "FAIL", "regeneration_targets": ["DUO_SCRIPT_FAIL"]}, "m-qa")) as final_qa, \
+                 patch("core.pipeline._threads_calistir", return_value=({"threads_aciklamasi": "t"}, "m-threads")):
+                result = _qa_regeneration_loop(
+                    router, {}, {}, {}, {}, {}, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+                )
+            self.assertTrue(result[4])
+            self.assertFalse(result[14])
+            self.assertNotIn("conversation_quality_issues", result[3])
+            self.assertNotIn("duo_nonblocking_fallback", result[10])
+            self.assertEqual(2, final_qa.call_count)
+            self.assertEqual(2, duo_tts.call_count)
+            self.assertEqual(2, sum("score" in schema.get("properties", {}) for schema in router.schemas))
+        finally:
+            for wav in wavs:
+                if os.path.exists(wav):
+                    os.remove(wav)
+
+    def test_legacy_qa_unavailable_pass_payload_cannot_pass_loop(self):
+        r = self._run_loop({"overall": "PASS", "regeneration_targets": [], "qa_unavailable": True})
+        self.assertFalse(r[14])
+        self.assertEqual("FAIL", r[10]["overall"])
+
+    def test_second_critic_rejection_is_not_hidden_by_valid_tts_or_final_qa(self):
+        wav = _make_wav(gecici_ses_yolu())
+        agentic_ret = _agentic_result(wav)
+        agentic_ret[3]["status"] = "quality_failed"
+        agentic_ret[3]["critic"] = {
+            "status": "rejected", "reason": "rejected_after_revision",
+            "score": 5, "approved": False, "evaluations": 2,
+        }
+        agentic_ret[3]["conversation_quality_issues"] = ["critic_rejected"]
+        logs = []
+        try:
+            with patch("core.pipeline.agentic_icerik_uretimi", return_value=agentic_ret), \
+                 patch("core.pipeline._qa_calistir") as final_qa, \
+                 patch("core.pipeline._threads_calistir", return_value=({"threads_aciklamasi": "t"}, "m-threads")):
+                result = _qa_regeneration_loop(
+                    _FakeRouter({}), {}, {}, {}, {}, {}, {}, {}, {},
+                    30, "dengeli", "Autonoe", logs.append,
+                )
+            final_qa.assert_not_called()
+            self.assertTrue(result[4])
+            self.assertFalse(result[14])
+            self.assertEqual("FAIL", result[10]["overall"])
+            self.assertEqual("rejected", result[10]["critic_status"])
+            self.assertTrue(any("Critic kalite kontrolü" in line for line in logs))
+        finally:
+            if os.path.exists(wav):
+                os.remove(wav)
+
+    def test_missing_or_contradictory_stored_critic_approval_cannot_reach_final_qa(self):
+        invalid_critics = (
+            None,
+            {"status": "approved", "approved": True, "evaluations": 1},
+            {"status": "approved", "score": 6, "approved": True, "evaluations": 1},
+            {"status": "approved", "score": 8, "approved": False, "evaluations": 1},
+            {"status": "approved", "score": True, "approved": True, "evaluations": 1},
+            {"status": "approved", "score": 8, "approved": True, "evaluations": 0},
+        )
+        for critic in invalid_critics:
+            with self.subTest(critic=critic):
+                wav = _make_wav(gecici_ses_yolu())
+                agentic_ret = _agentic_result(wav)
+                if critic is None:
+                    agentic_ret[3].pop("critic")
+                else:
+                    agentic_ret[3]["critic"] = critic
+                try:
+                    with patch("core.pipeline.agentic_icerik_uretimi", return_value=agentic_ret), \
+                         patch("core.pipeline._qa_calistir") as final_qa, \
+                         patch("core.pipeline._threads_calistir", return_value=({"threads_aciklamasi": "t"}, "m-threads")):
+                        result = _qa_regeneration_loop(
+                            _FakeRouter({}), {}, {}, {}, {}, {}, {}, {}, {},
+                            30, "dengeli", "Autonoe", lambda *_: None,
+                        )
+                    final_qa.assert_not_called()
+                    self.assertFalse(result[14])
+                    self.assertEqual("FAIL", result[10]["overall"])
+                    if critic is not None:
+                        self.assertEqual("unverified", result[10]["critic_status"])
+                        self.assertEqual("critic_invalid_stored_decision", result[10]["reason"])
+                finally:
+                    if os.path.exists(wav):
+                        os.remove(wav)
+
+    def test_failed_critic_regen_does_not_restore_old_tts_and_approval(self):
+        wav = _make_wav(gecici_ses_yolu())
+        initial = _agentic_result(wav)
+        rejected = list(_agentic_result("", include_issues=False))
+        rejected[3]["status"] = "quality_failed"
+        rejected[3]["critic"] = {
+            "status": "rejected", "reason": "rejected_after_revision",
+            "score": 4, "approved": False, "evaluations": 2,
+        }
+        rejected[4:8] = [False, None, "DUO", ""]
+        logs = []
+        try:
+            with patch("core.pipeline.agentic_icerik_uretimi", side_effect=[initial, tuple(rejected)]) as agentic, \
+                 patch("core.pipeline._qa_calistir", return_value=({"overall": "FAIL", "regeneration_targets": ["DUO_SCRIPT_FAIL"]}, "m-qa")) as final_qa, \
+                 patch("core.pipeline._threads_calistir", return_value=({"threads_aciklamasi": "t"}, "m-threads")):
+                result = _qa_regeneration_loop(
+                    _FakeRouter({}), {}, {}, {}, {}, {}, {}, {}, {},
+                    30, "dengeli", "Autonoe", logs.append,
+                )
+            self.assertEqual(2, agentic.call_count)
+            self.assertEqual(1, final_qa.call_count, "Critic reddi eski TTS ile ikinci bir PASS turuna gizlenmemeli")
+            self.assertFalse(result[4])
+            self.assertFalse(result[14])
+            self.assertEqual("rejected", result[10]["critic_status"])
+            self.assertTrue(any("önceki TTS/onay" in line for line in logs))
+        finally:
+            if os.path.exists(wav):
+                os.remove(wav)
 
     def test_other_targets_remain_blocking(self):
         r = self._run_loop({"overall": "FAIL", "regeneration_targets": ["DUO_SCRIPT_FAIL", "VOICEOVER_FAIL"]})
@@ -164,6 +331,44 @@ class QaRegenerationLoopTests(unittest.TestCase):
     def test_no_targets_fail_stays_failing(self):
         r = self._run_loop({"overall": "FAIL", "regeneration_targets": []})
         self.assertFalse(r[14])
+
+    def test_solo_modes_keep_critic_gate_and_legacy_single_voice_tts_flow(self):
+        for mode, expected_voice in (("SOLO_FEMALE", "Autonoe"), ("SOLO_MALE", "Charon")):
+            with self.subTest(mode=mode):
+                router = _AgenticRouter()
+                tts_calls = []
+                wavs = []
+
+                def _tracked(text, voice, output, log, hiz_carpani=1.0, **kwargs):
+                    wavs.append(output)
+                    tts_calls.append((voice, hiz_carpani, kwargs.get("segments")))
+                    _make_wav(output)
+                    return True, "fake-tts"
+
+                router.ses_uret = _tracked
+                try:
+                    with patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5)), \
+                         patch("core.agentic._ses_suresini_al", return_value=25.0), \
+                         patch("core.agentic.duo_ses_uret") as duo_tts, \
+                         patch("core.pipeline._qa_calistir", return_value=(_qa_pass(), "m-qa")) as final_qa, \
+                         patch("core.pipeline._threads_calistir", return_value=({"threads_aciklamasi": "t"}, "m-threads")):
+                        result = _qa_regeneration_loop(
+                            router, {}, {}, {"anlatim_modu_karari": {"mode": mode}}, {}, {}, {}, {}, {},
+                            30, "dengeli", "Autonoe", lambda *_: None,
+                        )
+                    self.assertTrue(result[14])
+                    self.assertTrue(result[4])
+                    self.assertEqual(mode, result[6])
+                    self.assertEqual("approved", result[3]["critic"]["status"])
+                    self.assertEqual(1, final_qa.call_count)
+                    self.assertEqual(1, sum("score" in schema.get("properties", {}) for schema in router.schemas))
+                    self.assertEqual(expected_voice, tts_calls[0][0])
+                    self.assertTrue(all(segment["speaker"] == mode.split("_")[1].lower() for segment in tts_calls[0][2]))
+                    duo_tts.assert_not_called()
+                finally:
+                    for wav in wavs:
+                        if os.path.exists(wav):
+                            os.remove(wav)
 
     def test_solo_mode_ignores_unsubstantiated_duo_target_after_caption_regen(self):
         qa_caption_fail = {
@@ -202,6 +407,177 @@ class QaRegenerationLoopTests(unittest.TestCase):
         result = self._run_loop(qa_result, mode="SOLO_FEMALE")
 
         self.assertFalse(result[14], "Açık script FAIL'i SOLO modda da render'ı durdurmalı")
+
+
+class DuoNonblockingGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.wav = _make_wav(gecici_ses_yolu())
+        self.script = {
+            "status": "ready",
+            "contract": {"mode": "DUO"},
+            "critic": {"status": "approved", "score": 8, "approved": True, "evaluations": 1},
+        }
+
+    def tearDown(self):
+        if os.path.exists(self.wav):
+            os.remove(self.wav)
+
+    def _check(self, script):
+        logs = []
+        result = _duo_qa_nonblocking_mi(True, "DUO", self.wav, script, logs.append)
+        return result, logs
+
+    def test_missing_none_and_wrong_type_issues_are_not_clean_evidence(self):
+        cases = [
+            ("missing", None),
+            ("none", None),
+            ("empty_string", ""),
+            ("string", "temiz"),
+            ("dict", {}),
+            ("tuple", ()),
+            ("zero", 0),
+            ("false", False),
+        ]
+        for name, value in cases:
+            with self.subTest(case=name):
+                script = dict(self.script)
+                if name != "missing":
+                    script["conversation_quality_issues"] = value
+                allowed, logs = self._check(script)
+                self.assertFalse(allowed)
+                self.assertTrue(any("nonblocking uygulanmadı" in line for line in logs))
+
+    def test_explicit_empty_issue_list_preserves_safe_nonblocking_design(self):
+        allowed, logs = self._check({**self.script, "conversation_quality_issues": []})
+        self.assertTrue(allowed)
+        self.assertTrue(any("geçerli TTS" in line for line in logs))
+
+    def test_unverified_missing_or_contradictory_critic_cannot_be_overridden(self):
+        critics = (
+            None,
+            {"status": "unverified", "reason": "api_error", "evaluations": 1},
+            {"status": "approved", "score": 6, "approved": True, "evaluations": 1},
+            {"status": "approved", "score": 8, "approved": False, "evaluations": 1},
+        )
+        for critic in critics:
+            with self.subTest(critic=critic):
+                script = {**self.script, "conversation_quality_issues": []}
+                if critic is None:
+                    script.pop("critic")
+                else:
+                    script["critic"] = critic
+                allowed, _logs = self._check(script)
+                self.assertFalse(allowed)
+
+
+class FinalQaFailureTests(unittest.TestCase):
+    def _run_qa(self, value=None, exc=None):
+        router = _FakeRouter(value, raise_exc=exc)
+        logs = []
+        state, model = _qa_calistir(
+            router, {}, {}, {}, {"seslendirme_metni": "metin"}, {}, {},
+            30, logs.append, duo_plan={"mode": "DUO"}, duo_script={"contract": {"mode": "DUO"}},
+        )
+        self.assertEqual(1, router.calls)
+        return state, model, logs
+
+    def _run_real_qa_loop(self, value=None, exc=None):
+        wav = _make_wav(gecici_ses_yolu())
+        router = _FakeRouter(value, raise_exc=exc)
+        logs = []
+        try:
+            with patch("core.pipeline.agentic_icerik_uretimi", return_value=_agentic_result(wav)) as agentic, \
+                 patch("core.pipeline._threads_calistir", return_value=({"threads_aciklamasi": "t"}, "m-threads")):
+                result = _qa_regeneration_loop(
+                    router, {}, {}, {}, {}, {}, {}, {}, {}, 30, "dengeli", "Autonoe", logs.append,
+                )
+            self.assertEqual(1, agentic.call_count)
+            self.assertEqual(1, router.calls, "QA kullanılamadığında sınırsız/ek QA yenilemesi yapılmamalı")
+            return result, logs
+        finally:
+            if os.path.exists(wav):
+                os.remove(wav)
+
+    def test_valid_qa_response_remains_pass(self):
+        state, model, _logs = self._run_qa(_qa_pass())
+        self.assertEqual("PASS", state["overall"])
+        self.assertNotIn("qa_unavailable", state)
+        self.assertEqual("fake-model", model)
+
+    def test_qa_api_error_is_fail_not_pass_and_valid_tts_does_not_complete_qa(self):
+        state, model, _logs = self._run_qa(exc=RuntimeError("503 UNAVAILABLE"))
+        self.assertEqual("FAIL", state["overall"])
+        self.assertTrue(state["qa_unavailable"])
+        self.assertEqual("api_error", state["qa_error_type"])
+        self.assertEqual("qa-unavailable", model)
+
+        result, logs = self._run_real_qa_loop(exc=RuntimeError("503 UNAVAILABLE"))
+        self.assertTrue(result[4], "geçerli TTS dosyası mevcut")
+        self.assertFalse(result[14])
+        self.assertEqual("FAIL", result[10]["overall"])
+        self.assertEqual("api_error", result[10]["qa_error_type"])
+        self.assertTrue(any("QA PASS verilmedi" in line for line in logs))
+
+    def test_qa_empty_and_broken_responses_are_distinguished_and_never_pass(self):
+        for value in (None, "", "   ", {}, "{}", "null"):
+            with self.subTest(kind="empty", value=value):
+                state, model, _logs = self._run_qa(value)
+                self.assertEqual("FAIL", state["overall"])
+                self.assertEqual("empty_response", state["qa_error_type"])
+                self.assertEqual("qa-empty-response", model)
+
+        for value in ("not-json", '{"overall": "PASS"'):
+            with self.subTest(kind="parse", value=value):
+                state, model, _logs = self._run_qa(value)
+                self.assertEqual("FAIL", state["overall"])
+                self.assertEqual("parse_error", state["qa_error_type"])
+                self.assertEqual("qa-parse-error", model)
+
+        state, _model, _logs = self._run_qa({"overall": "PASS"})
+        self.assertEqual("FAIL", state["overall"])
+        self.assertEqual("schema_error", state["qa_error_type"])
+
+    def test_router_empty_and_parse_exceptions_keep_distinct_error_types(self):
+        empty, _, _ = self._run_qa(exc=ValueError("Model boş yanıt verdi."))
+        broken, _, _ = self._run_qa(exc=json.JSONDecodeError("bozuk", "{", 1))
+        self.assertEqual("empty_response", empty["qa_error_type"])
+        self.assertEqual("parse_error", broken["qa_error_type"])
+
+    def test_contradictory_qa_pass_with_failing_duo_check_is_not_pass(self):
+        qa = _qa_pass()
+        qa["duo_check"] = "FAIL: iki bağımsız monolog"
+        state, _model, _logs = self._run_qa(qa)
+        self.assertEqual("FAIL", state["overall"])
+        self.assertEqual("PASS", state["overall_model"])
+        self.assertNotIn("qa_unavailable", state)
+
+    def test_ambiguous_overall_prefix_is_not_a_qa_verdict(self):
+        for value in ("PASSWORD", "FAILSAFE", "belirsiz"):
+            with self.subTest(value=value):
+                qa = _qa_pass()
+                qa["overall"] = value
+                state, _model, _logs = self._run_qa(qa)
+                self.assertEqual("FAIL", state["overall"])
+                self.assertEqual("schema_error", state["qa_error_type"])
+
+    def test_duo_qa_without_explicit_duo_check_verdict_is_unverified(self):
+        for value in (None, "", "belirsiz"):
+            with self.subTest(value=value):
+                qa = _qa_pass()
+                if value is None:
+                    qa.pop("duo_check")
+                else:
+                    qa["duo_check"] = value
+                state, _model, _logs = self._run_qa(qa)
+                self.assertEqual("FAIL", state["overall"])
+                self.assertEqual("schema_error", state["qa_error_type"])
+                self.assertTrue(state["qa_unavailable"])
+
+    def test_qa_parse_failure_with_valid_tts_does_not_trigger_unbounded_regeneration(self):
+        result, _logs = self._run_real_qa_loop("bozuk-json")
+        self.assertTrue(result[4])
+        self.assertFalse(result[14])
+        self.assertEqual("parse_error", result[10]["qa_error_type"])
 
 
 class SoloDuoQaGuardTests(unittest.TestCase):
@@ -294,7 +670,7 @@ class SocialGuardTests(unittest.TestCase):
 
             def metin_uret(self, content, _prompt, _schema, _log, **_kwargs):
                 self.content = content
-                return {"overall": "PASS", "regeneration_targets": []}, "fake-qa"
+                return _qa_pass(), "fake-qa"
 
         raw_threads = ("Net görüş burada. " * 40) + ("Devam eden açıklama. " * 15)
         normalized = _threads_state_normalize({"threads_aciklamasi": raw_threads})

@@ -104,7 +104,13 @@ class _KayitRouter:
         if ad == "research":
             return {"facts": [], "turkiye_satis_durumu": "BILINMIYOR"}, "m"
         if ad == "qa":
-            return {"overall": "PASS", "regeneration_targets": []}, "m"
+            return {
+                "tone_check": "PASS",
+                "viral_priority_check": "PASS",
+                "duo_check": "PASS",
+                "overall": "PASS",
+                "regeneration_targets": [],
+            }, "m"
         if ad == "threads":
             return {"threads_aciklamasi": "Threads metni."}, "m"
         if ad == "caption":

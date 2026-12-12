@@ -1,9 +1,9 @@
 """Agentic 4 Ajanlı Viral Üretim Döngüsü.
 
 Sıra: Detective → Hook Generator → Script Writer (zorunlu) → Critic → TTS → Metadata.
-Detective / Hook / Critic / Metadata isteğe bağlıdır: API'si geçici olarak tamamen
-düşerse güvenli varsayılanla devam edilir, pipeline ölmez. Script Writer zorunludur;
-router'ın aşırı-yük tekrarlarına rağmen düşerse hata yukarı taşınır.
+Detective / Hook / Metadata isteğe bağlıdır: API'si geçici olarak tamamen düşerse
+güvenli varsayılanla devam edilir. Script Writer zorunludur; Critic ise kalite
+kapısıdır ve geçerli onay vermeden senaryo TTS/render aşamasına geçmez.
 
 Bu modül `core.pipeline`'ı İTHAL ETMEZ (pipeline bu modülden agentic_icerik_uretimi
 ve ortak yardımcılarını alır); import döngüsü oluşmaz.
@@ -22,6 +22,7 @@ from core.schemas import (
     DETECTIVE_SCHEMA, HOOK_GEN_SCHEMA, SCRIPT_WRITER_SCHEMA,
     CRITIC_SCHEMA, METADATA_GEN_SCHEMA,
 )
+from core.schema_validation import StructuredOutputValidationError, validate_structured_output
 from core.prompts import (
     durumu_metne_donustur, girdi_birlestir, metadata_promptunu_olustur,
     kullanici_notu_icerik, kullanici_notu_kurallari, kullanici_notu_temizle,
@@ -55,6 +56,7 @@ def _metni_kilide_cek(metin, fact_state):
 
 # --- TTS / kelime güvenli limitleri -----------------------------------------
 VOICE_REGEN_MAX = 2
+CRITIC_ONAY_ESIGI = 7
 # Sözleşme bandı (tek doğruluk kaynağı: core/sozlesme.py).
 VOICE_DURATION_MIN_RATIO = SES_SURE_MIN_ORAN
 VOICE_DURATION_MAX_RATIO = SES_SURE_MAX_ORAN
@@ -179,7 +181,7 @@ def _asiri_yukte_atla_mi(router, atlanabilir=True):
 
 
 def _istege_bagli_ajan(log, etiket, callback, varsayilan, router=None, atlanabilir=False):
-    """Zenginleştirici ajan (Detective/Hook/Critic/Metadata) API'si geçici olarak
+    """Zenginleştirici ajan (Detective/Hook/Metadata) API'si geçici olarak
     tamamen düşerse tüm pipeline'ı öldürmek yerine güvenli varsayılanla devam eder.
 
     Varsayılan politika kalite önceliklidir: ajan her zaman denenir ve router'ın
@@ -763,18 +765,109 @@ def _metadata_gen_calistir(router, script_state, hook_state, fact_state, log, to
     )
 
 
-def _critic_skoru(critic_state):
+def _critic_yanitini_dogrula(critic_state):
+    """Critic kararını şema ve puan/onay tutarlılığıyla doğrular.
+
+    Dönüş `(geçerli_state, None)` veya `(None, hata_nedeni)` şeklindedir.
+    Eksik/bozuk yanıt için asla varsayılan puan ya da onay üretilmez.
+    """
+    if critic_state is None or (isinstance(critic_state, str) and not critic_state.strip()):
+        return None, "empty_response"
+    if isinstance(critic_state, str):
+        try:
+            critic_state = json.loads(critic_state.strip())
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return None, "parse_error"
+    if not isinstance(critic_state, dict):
+        return None, "schema_error"
+    if not critic_state:
+        return None, "empty_response"
+    if any(field not in critic_state for field in ("score", "approved", "feedback")):
+        return None, "missing_fields"
     try:
-        return float(critic_state.get("score", 10))
-    except (TypeError, ValueError):
-        return 10.0
+        validate_structured_output(critic_state, CRITIC_SCHEMA, "Critic")
+    except StructuredOutputValidationError:
+        return None, "schema_error"
+    score = critic_state.get("score")
+    approved = critic_state.get("approved")
+    # bool bir int alt sınıfıdır; puan olarak kabul edilmemeli.
+    if type(score) is not int or not 1 <= score <= 10 or type(approved) is not bool:
+        return None, "schema_error"
+    if (score >= CRITIC_ONAY_ESIGI) != approved:
+        return None, "inconsistent_decision"
+    return critic_state, None
+
+
+def _critic_skoru(critic_state):
+    state = _object_state_or_empty(critic_state)
+    score = state.get("score")
+    if type(score) is not int or not 1 <= score <= 10:
+        return None
+    return float(score)
 
 
 def _critic_onayladi_mi(critic_state):
-    approved = critic_state.get("approved", False)
-    if isinstance(approved, str):
-        approved = approved.strip().lower() in {"true", "evet", "yes", "1"}
-    return bool(approved) or _critic_skoru(critic_state) >= 7
+    state, error = _critic_yanitini_dogrula(critic_state)
+    return bool(error is None and state["approved"] and state["score"] >= CRITIC_ONAY_ESIGI)
+
+
+def _critic_kayitli_onay_gecerli_mi(critic):
+    """duo_script içindeki doğrulanmış Critic kararının bütünlüğünü korur."""
+    if not isinstance(critic, dict) or critic.get("status") != "approved":
+        return False
+    score = critic.get("score")
+    evaluations = critic.get("evaluations")
+    return (
+        type(score) is int and CRITIC_ONAY_ESIGI <= score <= 10
+        and critic.get("approved") is True
+        and type(evaluations) is int and 1 <= evaluations <= 2
+    )
+
+
+def _critic_hata_nedeni(exc):
+    if isinstance(exc, StructuredOutputValidationError):
+        return "schema_error"
+    if isinstance(exc, json.JSONDecodeError):
+        return "parse_error"
+    if isinstance(exc, ValueError):
+        message = str(exc).casefold()
+        if "boş yanıt" in message or "empty response" in message:
+            return "empty_response"
+        if "parse" in message:
+            return "parse_error"
+    return "api_error"
+
+
+def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, evaluation):
+    """Critic'i mevcut isteğe bağlı-ajan yük politikasıyla çalıştırır; sonuç asla fail-open değildir."""
+    if _asiri_yukte_atla_mi(router, atlanabilir=True):
+        log("⏭️ 🔥 Critic Ajan atlandı: API yakın zamanda aşırı yük verdi; senaryo onaylanmadı.")
+        return {"status": "skipped", "reason": "overload_skip", "evaluations": 0}
+    try:
+        with _istege_bagli_router_baglami(router):
+            raw_state, _model = _critic_calistir(
+                router, script_state, hook_state, log, qa_geri_bildirimi=qa_geri_bildirimi,
+            )
+    except Exception as exc:
+        reason = _critic_hata_nedeni(exc)
+        log(
+            f"⚠️ 🔥 Critic Ajan kullanılamadı ({reason}); senaryo onaylanmadı: "
+            f"{type(exc).__name__}: {str(exc)[:160]}"
+        )
+        return {"status": "unverified", "reason": reason, "evaluations": evaluation}
+
+    state, reason = _critic_yanitini_dogrula(raw_state)
+    if reason is not None:
+        log(f"⚠️ Critic yanıtı geçersiz ({reason}); senaryo onaylanmadı.")
+        return {"status": "unverified", "reason": reason, "evaluations": evaluation}
+    return {
+        "status": "approved" if state["approved"] else "rejected",
+        "reason": "" if state["approved"] else "score_below_threshold",
+        "score": state["score"],
+        "approved": state["approved"],
+        "feedback": state["feedback"],
+        "evaluations": evaluation,
+    }
 
 
 def _hook_fallback(editorial_state):
@@ -1075,6 +1168,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
     # kopyasını atar: uzatmada soru metnin ortasına gömülmez, seslendirme
     # soruyu iki kez okumaz.
     script_state = {}
+    onceki_critic_durumu = None
     strateji = "yaz"  # "yaz" = sıfırdan/yeniden yaz; "uzat" = mevcut senaryoyu eklemeyle uzat
     kritik_atla = False
 
@@ -1131,26 +1225,30 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             script_state = _kapanis_sorusunu_ayristir(script_state, log)
         son_model = model_script
 
-        # 4. Critic (isteğe bağlı: düşerse senaryo onaylı sayılır). QA
-        # yenilemesinde de çalışır: izleyici gözüyle etkileşim kalitesini Final
-        # QA ölçmez; Critic QA gerekçelerini bilerek değerlendirir.
-        # (Geçersiz uzatma sonrası son denemede senaryo DEĞİŞMEDİĞİ için
-        #  tekrar eleştirtilmez; kelime kontrolüne doğrudan geçilir.)
-        if kritik_atla:
-            critic_state = {"score": 10, "approved": True, "feedback": ""}
+        # 4. Critic kalite kapısı. QA yenilemesinde de çalışır ve QA gerekçelerini
+        # bilerek değerlendirir. Geçersiz uzatma sonrası son denemede senaryo
+        # değişmediyse uydurma 10/true ÜRETİLMEZ; aynı senaryonun önceki geçerli
+        # onayı açık `reused` işaretiyle kullanılır (yeni API çağrısı yok).
+        if kritik_atla and _critic_kayitli_onay_gecerli_mi(onceki_critic_durumu):
+            critic_durumu = {**onceki_critic_durumu, "reused": True}
+            log("♻️ Senaryo değişmedi; önceki geçerli Critic onayı yeniden kullanılıyor (API çağrısı yok).")
+        elif kritik_atla:
+            critic_durumu = {
+                "status": "skipped", "reason": "unchanged_script_without_approval", "evaluations": 0,
+            }
+            log("❌ Değişmeyen senaryo için doğrulanmış önceki Critic onayı yok; senaryo onaylanmadı.")
         else:
-            critic_state, _ = _istege_bagli_ajan(
-                log, "🔥 Critic Ajan",
-                lambda: _critic_calistir(router, script_state, hook_state, log, qa_geri_bildirimi=qa_geri_bildirimi),
-                {"score": 10, "approved": True, "feedback": ""},
-                router=router,
-                atlanabilir=True,
+            critic_durumu = _critic_kontrolu(
+                router, script_state, hook_state, log, qa_geri_bildirimi, evaluation=1,
             )
 
-        # Critic Döngüsü (MAX 1 Revize)
-        if not _critic_onayladi_mi(critic_state):
-            feedback = critic_state.get("feedback") or "Daha doğal ve kışkırtıcı yap."
-            log(f"⚠️ Critic onaylamadı (Score: {critic_state.get('score')}). Revize başlatılıyor...")
+        # Yalnız geçerli ve tutarlı bir RED kararı tek revizyon hakkını kullanır.
+        # API/parse/şema hatası veya aşırı-yük atlaması boşuna Script Writer
+        # çağrısı başlatmaz; senaryo doğrulanamamış olarak kalite kapısında kalır.
+        if critic_durumu["status"] == "rejected":
+            feedback = critic_durumu.get("feedback") or "Daha doğal ve kışkırtıcı yap."
+            log(f"⚠️ Critic onaylamadı (Score: {critic_durumu.get('score')}). Revize başlatılıyor...")
+            revize_state = None
             try:
                 revize_state, revize_model = _script_writer_calistir(
                     router, hook_state, detective_state, fact_state, editorial_state,
@@ -1159,13 +1257,32 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     production_notes=kullanici_notu,
                 )
                 revize_state = _object_state_or_empty(revize_state)
-                if revize_state.get("segments"):
-                    revize_state = _kapanis_sorusunu_ayristir(revize_state, log)
-                    script_state, son_model = revize_state, revize_model
-                else:
-                    log("⚠️ Revize senaryo boş döndü; ilk senaryo korunuyor.")
             except Exception as exc:
+                critic_durumu["revision_status"] = "api_error"
                 log(f"⚠️ Critic revizesi üretilemedi; ilk senaryo korunuyor: {type(exc).__name__}: {str(exc)[:160]}")
+            if revize_state is not None and not revize_state.get("segments"):
+                critic_durumu["revision_status"] = "empty_response"
+                log("⚠️ Revize senaryo boş döndü; ilk senaryo korunuyor ve kalite onayı verilmiyor.")
+            if revize_state is not None and revize_state.get("segments"):
+                revize_state = _kapanis_sorusunu_ayristir(revize_state, log)
+                script_state, son_model = revize_state, revize_model
+                critic_durumu = _critic_kontrolu(
+                    router, script_state, hook_state, log, qa_geri_bildirimi, evaluation=2,
+                )
+                if critic_durumu["status"] == "approved":
+                    log("✅ Revize senaryo ikinci Critic değerlendirmesinden onay aldı.")
+                elif critic_durumu["status"] == "rejected":
+                    critic_durumu["reason"] = "rejected_after_revision"
+                    log(
+                        f"❌ Revize senaryo ikinci Critic kontrolünden de geçemedi; Critic senaryoyu reddetti "
+                        f"(Score: {critic_durumu.get('score')}). Revizyon hakkı tükendi."
+                    )
+                else:
+                    log(
+                        f"❌ Revize senaryo ikinci Critic değerlendirmesinde doğrulanamadı "
+                        f"({critic_durumu.get('reason')}); kalite onayı verilmiyor."
+                    )
+        onceki_critic_durumu = dict(critic_durumu)
 
         # Sahne yönergesi konuşulan metinden çıkar; ÖTV kilidi TTS'ten ÖNCE uygulanır
         # ki ses, yanlış tablo satırını okumasın. Etiket tts_tag'de kalır.
@@ -1233,9 +1350,9 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             "segments": tts_segments,
             "contract": {"mode": mod},
             "conversation_design": {},
+            "critic": {k: v for k, v in critic_durumu.items() if k != "feedback"},
             "model": "agentic"
         }
-
         duo_plan = {"mode": mod, "target_words": hedef}
         son_reels, son_duo_plan, son_duo_script = reels_state, duo_plan, duo_script
 
@@ -1246,6 +1363,18 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 log(f'⚠️ Script Writer boş senaryo döndürdü; yeniden yazılıyor ({deneme+1}/{VOICE_REGEN_MAX}).')
                 continue
             log('❌ Script Writer geçerli senaryo üretemedi.')
+            break
+
+        if not _critic_kayitli_onay_gecerli_mi(critic_durumu):
+            duo_script["status"] = "quality_failed"
+            son_duo_script = duo_script
+            if kapak_kurtarma is not None:
+                kapak_kurtarma.cancel()
+            log(
+                f"❌ Critic kalite kontrolü başarılı değil "
+                f"({critic_durumu['status']}:{critic_durumu.get('reason') or 'unknown'}); "
+                "doğrulanmamış/reddedilmiş senaryo için TTS ve render başlatılmıyor."
+            )
             break
 
         # Kelime Kontrolü

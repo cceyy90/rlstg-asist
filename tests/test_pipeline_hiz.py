@@ -33,6 +33,7 @@ def _mock_duo_ses(router, segments, output_path, log, hiz_carpani=1.0):
 class _DetectiveRouter:
     def __init__(self):
         self.metin_calls = 0
+        self.critic_calls = 0
 
     def metin_uret(self, content, prompt, schema, log, arama_kullan=False, **_):
         from core.schemas import DETECTIVE_SCHEMA
@@ -56,6 +57,7 @@ class _DetectiveRouter:
                 "ilk_3_saniye_kanca": "Bu fiyat herkesi şaşırttı",
             }, "m"
         if "approved" in schema.get("properties", {}):
+            self.critic_calls += 1
             return {"score": 8, "approved": True, "feedback": ""}, "m"
         return {"reels_baslik": "T", "reels_aciklama": "açıklama", "reels_hashtag": ["#oto"]}, "m"
 
@@ -90,9 +92,12 @@ class AsiriYukAtlamaTestleri(unittest.TestCase):
         reels, model, plan, script, ok, *_ = agentic_icerik_uretimi(
             router, {}, {}, {}, 30, "dengeli", "Autonoe", logs.append, mod_karari={"mode": "DUO"}
         )
-        self.assertTrue(ok)
+        self.assertFalse(ok, "hız modunda atlanan Critic başarılı kalite kontrolü sayılmamalı")
+        self.assertEqual("skipped", script["critic"]["status"])
+        self.assertEqual("overload_skip", script["critic"]["reason"])
+        self.assertEqual(0, router.critic_calls)
         self.assertFalse(any("Detective Ajan (Derin Analiz)" in l for l in logs))
-        self.assertTrue(any("atlandı" in l for l in logs))
+        self.assertTrue(any("Critic" in l and "atlandı" in l for l in logs))
 
     @patch("core.agentic._ses_suresini_al", return_value=25.0)
     @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)

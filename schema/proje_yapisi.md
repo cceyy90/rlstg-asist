@@ -57,10 +57,10 @@ gerekli davranışlar yukarıdaki dosyalara native taşındı).
 | 2 | Research/Fact Lock (DDGS + Gemini, `arama_kullan=False`; DDGS katmanı `web_search.py` içinde) | `FACT_LOCK_SCHEMA` | `uzun_metin` (60s) | **Fallback:** yalnız OBSERVED gerçeklerle Fact Lock (`forensic-fallback`); yeni iddia üretilmez |
 | 3 | Editorial Brain (+ `_runtime_priority_audit`: seçilen index vs en yüksek `toplam_oncelik` → `aligned`/`review`) | `EDITORIAL_SCHEMA` | `uzun_metin` | **Zorunlu** |
 | 4a | Anlatım modu kararı (isteğe bağlı; kullanıcı notunda açık mod varsa atlanır; aşırı yükte de denenir, router tekrarlarıyla). **Arka planda** çalışır (`_anlatim_modu_arka_planda`); Detective/Hook onunla paralel ilerler, mod yalnız Script Writer'dan hemen önce beklenir | `ANLATIM_MODU_SCHEMA` | `istege_bagli` (30s + 60s bütçe) | {} → mod varsayılan DUO |
-| 4b | **Agentic döngü** (bkz. §3) | — | — | Script Writer zorunlu; diğerleri güvenli varsayılanla |
+| 4b | **Agentic döngü** (bkz. §3) | — | — | Script Writer ve Critic kalite kapısı zorunlu; diğerleri güvenli varsayılanla |
 | 4c | Metadata→Caption eşleme (Metadata ajanı TTS ile **paralel** çalışır) + eksikse Caption ajanı (sosyal korumalı, §6) | `METADATA_GEN_SCHEMA`/`CAPTION_SCHEMA` | `metin` | Fallback: Fact Lock caption + `DEFAULT_HASHTAGS` |
 | 4d | Threads (sosyal korumalı, §6) — agentic döngü ile **paralel** arka planda başlar | `THREADS_SCHEMA` | `metin` | Fallback: Fact Lock threads |
-| 5 | Final QA | `QA_SCHEMA` | `uzun_metin` | `qa_unavailable: True` + PASS (yapısal kontroller yine çalışır) |
+| 5 | Final QA | `QA_SCHEMA` | `uzun_metin` | `qa_unavailable: True` + FAIL (`qa_error_type`: API/boş/parse/şema); doğrulanamayan QA PASS üretmez |
 | 6 | FFmpeg render (yalnız video modu; metin modu ses dosyasını payload'da bırakır) | — | — | `final_video=""` → worker "final video üretilemedi" ile FAIL |
 
 `pipeline_calistir` payload anahtarları (worker bunları okur):
@@ -85,6 +85,9 @@ qa_result, qa_pass, content_tone, pipeline_state{...}, input_media?, output_medi
   - Loga yalnız FAIL veren kontrol **adları** yazılır (gerekçe metni değil, §10).
     Gerekçeler Script Writer'a `qa_geri_bildirimi` olarak ve Telegram raporuna gider.
   - Hiç hedef çıkarılamazsa bu açıkça loglanır ve render durdurulur (sessiz FAIL yok).
+  - API/boş/parse/şema hatası `qa_error_type` ile `overall=FAIL` + `qa_unavailable=True`
+    döner. DUO yanıtında ayrıca açık `duo_check` PASS/FAIL kararı zorunludur; `overall=PASS`
+    açık FAIL kontrollerini/hedeflerini geçersiz kılmaz.
   - **SOLO mod koruması:** `SOLO_FEMALE/SOLO_MALE` için yalnız mod-uyumsuz
     `DUO_SCRIPT_FAIL` (veya açıkça yalnız ikinci ses/friction/reaksiyon eksikliğini
     eleştiren `duo_check`) yok sayılır. Gerçek/ambiguous diyalog/başka-konuşmacı
@@ -104,7 +107,8 @@ qa_result, qa_pass, content_tone, pipeline_state{...}, input_media?, output_medi
     (seslendirme yenilense de Metadata'nın geri bildirimsiz caption'ı kullanılmaz).
     `THREADS_FAIL` → Threads QA gerekçeleriyle.
   - Yenileme düşerse (API/TTS) önceki **model** çıktısı korunur; model çıktısı
-    yerel şablon/fallback ile ezilmez (Hook, kapak, caption, threads, TTS).
+    yerel şablon/fallback ile ezilmez (Hook, kapak, caption, threads, TTS). Ancak yeni
+    aday Critic'ten kaldıysa eski TTS/onay bu kalite hatasını gizlemek için kullanılmaz.
 - **Sosyal ek tur (`SOCIAL_QA_EXTRA_REGEN=1`):** yenileme sonrası kalan hedefler
   yalnız sosyal katmansa (caption/threads/kapak) video yeniden üretilmeden bir
   düzeltme turu + QA daha yapılır.
@@ -112,8 +116,10 @@ qa_result, qa_pass, content_tone, pipeline_state{...}, input_media?, output_medi
   PASS bile olsa `DUO_SCRIPT_FAIL` → FAIL.
 - **Non-blocking (`_nonblocking_qa_mi`):** sosyal ek turdan sonra da kalan hedefler yalnız
   videoyu değiştirmeyen katmanlarsa (`CAPTION_FAIL`/`THREADS_FAIL`/`COVER_FAIL`) ve/veya
-  `DUO_SCRIPT_FAIL` + geçerli **DUO** WAV ise → `qa_pass=True`, `nonblocking_targets`
-  (+ `social_nonblocking_fallback` / `duo_nonblocking_fallback`) işaretlenir; worker
+  `DUO_SCRIPT_FAIL` + geçerli **DUO** WAV + onaylı Critic + açık
+  `conversation_quality_issues=[]` kanıtı ise → `qa_pass=True`, `nonblocking_targets`
+  (+ `social_nonblocking_fallback` / `duo_nonblocking_fallback`) işaretlenir; alan yoksa,
+  `None`/yanlış tipse ya da Critic onaysızsa DUO fail-closed kalır; worker
   bunları raporda uyarı olarak gösterir. `VOICEOVER_FAIL` (gerçeklik dahil) fail-closed kalır.
 - Anlatım modu kararı döngüye `editorial_hazirlayici` (future `.result`) ile tembel verilir.
 - Dönüş **15'li tuple, sabit sıralama**:
@@ -139,7 +145,7 @@ değişmez; kritik yolda bekleme olmaz.
 | Detective | `DETECTIVE_SCHEMA` | isteğe bağlı (aşırı yükte de denenir) | `{}` (QA yenilemesinde yeniden denenir) |
 | Hook Gen | `HOOK_GEN_SCHEMA` (+`KAPAK_FORMAT_KURALI`) | isteğe bağlı | `_hook_fallback(editorial)` + paralel kapak kurtarma |
 | Script Writer | `SCRIPT_WRITER_SCHEMA` | **ZORUNLU** (router overload tekrarlarına rağmen düşerse exception yukarı) | — |
-| Critic | `CRITIC_SCHEMA` | isteğe bağlı (QA yenilemesinde de çalışır) | onaylı sayılır; onay vermezse **1 revize** (boş revize eski scripti korur) |
+| Critic | `CRITIC_SCHEMA` | **ZORUNLU kalite kapısı** (QA yenilemesinde de çalışır) | onaysız/doğrulanamayan senaryo `quality_failed`; geçerli redde **1 revize + ikinci Critic** (boş/hatalı revize onaylanmaz) |
 | Metadata | `METADATA_GEN_SCHEMA` | isteğe bağlı | `{}` → caption Caption ajanıyla tamamlanır |
 
 **Kapak kuralı (istisnasız):** Hook çıktısı `kapak_basliklarini_normalize_et` ile
