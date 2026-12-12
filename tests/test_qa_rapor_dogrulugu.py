@@ -297,3 +297,46 @@ class CriticEkDenemeRaporuTestleri(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CriticAtlananDenemeRaporuTestleri(unittest.TestCase):
+    """Aşırı yük nedeniyle ATLANAN deneme raporda API çağrısı gibi görünmez.
+
+    Ocak 2026 (ikinci denetim): ilk Critic çağrısı API hatası verdi, ikinci
+    deneme `overload_skip` ile atlandı; önceki kod `critic_called=False`
+    yazdığı için rapor ilk GERÇEK çağrıyı kaybediyor, `critic_calls` 0 çıkıyordu.
+    """
+
+    def _result(self):
+        return {"duo_script": {"contract": {"mode": "DUO"}, "candidate_diagnostics": [
+            {"candidate_number": 1, "writer_result": "received",
+             "critic_called": True, "critic_attempted": 1, "critic_api_calls": 1,
+             "critic_skipped_attempts": 1, "critic_retry_skipped": "overload_skip",
+             "critic_evaluated": False, "critic_unverified": True,
+             "critic_not_called_reason": "overload_skip",
+             "critic": {"status": "unverified", "reason": "api_error", "evaluations": 1},
+             "decision": "rejected", "rejection_reason": "api_error"},
+        ], "critic": {"status": "unverified", "reason": "api_error"}}}
+
+    def test_ilk_cagri_korunur_atlanan_deneme_cagri_sayilmaz(self):
+        ozet = _duo_aday_ozeti(self._result())
+        self.assertEqual(1, ozet["total"])
+        self.assertEqual(1, ozet["critic_attempted"], "ilk gerçek çağrı kaybolmamalı")
+        self.assertEqual(0, ozet["critic_evaluated"])
+        self.assertEqual(1, ozet["critic_unverified"])
+        self.assertEqual(1, ozet["critic_calls"], "atlanan deneme API çağrısı değildir")
+        self.assertEqual(1, ozet["critic_skipped"])
+        self.assertEqual(0, ozet["critic_retried"])
+
+    def test_satir_atlanan_denemeyi_ayri_yazar(self):
+        satir = _duo_aday_satiri(self._result())
+        self.assertIn("Critic doğrulanamadı: 1", satir)
+        self.assertIn("Critic erişilemedi (atlanan deneme): 1", satir)
+        self.assertNotIn("Critic ek deneme", satir)
+
+    def test_ayni_adayin_iki_denemesi_iki_aday_sayilmaz(self):
+        result = self._result()
+        ozet = _duo_aday_ozeti(result)
+        self.assertEqual(1, ozet["total"])
+        satir = _duo_aday_satiri(result)
+        self.assertIn("1 aday (en fazla 3)", satir)

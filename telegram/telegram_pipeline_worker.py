@@ -332,8 +332,17 @@ def _duo_aday_ozeti(result):
     # "Critic değerlendirdi" sayacında toplanıyordu.
     attempted = [c for c in candidates if c.get("critic_called")]
     evaluated = [c for c in attempted if _critic_gecerli_karar_mi(c)]
-    # Aynı aday için yapılan sınırlı ek Critic denemesi raporda ayrı görünür.
-    retried = [c for c in attempted if int(c.get("critic_attempted") or 1) > 1]
+    # GERÇEK API ÇAĞRISI ≠ ATLANAN DENEME (Ocak 2026, ikinci denetim): ikinci
+    # deneme aşırı yük nedeniyle atlanırsa ilk çağrı kaybolmamalı ve atlanan
+    # deneme "yapılmış API çağrısı" gibi sayılmamalı.
+    def _api_calls(c):
+        return int(c.get("critic_api_calls", c.get("critic_attempted") or 0) or 0)
+
+    def _skipped(c):
+        return int(c.get("critic_skipped_attempts") or 0)
+
+    # Ek deneme: ikinci API çağrısı gerçekten yapıldıysa (retry_called) sayılır.
+    retried = [c for c in attempted if _api_calls(c) > 1 or c.get("critic_retry_called")]
     accepted = [c.get("candidate_number") for c in candidates if c.get("decision") == "accepted"]
     # BULGU D: Writer çağrısı, GERÇEK aday sayısı ve TTS denemesi ayrı alanlardır.
     # TTS yeniden denemesi yeni aday üretmez; dış döngü bütçeyi sıfırlamaz.
@@ -350,7 +359,9 @@ def _duo_aday_ozeti(result):
         "critic_evaluated": len(evaluated),
         "critic_unverified": len(attempted) - len(evaluated),
         "critic_retried": len(retried),
-        "critic_calls": sum(int(c.get("critic_attempted") or 1) for c in attempted),
+        # Yalnız GERÇEKLEŞEN API çağrıları toplanır; atlanan deneme sayılmaz.
+        "critic_calls": sum(_api_calls(c) for c in candidates),
+        "critic_skipped": sum(_skipped(c) for c in candidates),
         "accepted_candidate": accepted[-1] if accepted else None,
     }
 
@@ -372,6 +383,9 @@ def _duo_aday_satiri(result):
             f"Critic ek deneme: {ozet['critic_retried']} aday "
             f"(toplam {ozet.get('critic_calls', 0)} çağrı)"
         )
+    if ozet.get("critic_skipped"):
+        # Aşırı yük nedeniyle HİÇ yapılmayan deneme API çağrısı gibi gösterilmez.
+        parcalar.append(f"Critic erişilemedi (atlanan deneme): {ozet['critic_skipped']}")
     if ozet["writer_failed"]:
         parcalar.append(f"Writer hatası/boş: {ozet['writer_failed']}")
     parcalar.append(

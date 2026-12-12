@@ -1848,6 +1848,14 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     candidate["critic_not_called_reason"] = "stored_approval_reused"
                     critic_durumu = {**onceki_critic_durumu, "reused": True}
                 else:
+                    # SAYAÇLAR (Ocak 2026, ikinci denetim): gerçek API çağrısı ile
+                    # aşırı yük nedeniyle ATLANAN deneme ayrı tutulur. Önceki kod
+                    # ikinci deneme `overload_skip` döndüğünde `critic_called=False`
+                    # yazıyor ve ilk GERÇEK çağrının bilgisini siliyordu: raporda
+                    # aday "Critic çağrılmadı" görünüyordu.
+                    critic_api_cagrisi = 0      # gerçekten yapılan API çağrısı
+                    critic_atlanan = 0          # overload_skip ile atlanan deneme
+                    ilk_durum = None            # ilk gerçek çağrının sonucu
                     critic_cagri_sayisi += 1
                     critic_durumu = _critic_kontrolu(
                         router, script_state, hook_state, log, qa_geri_bildirimi,
@@ -1855,35 +1863,64 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                         video_state=video_state, fact_state=fact_state,
                         ritim_sonucu=rhythm_check,
                     )
-                    candidate["critic_attempted"] = 1
-                    candidate["critic_called"] = critic_durumu.get("reason") != "overload_skip"
+                    if critic_durumu.get("reason") == "overload_skip":
+                        critic_atlanan += 1
+                        candidate["critic_not_called_reason"] = "overload_skip"
+                    else:
+                        critic_api_cagrisi += 1
+                        ilk_durum = dict(critic_durumu)
+                        # İlk GERÇEK çağrının sonucu teşhiste kalır; ek deneme
+                        # atlansa da kanıt silinmez.
+                        candidate["critic_first_result"] = {
+                            "status": str(ilk_durum.get("status") or ""),
+                            "reason": str(ilk_durum.get("reason") or ""),
+                        }
                     # KÖK NEDEN (Ocak 2026, bağımsız denetim): API hatası/geçersiz
                     # yanıt (`unverified`) veya çelişkili karar durumunda döngü
                     # HEMEN kesiliyordu; 3 aday hakkı varken üretim ilk adayda
                     # bitiyordu. Aynı metin için EN FAZLA BİR ek Critic denemesi
                     # yapılır (yeni Writer adayı üretilmez, maliyet sınırlı kalır).
-                    if candidate["critic_called"] and not _critic_karari_gecerli_mi(critic_durumu):
+                    if critic_api_cagrisi and not _critic_karari_gecerli_mi(critic_durumu):
                         candidate["critic_retry_reason"] = critic_durumu.get("reason") or critic_durumu.get("status")
                         critic_cagri_sayisi += 1
-                        critic_durumu = _critic_kontrolu(
+                        yeni_durum = _critic_kontrolu(
                             router, script_state, hook_state, log, qa_geri_bildirimi,
                             evaluation=critic_cagri_sayisi, mod=mod,
                             video_state=video_state, fact_state=fact_state,
                             ritim_sonucu=rhythm_check,
                         )
-                        candidate["critic_attempted"] = 2
-                        candidate["critic_called"] = critic_durumu.get("reason") != "overload_skip"
-                        candidate["critic_retry_evaluated"] = _critic_karari_gecerli_mi(critic_durumu)
-                        if not candidate["critic_retry_evaluated"]:
+                        if yeni_durum.get("reason") == "overload_skip":
+                            # Deneme HİÇ yapılmadı: gerçek API çağrısı sayılmaz ve
+                            # ilk çağrının sonucu korunur.
+                            critic_atlanan += 1
+                            candidate["critic_retry_skipped"] = "overload_skip"
                             log(
-                                "⚠️ Critic aynı aday için ikinci kez de geçerli karar veremedi "
-                                f"({critic_durumu.get('reason') or critic_durumu.get('status')}); aday onaylanmıyor."
+                                "⚠️ Critic ek denemesi aşırı yük nedeniyle atlandı; ilk çağrı sonucu "
+                                f"korunuyor ({critic_durumu.get('reason') or critic_durumu.get('status')})."
                             )
-                    candidate["critic_evaluated"] = (
-                        candidate["critic_called"] and _critic_karari_gecerli_mi(critic_durumu)
+                        else:
+                            critic_api_cagrisi += 1
+                            critic_durumu = yeni_durum
+                            candidate["critic_retry_called"] = True
+                            candidate["critic_retry_evaluated"] = _critic_karari_gecerli_mi(critic_durumu)
+                            if not candidate["critic_retry_evaluated"]:
+                                log(
+                                    "⚠️ Critic aynı aday için ikinci kez de geçerli karar veremedi "
+                                    f"({critic_durumu.get('reason') or critic_durumu.get('status')}); aday onaylanmıyor."
+                                )
+                    candidate["critic_api_calls"] = critic_api_cagrisi
+                    candidate["critic_skipped_attempts"] = critic_atlanan
+                    # `critic_attempted`: yapılan GERÇEK API çağrısı sayısı.
+                    candidate["critic_attempted"] = critic_api_cagrisi
+                    # İlk gerçek çağrı bilgisi hiçbir koşulda silinmez.
+                    candidate["critic_called"] = bool(critic_api_cagrisi)
+                    # Etkin sonuç `critic_durumu`dur: ek deneme ATLANDIysa ilk
+                    # çağrının sonucu, yapıldıysa ikinci çağrının sonucu.
+                    candidate["critic_evaluated"] = bool(
+                        critic_api_cagrisi and _critic_karari_gecerli_mi(critic_durumu)
                     )
-                    if not candidate["critic_called"]:
-                        candidate["critic_not_called_reason"] = critic_durumu.get("reason") or "critic_skipped"
+                    if critic_api_cagrisi and not candidate["critic_evaluated"]:
+                        candidate["critic_unverified"] = True
                 critic_detail = {
                     key: critic_durumu[key]
                     for key in ("status", "reason", "score", "approved", "dimensions",
@@ -1901,6 +1938,15 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 if critic_durumu["status"] == "unverified" and not candidate.get("critic_called"):
                     # Critic aşırı yük nedeniyle hiç çağrılamadı: yeni aday da aynı
                     # duvara çarpar. Fail-closed durulur (sonsuz/kontrolsüz API yok).
+                    break
+                if candidate.get("critic_retry_skipped"):
+                    # Ek deneme aşırı yük nedeniyle HİÇ yapılmadı: Critic erişilemez
+                    # durumda. Yeni Writer adayı yazmak aday bütçesini boşa harcar;
+                    # fail-closed durulur (kalan bütçe korunur, onay verilmez).
+                    log(
+                        "❌ Critic erişilemez (ek deneme aşırı yük nedeniyle atlandı); "
+                        "kalan Writer aday bütçesi harcanmıyor, senaryo onaylanmıyor."
+                    )
                     break
                 # API hatası/geçersiz yanıt KALİTE REDDİ DEĞİLDİR: birikime içerik
                 # kusuru olarak yazılmaz. Kalan aday hakkı varsa yeni aday, önceki

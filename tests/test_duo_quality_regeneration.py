@@ -8,6 +8,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("GEMINI_API_KEY", "test-only")
 
+import core.agentic as agentic
 from core.agentic import (
     _critic_kayitli_onay_gecerli_mi,
     _critic_onayladi_mi,
@@ -1056,3 +1057,135 @@ class AdayButcesiDonguTestleri(unittest.TestCase):
         satir = _duo_aday_satiri({"duo_script": result[3]})
         self.assertIn("TTS denemesi: 3", satir)
         self.assertIn("Writer çağrısı:", satir)
+
+
+class CriticSayacDogruluguTestleri(unittest.TestCase):
+    """Critic ek denemesi atlanınca ilk API çağrısı kaybolmamalı.
+
+    Ocak 2026 (ikinci denetim) kök nedeni: ikinci deneme `overload_skip`
+    döndürdüğünde `critic_called=False` yazılıyor ve ilk GERÇEK çağrının
+    bilgisi siliniyordu. Rapor adayı "Critic çağrılmadı" gösteriyor,
+    `critic_attempted` 0 çıkıyordu.
+    """
+
+    SENARYO = [{"speaker": "female", "tts_tag": "", "text": "Ekranda çok yoğun sis var."},
+               {"speaker": "male", "tts_tag": "", "text": "Bu görüntü gerçekten çok tuhaf."}]
+
+    def _calistir(self, ilk_yanit, ikinci_skip=True):
+        senaryo = _script(self.SENARYO)
+        responses = [_detective(), _hook()]
+        for _ in range(3):
+            responses += [copy.deepcopy(senaryo), ilk_yanit]
+        responses += [_metadata()] * 4
+        router = _Router(responses)
+        gercek = agentic._critic_kontrolu
+        durum = {"n": 0}
+
+        def sahte(*args, **kwargs):
+            durum["n"] += 1
+            if ikinci_skip and durum["n"] % 2 == 0:
+                return {"status": "skipped", "reason": "overload_skip", "evaluations": 0}
+            return gercek(*args, **kwargs)
+
+        with patch.object(agentic, "_critic_kontrolu", side_effect=sahte), \
+                patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses), \
+                patch("core.agentic._ses_suresini_al", return_value=25.0), \
+                patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5)), \
+                patch("core.agentic._duo_ritim_kontrolu", side_effect=lambda _s: {
+                    "passed": True, "not_measured": False, "turn_count": 8, "total_words": 80,
+                    "single_sentence_ratio": 0.2, "alternation_ratio": 0.4, "exception_reason": ""}):
+            result = agentic_icerik_uretimi(router, {}, {}, {}, 30, "dengeli", "Autonoe",
+                                            lambda *_: None, mod_karari={"mode": "DUO"})
+        return router, result
+
+    def test_ilk_cagri_api_hatasi_ikinci_deneme_atlanirsa_ilk_cagri_korunur(self):
+        router, result = self._calistir(RuntimeError("503 UNAVAILABLE"))
+        script = result[3]
+        diagnostics = script["candidate_diagnostics"]
+        self.assertEqual(1, len(diagnostics), "aynı adayın iki denemesi iki aday sayılmaz")
+        candidate = diagnostics[0]
+        # 1) İlk gerçek API çağrısı korunur.
+        self.assertTrue(candidate["critic_called"])
+        self.assertEqual(1, candidate["critic_attempted"])
+        self.assertEqual(1, candidate["critic_api_calls"])
+        # 2) İkinci deneme gerçekten yapılmadı.
+        self.assertEqual("overload_skip", candidate["critic_retry_skipped"])
+        self.assertEqual(1, candidate["critic_skipped_attempts"])
+        self.assertNotIn(True, [candidate.get("critic_retry_called")])
+        self.assertEqual("api_error", candidate["critic"]["reason"])
+        # İlk gerçek çağrının kanıtı teşhiste korunur.
+        self.assertEqual({"status": "unverified", "reason": "api_error"},
+                         candidate["critic_first_result"])
+        # 3) Aday onaylanmadı.
+        self.assertEqual("rejected", candidate["decision"])
+        self.assertFalse(candidate["critic_evaluated"])
+        self.assertTrue(candidate.get("critic_unverified"))
+        self.assertFalse(result[4], "TTS/render başlamamalı")
+        self.assertEqual("quality_failed", script["status"])
+        # 4) Kalan aday bütçesi korunur: yeni Writer adayı harcanmaz.
+        self.assertEqual(1, router.call_count(SCRIPT_WRITER_SCHEMA))
+        self.assertEqual(1, script["production_metrics"]["writer_calls"])
+        # 5) Rapor ilk çağrıyı kaybetmez, atlanan denemeyi API çağrısı saymaz.
+        ozet = _duo_aday_ozeti({"duo_script": script})
+        self.assertEqual(1, ozet["total"])
+        self.assertEqual(1, ozet["critic_attempted"])
+        self.assertEqual(0, ozet["critic_evaluated"])
+        self.assertEqual(1, ozet["critic_unverified"])
+        self.assertEqual(1, ozet["critic_calls"], "atlanan deneme API çağrısı değildir")
+        self.assertEqual(1, ozet["critic_skipped"])
+        self.assertEqual(0, ozet["critic_retried"], "ek deneme yapılmadı")
+        satir = _duo_aday_satiri({"duo_script": script})
+        self.assertIn("Critic doğrulanamadı: 1", satir)
+        self.assertIn("Critic erişilemedi (atlanan deneme): 1", satir)
+        self.assertNotIn("Critic çağrılmadı", satir)
+
+    def test_gercek_ek_deneme_yapilirsa_ayri_sayilir(self):
+        # İlk çağrı API hatası, ikinci çağrı GERÇEKTEN yapılır ve onaylar.
+        senaryo = _script(self.SENARYO)
+        router = _Router([_detective(), _hook(), copy.deepcopy(senaryo),
+                          RuntimeError("503 UNAVAILABLE"), _critic(8, True), _metadata()])
+        with patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses), \
+                patch("core.agentic._ses_suresini_al", return_value=25.0), \
+                patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5)), \
+                patch("core.agentic._duo_ritim_kontrolu", side_effect=lambda _s: {
+                    "passed": True, "not_measured": False, "turn_count": 8, "total_words": 80,
+                    "single_sentence_ratio": 0.2, "alternation_ratio": 0.4, "exception_reason": ""}):
+            result = agentic_icerik_uretimi(router, {}, {}, {}, 30, "dengeli", "Autonoe",
+                                            lambda *_: None, mod_karari={"mode": "DUO"})
+        candidate = result[3]["candidate_diagnostics"][0]
+        self.assertEqual(2, candidate["critic_api_calls"])
+        self.assertEqual(0, candidate["critic_skipped_attempts"])
+        self.assertTrue(candidate["critic_retry_called"])
+        self.assertTrue(candidate["critic_retry_evaluated"])
+        self.assertEqual(1, len(result[3]["candidate_diagnostics"]))
+        self.assertEqual(1, router.call_count(SCRIPT_WRITER_SCHEMA))
+        ozet = _duo_aday_ozeti({"duo_script": result[3]})
+        self.assertEqual(1, ozet["critic_retried"])
+        self.assertEqual(2, ozet["critic_calls"])
+
+    def test_ilk_deneme_de_atlanirsa_hic_cagri_yok_ve_fail_closed(self):
+        router, result = self._calistir(RuntimeError("503 UNAVAILABLE"), ikinci_skip=False)
+        # ikinci_skip=False ile ikinci çağrı gerçek; burada ayrı senaryo: hiç çağrı yok.
+        senaryo = _script(self.SENARYO)
+        responses = [_detective(), _hook(), copy.deepcopy(senaryo)]
+        responses += [_metadata()] * 3
+        router2 = _Router(responses)
+        with patch.object(agentic, "_critic_kontrolu",
+                          return_value={"status": "skipped", "reason": "overload_skip", "evaluations": 0}), \
+                patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses), \
+                patch("core.agentic._ses_suresini_al", return_value=25.0), \
+                patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5)), \
+                patch("core.agentic._duo_ritim_kontrolu", side_effect=lambda _s: {
+                    "passed": True, "not_measured": False, "turn_count": 8, "total_words": 80,
+                    "single_sentence_ratio": 0.2, "alternation_ratio": 0.4, "exception_reason": ""}):
+            sonuc = agentic_icerik_uretimi(router2, {}, {}, {}, 30, "dengeli", "Autonoe",
+                                           lambda *_: None, mod_karari={"mode": "DUO"})
+        aday = sonuc[3]["candidate_diagnostics"][0]
+        self.assertFalse(aday["critic_called"])
+        self.assertEqual(0, aday["critic_api_calls"])
+        self.assertEqual("overload_skip", aday["critic_not_called_reason"])
+        self.assertFalse(sonuc[4])
+        ozet = _duo_aday_ozeti({"duo_script": sonuc[3]})
+        self.assertEqual(0, ozet["critic_attempted"])
+        self.assertEqual(0, ozet["critic_calls"])
+        self.assertEqual(1, ozet["critic_skipped"])
