@@ -11,8 +11,11 @@ os.environ.setdefault("GEMINI_API_KEY", "test-only-not-a-real-key")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from telegram.telegram_pipeline_worker import (
+    _final_report,
     _pipeline_result_document,
+    _qa_final_label,
     _telegram_text_chunks,
+    _text_final_report,
     _write_pipeline_result,
     process_text,
 )
@@ -36,6 +39,31 @@ class _TestWorkerLog:
 
 
 class PipelineResultDiagnosticsTests(unittest.TestCase):
+    def test_unverified_qa_and_critic_reasons_are_visible_in_reports(self):
+        unavailable = {
+            "overall": "PASS", "qa_pass": True,
+            "qa_result": {
+                "overall": "FAIL", "qa_unavailable": True,
+                "qa_error_type": "parse_error", "reason": "JSONDecodeError",
+            },
+        }
+        self.assertEqual("FAIL (QA doğrulanamadı: parse_error)", _qa_final_label(unavailable))
+        video_report = _final_report({}, [], [], unavailable, "dengeli")
+        text_report = _text_final_report({}, [], [], unavailable, "dengeli", {})
+        for report in (video_report, text_report):
+            self.assertIn("QA final: FAIL (QA doğrulanamadı: parse_error)", report)
+            self.assertIn("Final QA doğrulanamadı (parse_error): JSONDecodeError", report)
+
+        critic_failed = {
+            "qa_pass": False,
+            "qa_result": {
+                "overall": "FAIL", "critic_status": "rejected",
+                "critic_check": "FAIL: Critic kalite onayı yok (rejected:rejected_after_revision).",
+            },
+        }
+        self.assertIn("rejected_after_revision", _final_report({}, [], [], critic_failed, "dengeli"))
+        self.assertIn("rejected_after_revision", _text_final_report({}, [], [], critic_failed, "dengeli", {}))
+
     def test_failure_document_keeps_useful_context_and_status(self):
         result = {
             "final_video": "",
