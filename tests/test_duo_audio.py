@@ -48,24 +48,38 @@ class DuoAudioTests(unittest.TestCase):
 
     def test_duo_tts_payload_merges_same_speaker_continuation(self):
         segments = [
-            {"speaker": "male", "text": "Bir saniye.", "tts_tag": "[düşünerek]"},
+            {"speaker": "male", "text": "Bir saniye.", "tts_tag": "[meraklı]"},
             {"speaker": "male", "text": "Rakamın devamı daha ilginç.", "tts_tag": "[vurgulu]"},
-            {"speaker": "female", "text": "Şimdi anladım.", "tts_tag": "[meraklı]"},
+            {"speaker": "male", "text": "İşte asıl ayrıntı bu.", "tts_tag": "[vurgulu]"},
+            {"speaker": "female", "text": "Şimdi anladım.", "tts_tag": "[şaşırarak]"},
         ]
         router = Mock()
         router.coklu_ses_uret.return_value = (True, "fake-tts")
         self.assertEqual(duo_ses_uret(router, segments, "unused.wav", lambda *_: None), (True, "fake-tts"))
         transcript, _speakers, *_args = router.coklu_ses_uret.call_args.args
-        structured = router.coklu_ses_uret.call_args.kwargs["segments"]
+        kwargs = router.coklu_ses_uret.call_args.kwargs
+        structured = kwargs["segments"]
         self.assertEqual(transcript.split("\n"), [
-            "Charon: Bir saniye. Rakamın devamı daha ilginç.",
+            "Charon: Bir saniye. Rakamın devamı daha ilginç. İşte asıl ayrıntı bu.",
             "Autonoe: Şimdi anladım.",
         ])
         self.assertEqual(len(structured), 2)
-        self.assertEqual(structured[0]["text"], "Bir saniye. Rakamın devamı daha ilginç.")
+        self.assertEqual(structured[0]["text"], "Bir saniye. Rakamın devamı daha ilginç. İşte asıl ayrıntı bu.")
         self.assertEqual(structured[0]["speaker"], "Charon")
-        self.assertTrue(structured[0]["style"], "birleşik düşünce bloğunun TTS teslimat notu korunmalı")
-        self.assertEqual(structured[1]["speaker"], "Autonoe", "gerçek konuşmacı değişimi korunmalı")
+        self.assertEqual(structured[1]["speaker"], "Autonoe", "farklı konuşmacılar birleştirilmemeli")
+        self.assertEqual(structured[1]["text"], "Şimdi anladım.")
+
+        curious = "curious, a slight rise if the line is a question"
+        emphatic = "stress the key claim; slightly slower and firmer on the important words, then return to conversational pace"
+        male_style = structured[0]["style"]
+        self.assertIn(curious, male_style, "ilk tts_tag'in anlamı TTS style'ında kalmalı")
+        self.assertIn(emphatic, male_style, "sonraki farklı tts_tag'in anlamı TTS style'ına eklenmeli")
+        self.assertEqual(male_style.count(curious), 1)
+        self.assertEqual(male_style.count(emphatic), 1, "tekrarlanan etiket ikinci kez eklenmemeli")
+        self.assertIn("brief genuine surprise", structured[1]["style"])
+        self.assertNotIn("brief genuine surprise", male_style)
+        self.assertEqual(kwargs["teslimat"].count(curious), 1)
+        self.assertEqual(kwargs["teslimat"].count(emphatic), 1)
 
     def test_invalid_intervening_speaker_does_not_split_a_valid_thought_block(self):
         segments = [
