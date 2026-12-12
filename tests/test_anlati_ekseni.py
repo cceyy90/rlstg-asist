@@ -18,6 +18,7 @@ import os
 import sys
 import unittest
 import unittest.mock
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -322,6 +323,43 @@ class SoloVeRitimKorumasiTestleri(unittest.TestCase):
             ]
         }
         self.assertTrue(_duo_ritim_kontrolu(blok)["passed"])
+
+    def test_ritim_kapisi_olu_duo_govdesi_temizlendi_ve_calisan_yol_korundu(self):
+        """Bulgu F: DUO rewrite gövdesi ulaşılamazdı; çalışan yol birebir kalmalı.
+
+        İki çağrı yeri de mod != "DUO" dalında. Ölü gövde kaldırıldı; DUO ile
+        çağrılırsa fail-open "geçti" yerine fail-closed dönülür.
+        """
+        from core.agentic import _duo_ritim_kapisi
+
+        script = {"segments": [{"speaker": "female", "text": "Tek cümle."}]}
+        cagri = []
+
+        def _writer(*args, **kwargs):
+            cagri.append(kwargs.get("feedback"))
+            return {"segments": [{"speaker": "male", "text": "Yeni cümle."}]}, "m"
+
+        with patch("core.agentic._script_writer_calistir", side_effect=_writer):
+            hazir, model, sonuc, rewrite, hata = _duo_ritim_kapisi(
+                object(), script, {}, {}, {}, {}, {}, 30, lambda *_: None,
+                mod="SOLO_FEMALE", hedef_kelime=100, hedef_kelime_bilgisi="",
+                segment_butcesi="",
+            )
+            self.assertEqual({"passed": True, "reason": "not_duo"}, sonuc)
+            self.assertIsNone(model)
+            self.assertFalse(rewrite)
+            self.assertIsNone(hata)
+            self.assertTrue(hazir.get("segments"), "TTS için normalize edilmiş metin dönmeli")
+
+            # DUO ile yanlış yerden çağrılırsa Writer çağrılmaz ve onay verilmez.
+            _, _, duo_sonuc, duo_rewrite, _ = _duo_ritim_kapisi(
+                object(), script, {}, {}, {}, {}, {}, 30, lambda *_: None,
+                mod="DUO", hedef_kelime=100, hedef_kelime_bilgisi="", segment_butcesi="",
+            )
+        self.assertFalse(duo_sonuc["passed"], "ölü yol fail-open olmamalı")
+        self.assertEqual("duo_rhythm_gate_misrouted", duo_sonuc["reason"])
+        self.assertFalse(duo_rewrite)
+        self.assertEqual([], cagri, "ölü yoldan Writer çağrısı yapılmamalı")
 
 
 class EditorialEksenDenetimiTestleri(unittest.TestCase):
