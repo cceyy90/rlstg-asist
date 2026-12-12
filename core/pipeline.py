@@ -1274,6 +1274,18 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
         return _qa_dogrulanamadi("empty_response", "Final QA boş JSON state döndürdü", log)
     if not isinstance(result, dict):
         return _qa_dogrulanamadi("schema_error", "QA JSON kökü object değil", log)
+    # ANLATI EKSENİ DENETİMİ ZORUNLU (Ocak 2026, ikinci denetim): alan şemada
+    # tanımlıydı ama `required` değildi ve alan tamamen yoksa `overall=PASS`
+    # kabul ediliyordu; yani A düzeltmesi eksik kalıyordu. Kontrol şema
+    # doğrulamasından ÖNCE yapılır ki doğrulanamama gerekçesi alanı adıyla
+    # raporlanabilsin. Eksik/boş/belirsiz cevap QA'yı doğrulanamaz yapar
+    # (fail-closed): açık PASS hükmü olmadan render'a izin verilmez.
+    if "narrative_axis_check" not in result or not _qa_acik_karar_mi(result.get("narrative_axis_check")):
+        return _qa_dogrulanamadi(
+            "schema_error",
+            "narrative_axis_check tek bir PASS/FAIL hükmü ve metne bağlı kısa gerekçe içermiyor",
+            log,
+        )
     try:
         validate_structured_output(result, QA_SCHEMA, "Final QA")
     except StructuredOutputValidationError as exc:
@@ -1321,7 +1333,7 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
         # (DUO → DUO_SCRIPT_FAIL, SOLO/LEGACY → VOICEOVER_FAIL) ve üretim
         # fail-closed kalır.
         axis_karari = result.get("narrative_axis_check")
-        if axis_karari is not None and not _qa_check_pass_mi(axis_karari):
+        if not _qa_check_pass_mi(axis_karari):
             result = dict(result)
             result["overall_model"] = result["overall"]
             result["overall"] = "FAIL"

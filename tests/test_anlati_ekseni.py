@@ -490,8 +490,18 @@ class QaEksenKararZinciriTestleri(unittest.TestCase):
                 return dict(state), "fake-qa"
         return _R()
 
+    @property
+    def _son_model(self):
+        return getattr(self, "_model", None)
+
+    def _qa_state_for_mode(self, mode):
+        """Açık PASS'lı state, yalnız eksen alanı eksik."""
+        state = self._qa_state(self.EKSEN_PASS)
+        state.pop("narrative_axis_check")
+        return state
+
     def _calistir(self, state, mode):
-        sonuc, _ = _qa_calistir(
+        sonuc, self._model = _qa_calistir(
             self._router(state), {}, {}, {}, {}, {}, {}, SURE, lambda *_: None,
             duo_plan={"mode": mode}, duo_script={"segments": []},
         )
@@ -528,7 +538,12 @@ class QaEksenKararZinciriTestleri(unittest.TestCase):
         self.assertIn("narrative_axis_check", geri_bildirim)
 
     def test_bos_veya_belirsiz_eksen_karari_degerlendirilmedi_sayilir(self):
-        for axis in ("", None, "belirsiz"):
+        """Bulgu A (ikinci denetim): alan ZORUNLU; yoksa da PASS verilmez.
+
+        Önceki halde alan tamamen silindiğinde `overall=PASS` kabul ediliyordu:
+        model yalnız alanı atlayarak eksen denetiminden kaçabiliyordu.
+        """
+        for axis in ("", None, "belirsiz", "   "):
             with self.subTest(axis=axis):
                 state = self._qa_state(self.EKSEN_PASS)
                 if axis is None:
@@ -536,12 +551,49 @@ class QaEksenKararZinciriTestleri(unittest.TestCase):
                 else:
                     state["narrative_axis_check"] = axis
                 sonuc = self._calistir(state, "DUO")
-                if axis is None:
-                    # Alan hiç yoksa mevcut davranış korunur (geriye uyumluluk).
-                    self.assertEqual("PASS", sonuc["overall"])
-                else:
-                    self.assertEqual("FAIL", sonuc["overall"])
-                    self.assertTrue(sonuc.get("narrative_axis_unverified"))
+                self.assertEqual("FAIL", sonuc["overall"])
+                self.assertTrue(sonuc.get("qa_unavailable"), "QA doğrulanamamış sayılmalı")
+                self.assertEqual("unverified", sonuc["qa_status"])
+                self.assertEqual("qa-schema-error", self._son_model)
+                self.assertIn("narrative_axis_check", sonuc["reason"])
+
+    def test_eksen_denetimi_ikinci_hukum_tasirsa_dogrulanamaz(self):
+        for axis in ("PASS: eksen uyumlu. FAIL: ama payoff zayıf.",
+                     "FAIL: eksen ihlali. PASS: sonra düzeldi."):
+            with self.subTest(axis=axis):
+                sonuc = self._calistir(self._qa_state(axis, "PASS"), "DUO")
+                self.assertEqual("FAIL", sonuc["overall"])
+                self.assertTrue(sonuc["qa_unavailable"])
+                self.assertEqual("qa-schema-error", self._son_model)
+
+    def test_eksen_alani_semada_zorunlu(self):
+        self.assertIn("narrative_axis_check", QA_SCHEMA["required"])
+        self.assertEqual("string", QA_SCHEMA["properties"]["narrative_axis_check"]["type"])
+
+    def test_solo_modda_da_eksen_alani_zorunlu(self):
+        state = self._qa_state(self.EKSEN_PASS)
+        state.pop("narrative_axis_check")
+        sonuc = self._calistir(state, "SOLO_FEMALE")
+        self.assertEqual("FAIL", sonuc["overall"])
+        self.assertTrue(sonuc["qa_unavailable"])
+
+    def test_eksik_eksen_alani_duo_ve_solo_modlarinda_fail_closed(self):
+        """Eksik alan QA'yı doğrulanamaz yapar: iki modda da render hedefi yoktur.
+
+        Açık `FAIL` hükmü taşıyan eksen alanı ise (aşağıdaki testler) DUO/SOLO
+        hedef eşlemesini korur: DUO_SCRIPT_FAIL / VOICEOVER_FAIL.
+        """
+        from core.pipeline import _qa_sonucunu_coz
+        for mode in ("DUO", "SOLO_FEMALE"):
+            with self.subTest(mode=mode):
+                sonuc = self._calistir(self._qa_state_for_mode(mode), mode)
+                self.assertTrue(sonuc["qa_unavailable"])
+                overall, hedefler, failing = _qa_sonucunu_coz(
+                    dict(sonuc), {}, SURE, lambda *_: None, expected_mode=mode,
+                )
+                self.assertEqual("FAIL", overall)
+                self.assertEqual([], hedefler, "doğrulanamayan QA yenileme hedefi üretmez")
+                self.assertEqual({}, failing)
 
     def test_eksen_pass_ise_genel_pass_korunur(self):
         sonuc = self._calistir(self._qa_state(self.EKSEN_PASS, "PASS"), "DUO")

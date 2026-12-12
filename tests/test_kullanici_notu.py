@@ -115,6 +115,8 @@ class _KayitRouter:
             return {
                 "tone_check": "PASS",
                 "viral_priority_check": "PASS",
+                # narrative_axis_check final QA şemasında zorunlu (Ocak 2026).
+                "narrative_axis_check": "PASS: eksen kilidiyle uyumlu",
                 "duo_check": "PASS",
                 "tts_check": "PASS",
                 "repetition_check": "PASS",
