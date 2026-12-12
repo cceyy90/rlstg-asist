@@ -1638,7 +1638,15 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     break
                 script_state = yeni
                 son_model = model_script
-            if critic_durumu["status"] == "rejected" and not rhythm_failed and aday and candidate.get("critic_called"):
+            last_candidate = duo_candidate_diagnostics[-1] if duo_candidate_diagnostics else {}
+            if (
+                critic_durumu["status"] == "rejected"
+                and not rhythm_failed
+                and aday
+                and candidate.get("critic_called")
+                and last_candidate.get("candidate_number") == candidate.get("candidate_number")
+                and last_candidate.get("writer_result") == "received"
+            ):
                 critic_durumu["reason"] = "rejected_after_revision"
                 candidate["rejection_reason"] = "rejected_after_revision"
             for candidate in duo_candidate_diagnostics:
@@ -1836,7 +1844,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 "critic": dict(critic_durumu),
                 "candidate_diagnostics": duo_candidate_diagnostics,
             }
-        elif mod == "DUO" and duo_candidate_diagnostics and not any(item.get("critic_called") for item in duo_candidate_diagnostics) and duo_candidate_diagnostics[-1].get("writer_result") in {"api_error", "empty_response"}:
+        elif mod == "DUO" and duo_candidate_diagnostics and duo_candidate_diagnostics[-1].get("writer_result") in {"api_error", "empty_response"}:
             writer_result = duo_candidate_diagnostics[-1]["writer_result"]
             duo_script["quality_failure"] = {
                 "reason": "writer_api_error" if writer_result == "api_error" else "writer_empty_response",

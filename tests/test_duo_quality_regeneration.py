@@ -474,7 +474,7 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         low_reciprocity = _critic(9, True, dimensions={"dialogue_reciprocity": 3})
         router = _Router([
             _detective(), _hook(), monologues, low_reciprocity,
-            monologues, low_reciprocity, _metadata(),
+            monologues, low_reciprocity, monologues, low_reciprocity,
         ])
         result = agentic_icerik_uretimi(
             router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
@@ -486,7 +486,7 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
         self.assertEqual("rejected_after_revision", result[3]["critic"]["reason"])
         self.assertEqual(3, result[3]["critic"]["dimension_failures"][0]["score"])
         self.assertIn("Dialogue reciprocity 3/10", router.prompts[4])
-        self.assertEqual(2, router.call_count(CRITIC_SCHEMA))
+        self.assertEqual(3, router.call_count(CRITIC_SCHEMA))
         self.assertEqual(3, router.call_count(SCRIPT_WRITER_SCHEMA))
         self.assertEqual(0, mock_tts.call_count)
 
@@ -750,6 +750,80 @@ class AgenticQualityRegenerationTests(unittest.TestCase):
                 self.assertEqual(0, router.call_count(CRITIC_SCHEMA))
                 self.assertTrue(any("Script Writer API hatası" in line for line in logs) if writer_result == "api_error"
                                 else any("boş senaryo" in line for line in logs))
+
+    @_ses_sure_patch
+    @_kelime_patch
+    def test_critic_reject_then_revision_writer_api_error_stays_distinct(self, mock_kelime, mock_ses):
+        script_state = _script([
+            {"speaker": "female", "text": "İlk aday açılışı.", "tts_tag": ""},
+            {"speaker": "male", "text": "İlk aday yanıtı.", "tts_tag": ""},
+        ])
+        rejected_critic = _critic(
+            5, False, "Diyalog karşılıklılığını geliştir.",
+            {"dialogue_reciprocity": {"score": 3, "reason": "Yanıt önceki kaygıyı ele almıyor."}},
+        )
+        router = _Router([_detective(), _hook(), rejected_critic])
+        with patch("core.agentic._script_writer_calistir", side_effect=[
+            (script_state, "writer"), RuntimeError("writer transport error"),
+        ]), patch("core.agentic._duo_ritim_kontrolu", return_value={
+            "passed": True, "turn_count": 8, "total_words": 80,
+            "single_sentence_ratio": 0.5, "alternation_ratio": 0.4,
+        }):
+            result = agentic_icerik_uretimi(
+                router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+                mod_karari={"mode": "DUO"},
+            )
+
+        script = result[3]
+        candidates = script["candidate_diagnostics"]
+        self.assertEqual([1, 2], [item["candidate_number"] for item in candidates])
+        self.assertEqual("critical_dimension_failed", candidates[0]["critic"]["reason"])
+        self.assertEqual(5, candidates[0]["critic"]["score"])
+        self.assertEqual("Yanıt önceki kaygıyı ele almıyor.",
+                         candidates[0]["critic"]["dimensions"]["dialogue_reciprocity"]["reason"])
+        self.assertEqual("api_error", candidates[1]["writer_result"])
+        self.assertEqual("writer_api_error", script["quality_failure"]["reason"])
+        self.assertEqual("critical_dimension_failed", script["critic"]["reason"])
+        self.assertEqual(5, script["quality_failure"]["critic"]["score"])
+        self.assertEqual("Yanıt önceki kaygıyı ele almıyor.",
+                         script["quality_failure"]["critic"]["dimensions"]["dialogue_reciprocity"]["reason"])
+
+    @_ses_sure_patch
+    @_kelime_patch
+    def test_critic_reject_then_revision_writer_empty_response_stays_distinct(self, mock_kelime, mock_ses):
+        script_state = _script([
+            {"speaker": "female", "text": "İlk aday açılışı.", "tts_tag": ""},
+            {"speaker": "male", "text": "İlk aday yanıtı.", "tts_tag": ""},
+        ])
+        rejected_critic = _critic(
+            5, False, "Diyalog karşılıklılığını geliştir.",
+            {"dialogue_reciprocity": {"score": 3, "reason": "Yanıt önceki kaygıyı ele almıyor."}},
+        )
+        router = _Router([_detective(), _hook(), rejected_critic])
+        with patch("core.agentic._script_writer_calistir", side_effect=[
+            (script_state, "writer"), ({}, "writer"),
+        ]), patch("core.agentic._duo_ritim_kontrolu", return_value={
+            "passed": True, "turn_count": 8, "total_words": 80,
+            "single_sentence_ratio": 0.5, "alternation_ratio": 0.4,
+        }):
+            result = agentic_icerik_uretimi(
+                router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+                mod_karari={"mode": "DUO"},
+            )
+
+        script = result[3]
+        candidates = script["candidate_diagnostics"]
+        self.assertEqual([1, 2], [item["candidate_number"] for item in candidates])
+        self.assertEqual("critical_dimension_failed", candidates[0]["critic"]["reason"])
+        self.assertEqual(5, candidates[0]["critic"]["score"])
+        self.assertEqual("Yanıt önceki kaygıyı ele almıyor.",
+                         candidates[0]["critic"]["dimensions"]["dialogue_reciprocity"]["reason"])
+        self.assertEqual("empty_response", candidates[1]["writer_result"])
+        self.assertEqual("writer_empty_response", script["quality_failure"]["reason"])
+        self.assertEqual("critical_dimension_failed", script["critic"]["reason"])
+        self.assertEqual(5, script["quality_failure"]["critic"]["score"])
+        self.assertEqual("Yanıt önceki kaygıyı ele almıyor.",
+                         script["quality_failure"]["critic"]["dimensions"]["dialogue_reciprocity"]["reason"])
 
     @_ses_sure_patch
     @_kelime_patch
