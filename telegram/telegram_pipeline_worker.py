@@ -417,6 +417,8 @@ def _qa_final_label(result):
         return f"FAIL (QA doğrulanamadı: {qa.get('qa_error_type') or 'unknown'})"
     if not result.get("qa_pass"):
         return "FAIL"
+    if qa.get("narration_quality_status") == "fallback_selected":
+        return "PASS (uyarılı: normal Critic kalite eşiği geçilmedi; güvenli fallback)"
     nonblocking = qa.get("nonblocking_targets") or []
     if nonblocking:
         return f"PASS (uyarılı: {', '.join(str(x) for x in nonblocking)})"
@@ -600,9 +602,15 @@ def _candidate_selection_lines(result):
         f"• Gerekçe: {_scrub(decision.get('reason', ''))[:300]}",
         f"• Seçici: {decision.get('source', 'unknown')} | Writer: {metrics.get('writer_calls', {})} | Critic: {metrics.get('critic_calls', {})}",
     ]
+    if selection.get("status") == "fallback_selected":
+        lines.append("⚠️ Normal Critic kalite eşiği geçilmedi; bağımsız güvenlik kontrolüyle fallback seçildi.")
+    lines.append(f"• Kurtarma çağrısı: {metrics.get('recovery_calls', 0)} | retry: {metrics.get('recovery_retries', 0)}")
     for item in selection.get("candidates") or []:
         if isinstance(item, dict):
-            lines.append(f"• {item.get('id', '?')}: {'approved' if item.get('approved') else item.get('rejection_reason', 'unverified')}")
+            verdict = item.get("recovery_assessment") or item.get("round_one_assessment") or {}
+            category = verdict.get("classification") or item.get("rejection_category")
+            lines.append(f"• {item.get('id', '?')}: {'approved' if item.get('approved') else item.get('rejection_reason', 'unverified')}" +
+                         (f" | {_scrub(str(category))}" if category else ""))
     return lines
 
 

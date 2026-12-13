@@ -1483,7 +1483,14 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             break
 
         critic_state = duo_script.get("critic") if isinstance(duo_script, dict) else None
-        if not _critic_kayitli_onay_gecerli_mi(critic_state, mod=expected_mode):
+        from core.candidate_selection import fallback_authorized
+        fallback_valid = fallback_authorized(duo_script)
+        selection_state = (duo_script.get("selection") or {}) if isinstance(duo_script, dict) else {}
+        if isinstance(selection_state, dict) and selection_state.get("status") == "fallback_selected":
+            gate_valid = fallback_valid
+        else:
+            gate_valid = _critic_kayitli_onay_gecerli_mi(critic_state, mod=expected_mode)
+        if not gate_valid:
             critic_status = str(critic_state.get("status") or "missing") if isinstance(critic_state, dict) else "missing"
             critic_reason = str(critic_state.get("reason") or critic_status) if isinstance(critic_state, dict) else "missing"
             if critic_status == "approved":
@@ -1512,6 +1519,9 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
         if not isinstance(qa_state, dict):
             qa_state = _object_state_or_empty(qa_state)
         qa_state = dict(qa_state)
+        if fallback_valid:
+            qa_state["narration_quality_status"] = "fallback_selected"
+            qa_state["quality_warning"] = "Normal Critic kalite eşiği geçilmedi; bağımsız kurtarma ile güvenli fallback seçildi."
         if qa_state.get("qa_unavailable"):
             qa_state["overall"] = "FAIL"
             log(
@@ -1594,7 +1604,8 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                 )
                 yeni_critic = duo_script.get("critic") if isinstance(duo_script, dict) else None
                 yeni_mod = _beklenen_gercek_mod(duo_plan, duo_script)
-                yeni_critic_onayli = _critic_kayitli_onay_gecerli_mi(yeni_critic, mod=yeni_mod)
+                yeni_critic_onayli = (_critic_kayitli_onay_gecerli_mi(yeni_critic, mod=yeni_mod)
+                                      or fallback_authorized(duo_script))
                 if not ses_basarili and onceki[4] and yeni_critic_onayli:
                     # Critic'i geçen aday yalnız TTS aşamasında düştüyse önceki üretim korunur.
                     log("⚠️ QA yenilemesi geçerli TTS üretemedi; önceki agentic çıktı korunuyor.")

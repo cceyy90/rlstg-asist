@@ -49,6 +49,183 @@ SELECTOR_SCHEMA = {
 }
 
 
+RECOVERY_SCHEMA = {
+    "type": "object", "properties": {
+        "winner_id": {"type": "string"},
+        "reason": {"type": "string", "minLength": 1},
+        "weakness": {"type": "string"},
+        "assessments": {"type": "array", "items": {
+            "type": "object", "properties": {
+                "id": {"type": "string"},
+                "classification": {"type": "string", "enum": [
+                    "writer_quality", "critic_false_rejection", "technical_rejection",
+                    "fact_lock_rejection", "indeterminate"]},
+                "reason": {"type": "string", "minLength": 1},
+                "safety": {"type": "string", "enum": ["SAFE", "UNSAFE", "UNKNOWN"]},
+                "usable": {"type": "boolean"},
+            }, "required": ["id", "classification", "reason", "safety", "usable"],
+        }},
+    }, "required": ["winner_id", "reason", "weakness", "assessments"],
+}
+
+
+def _quality_only_candidate(candidate):
+    """Fallback requires a real quality rejection and a verified safety gate.
+
+    Technical/rhythm/length failures, inconsistent score-only false rejections,
+    low factual/visual dimensions and UNKNOWN never become fallback consent.
+    """
+    if not isinstance(candidate, dict) or candidate.get("approved") is not False:
+        return False
+    if candidate.get("rejection_reason") != "quality_rejected" or not candidate.get("script"):
+        return False
+    critic = candidate.get("critic")
+    if not isinstance(critic, dict) or critic.get("status") != "rejected" or critic.get("safety") != "SAFE":
+        return False
+    mode = candidate.get("mode")
+    if mode not in ("DUO", "SOLO_FEMALE", "SOLO_MALE"):
+        return False
+    if mode == "DUO" and not (candidate.get("rhythm_check") or {}).get("passed"):
+        return False
+    names = DUO_DIMENSIONS if mode == "DUO" else SOLO_DIMENSIONS
+    try:
+        validate_structured_output(critic, DUO_CANDIDATE_CRITIC_SCHEMA if mode == "DUO" else SOLO_CANDIDATE_CRITIC_SCHEMA, "Fallback Critic")
+        dimensions = critic["dimensions"]
+        if not str(critic["safety_reason"]).strip():
+            return False
+        if any(not str(dimensions[name]["reason"]).strip() or type(dimensions[name]["score"]) is not int for name in names):
+            return False
+        if dimensions["fact_fidelity"]["score"] < 6 or dimensions["visual_match"]["score"] < 6:
+            return False
+        return type(critic["score"]) is int and (
+            critic["score"] < 7 or any(dimensions[name]["score"] < 6 for name in names)
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _rejection_category(candidate):
+    reason = candidate.get("rejection_reason")
+    if reason == "unsafe":
+        return "safety_or_fact_veto"
+    if reason == "quality_rejected":
+        return "quality_unadjudicated"
+    if reason in ("rhythm_gate_failed", "word_count_outside_tolerance", "duo_speakers_invalid", "writer_unverified", "critic_unverified"):
+        return "technical_rejection"
+    return "indeterminate"
+
+
+def _recover(router, candidates, video, fact, log, metrics):
+    """Independent second opinion; model/API failure can never authorize TTS."""
+    readable = [c for c in candidates if c.get("script") and not c.get("approved")]
+    eligible = [c for c in readable if _quality_only_candidate(c)]
+    # Include rejected scripts and the initial critic in full, including hard
+    # vetoes, but only eligible ids can be chosen for fallback TTS.
+    content = girdi_birlestir(
+        durumu_metne_donustur("FORENSIC VIDEO", video), durumu_metne_donustur("FACT LOCK", fact),
+        durumu_metne_donustur("REDDEDİLEN ADAYLAR", [
+            {"id": c["id"], "format": c["mode"], "script": c["script"],
+             "critic": c.get("critic"), "rejection_reason": c.get("rejection_reason"),
+             "rhythm_check": c.get("rhythm_check"), "fallback_eligible": c in eligible}
+            for c in readable]),
+    )
+    prompt = (
+        "Bağımsız kurtarma editörüsün: önceki Critic kararını onaylamakla görevli değilsin. "
+        "Tüm metinleri video gözlemleri ve Fact Lock ile karşılaştır, ret gerekçelerini sorgula. "
+        "Her aday için writer_quality, critic_false_rejection, technical_rejection, "
+        "fact_lock_rejection veya indeterminate sınıfı, somut gerekçe, güvenlik ve kullanılabilirlik ver. "
+        "Yanlış ret, gerçek Writer kusuru, ritim/şema ölçüm sorunu ve olgusal ihlali ayır. "
+        "DUO ve SOLO ham puanlarını karşılaştırma; görsel uyum, merak, doğallık ve payoff açısından "
+        "en iyi metni değerlendir. Yalnız fallback_eligible=true, safety=SAFE, usable=true olan "
+        "bir adayı seç; emin değilsen winner_id boş olsun. Yeni olgu veya teknik neden uydurma."
+    )
+    if not readable:
+        return {"winner_id": "", "source": "not_available", "reason": "Bağımsız güvenlik ve teknik koşulları sağlayan aday yok.", "assessments": []}
+    ids = {c["id"] for c in readable}
+    allowed_ids = {c["id"] for c in eligible}
+    for attempt in range(2):
+        metrics["recovery_calls"] += 1
+        if attempt:
+            metrics["recovery_retries"] += 1
+        try:
+            result, model = router.metin_uret(content, prompt, RECOVERY_SCHEMA, log, arama_kullan=False)
+            validate_structured_output(result, RECOVERY_SCHEMA, "Kurtarma değerlendirmesi")
+            items = result["assessments"]
+            if (len(items) != len(ids) or {x["id"] for x in items} != ids
+                    or not result["reason"].strip() or any(not x["reason"].strip() for x in items)):
+                raise ValueError("Eksik kurtarma değerlendirmesi")
+            winner = result["winner_id"]
+            if winner:
+                verdict = next((x for x in items if x["id"] == winner), None)
+                if (winner not in allowed_ids or not verdict or verdict["safety"] != "SAFE"
+                        or verdict["usable"] is not True
+                        or verdict["classification"] not in ("writer_quality", "critic_false_rejection")):
+                    raise ValueError("Kurtarma adayı güvenlik koşullarını sağlamıyor")
+            return {**result, "source": "independent_ai", "model": model}
+        except Exception as exc:
+            log(f"⚠️ Kurtarma değerlendirmesi doğrulanamadı ({type(exc).__name__}); "
+                f"{'tekrar deneniyor' if not attempt else 'TTS izni verilmiyor'}.")
+    # Deterministic diagnostic only: do not replace a missing independent safety
+    # review with a score-based guess or send an unverified script to TTS.
+    diagnostic = min(eligible, key=lambda c: hashlib.sha256(c["id"].encode()).hexdigest()) if eligible else None
+    return {"winner_id": "", "source": "deterministic_diagnostic", "diagnostic_id": diagnostic["id"] if diagnostic else "",
+            "reason": "Bağımsız kurtarma doğrulanamadı; aday yalnız teşhis amaçlıdır, TTS yetkisi yok.",
+            "assessments": []}
+
+
+def fallback_authorized(duo_script):
+    """Validate stored recovery, both safety verdicts and exact spoken text."""
+    if not isinstance(duo_script, dict):
+        return False
+    sel = duo_script.get("selection")
+    if not isinstance(sel, dict) or sel.get("status") != "fallback_selected":
+        return False
+    decision = sel.get("decision") or {}
+    winner_id = sel.get("winner_id")
+    candidates = [c for c in sel.get("candidates", []) if isinstance(c, dict) and c.get("id") == winner_id]
+    if len(candidates) != 1 or not _quality_only_candidate(candidates[0]):
+        return False
+    candidate = candidates[0]
+    if decision.get("source") != "independent_ai" or decision.get("winner_id") != winner_id:
+        return False
+    try:
+        validate_structured_output(decision, RECOVERY_SCHEMA, "Kayıtlı kurtarma")
+    except (TypeError, ValueError):
+        return False
+    verdicts = [v for v in decision.get("assessments", []) if v.get("id") == winner_id]
+    if (len(verdicts) != 1 or verdicts[0].get("safety") != "SAFE" or verdicts[0].get("usable") is not True
+            or verdicts[0].get("classification") not in ("writer_quality", "critic_false_rejection")):
+        return False
+    if (duo_script.get("contract") or {}).get("mode") != candidate.get("mode"):
+        return False
+    from core.agentic import _senaryo_metni, replik_tts_hazirla
+    script = candidate["script"]
+    expected = _senaryo_metni(script)
+    actual_segments = duo_script.get("segments") or []
+    actual = " ".join(str(s.get("text") or "").strip() for s in actual_segments if isinstance(s, dict)).strip()
+    if not expected or expected != actual or any(not isinstance(s, dict) for s in actual_segments):
+        return False
+    # Text equality alone misses turn changes, which could bypass DUO rhythm.
+    mode = candidate["mode"]
+    turns = []
+    for segment in script.get("segments") or []:
+        if not isinstance(segment, dict) or not str(segment.get("text") or "").strip():
+            continue
+        text = str(segment["text"]).strip()
+        speech, _ = replik_tts_hazirla(text, segment.get("tts_tag"))
+        speaker = ("female" if mode == "SOLO_FEMALE" else "male" if mode == "SOLO_MALE"
+                   else str(segment.get("speaker") or "female").strip().lower())
+        speaker = speaker if speaker in {"female", "male"} else "female"
+        turns.append((speaker, speech or text))
+    question = str(script.get("yorum_tetikleyici_soru") or "").strip()
+    if question:
+        speaker = ("female" if mode == "SOLO_FEMALE" else "male" if mode == "SOLO_MALE"
+                   else "male" if (turns[-1][0] if turns else "female") == "female" else "female")
+        speech, _ = replik_tts_hazirla(question, "[vurgulu]")
+        turns.append((speaker, speech or question))
+    return turns == [(s.get("speaker"), s.get("text")) for s in actual_segments]
+
+
 def _critic(router, candidate, video, fact, hook, log):
     duo = candidate["mode"] == "DUO"
     names = DUO_DIMENSIONS if duo else SOLO_DIMENSIONS
@@ -157,7 +334,7 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
     target, minimum, maximum, _, _ = a._reels_kelime_ayarlarini_hazirla(duration, a.KELIME_HIZI_ORANI)
     metrics = {"writer_calls": {"DUO": 0, "SOLO": 0}, "critic_calls": {"DUO": 0, "SOLO": 0},
                "selector_calls": 0, "selector_retries": 0, "critic_retries": 0, "second_round_writer_calls": 0,
-               "api_retries": None, "tokens": None}
+               "recovery_calls": 0, "recovery_retries": 0, "api_retries": None, "tokens": None}
     # Router logs each visible key/model attempt. SDK-internal retries are not
     # exposed by the SDK and remain explicitly unknown, never guessed.
     original_log = log
@@ -173,6 +350,15 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
     candidates = []
     modes = (("DUO", "DUO"), ("SOLO", solo_mode))
     for round_number in (1, 2):
+        # When neither format has a normal finalist, independently distinguish
+        # false Critic rejections from Writer defects before forming feedback.
+        # This is diagnostic only: it never promotes a first-round candidate.
+        if round_number == 2 and not any(c.get("approved") for c in candidates):
+            triage = _recover(router, candidates, video, fact, log, metrics)
+            for verdict in triage.get("assessments", []):
+                candidate = next((c for c in candidates if c["id"] == verdict["id"]), None)
+                if candidate is not None:
+                    candidate["round_one_assessment"] = verdict
         for label, mode in modes:
             previous = [c for c in candidates if c["format"] == label]
             if round_number == 2 and any(c.get("approved") for c in previous):
@@ -185,7 +371,10 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                     if c.get("rejection_reason") == "rhythm_gate_failed":
                         reasons.append("Doğal düşünce blokları ve mekanik olmayan ritim kur.")
                     crit = c.get("critic") or {}
-                    if crit.get("status") == "rejected":
+                    classification = (c.get("round_one_assessment") or {}).get("classification")
+                    if classification == "writer_quality":
+                        reasons.append((c["round_one_assessment"].get("reason") or "")[:300])
+                    if crit.get("status") == "rejected" and classification != "critic_false_rejection":
                         reasons.extend(f"{n}: {d['reason']}" for n, d in crit.get("dimensions", {}).items() if d.get("score", 10) < 6)
                         if crit.get("safety") != "SAFE":
                             reasons.append("Yalnız video ve Fact Lock ile desteklenen bilgileri kullan.")
@@ -245,19 +434,21 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                     "unsafe" if critic["safety"] == "UNSAFE" else
                     "safety_unverified" if critic["safety"] == "UNKNOWN" else "quality_rejected")
     finalists = [c for c in candidates if c["approved"]]
-    safe_rejected = [c for c in candidates if c.get("critic") and c["critic"].get("safety") == "SAFE"]
+    for candidate in candidates:
+        if not candidate.get("approved"):
+            candidate["rejection_category"] = _rejection_category(candidate)
     if finalists:
         decision = _selector(router, finalists, video, fact, log, metrics)
         selected = next(c for c in finalists if c["id"] == decision["winner_id"])
         status = "approved"
-    elif safe_rejected:
-        decision = _selector(router, safe_rejected, video, fact, log, metrics)
-        selected = next(c for c in safe_rejected if c["id"] == decision["winner_id"])
-        status = "fallback_selected"
     else:
-        selected = None
-        decision = {"source": "none", "reason": "Güvenliği doğrulanmış aday yok."}
-        status = "no_safe_candidate"
+        decision = _recover(router, candidates, video, fact, log, metrics)
+        for verdict in decision.get("assessments", []):
+            candidate = next((c for c in candidates if c["id"] == verdict["id"]), None)
+            if candidate is not None:
+                candidate["recovery_assessment"] = verdict
+        selected = next((c for c in candidates if c["id"] == decision.get("winner_id")), None)
+        status = "fallback_selected" if selected is not None else "no_safe_candidate"
     metrics["api_retries"] = sum(max(0, count - 1) for count in attempts.values())
     metrics["duration_seconds"] = round(time.monotonic() - started, 3)
     return {"status": status, "selected": selected, "decision": decision, "candidates": candidates, "metrics": metrics}

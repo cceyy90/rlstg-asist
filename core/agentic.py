@@ -1760,9 +1760,8 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                                        production_notes=kullanici_notu, qa_feedback=qa_geri_bildirimi)
         baglam["candidate_selection"] = secim
         kazanan = secim.get("selected")
-        if secim["status"] != "approved":
-            # Fallback is a diagnostic result, not a Critic approval. Never send
-            # a rejected or unverified script to TTS or report QA PASS.
+        if secim["status"] not in {"approved", "fallback_selected"}:
+            # Without an independently verified safe recovery there is no TTS.
             fallback_script = (kazanan or {}).get("script") or {}
             fallback_text = _senaryo_metni(fallback_script)
             fallback_mode = (kazanan or {}).get("mode") or "SOLO_FEMALE"
@@ -1929,7 +1928,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
         son_model = model_script
 
         if secim is not None:
-            critic_durumu = dict(secim["selected"]["critic"])
+            critic_durumu = dict(secim["selected"].get("critic") or {"status": "unverified", "reason": "missing_critic", "evaluations": 0})
             rhythm_check = secim["selected"].get("rhythm_check") or {"passed": True, "reason": "not_duo"}
             rhythm_failed = False
         elif mod == "DUO" and strateji == "tts_tekrar":
@@ -2474,7 +2473,15 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             log('❌ Script Writer geçerli senaryo üretemedi.')
             break
 
-        if not _critic_kayitli_onay_gecerli_mi(critic_durumu, mod=mod):
+        from core.candidate_selection import fallback_authorized
+        fallback_valid = fallback_authorized(duo_script) if secim is not None else False
+        if fallback_valid:
+            log("⚠️ Bağımsız kurtarma: kalite eşiği geçilmedi; güvenli fallback TTS'e uyarıyla gönderiliyor.")
+        if secim is not None and secim.get("status") == "fallback_selected":
+            gate_valid = fallback_valid
+        else:
+            gate_valid = _critic_kayitli_onay_gecerli_mi(critic_durumu, mod=mod)
+        if not gate_valid:
             duo_script["status"] = "quality_failed"
             son_duo_script = duo_script
             if kapak_kurtarma is not None:
