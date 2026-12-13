@@ -91,6 +91,36 @@ CUMLE_KELIME_MIN = 9
 CUMLE_KELIME_MAX = 13
 
 
+def _duo_cumle_hedefi(hedef_kelime):
+    """Kelime hedefi → "TAM N cümle" hedefi (TEK kaynak: segment bütçesi ve
+    ritim geri bildirimi aynı sayıyı kullanmalı; iki ayrı formül iki ayrı
+    talimat üretiyordu)."""
+    try:
+        hedef = int(hedef_kelime or 0)
+    except (TypeError, ValueError):
+        hedef = 0
+    if hedef <= 0:
+        hedef = 60
+    return max(4, round(hedef / CUMLE_KELIME_ORTALAMA))
+
+
+def _duo_tek_cumle_blok_siniri(blok_sayisi):
+    """Kaç blok tek cümlelik OLABİLİR (blok sayısının yarısı).
+
+    Ritim kapısının aritmetiğiyle aynı dili konuşur: kapı, anlamlı blokların
+    %80'i tek cümleyse mekanik sayar. Writer'a "tek cümlelik bloklar blok
+    sayısının yarısını geçmesin" denildiğinde en kötü durumda tek-cümle oranı
+    %50'de kalır; yani hedef, kapıyı zorlamak için değil, doğal konuşmanın
+    gerçek dağılımını (bir düşünce çoğu zaman 2-3 cümle sürer) garanti etmek
+    için konur. Aynı konuşmacının sırası SERBEST bırakılır.
+    """
+    try:
+        blok = int(blok_sayisi or 0)
+    except (TypeError, ValueError):
+        blok = 0
+    return max(0, blok // 2)
+
+
 def _safe_result_summary(value):
     """Log model çıktısının içeriğini değil yalnızca güvenli yapısal özetini."""
     state = value[0] if isinstance(value, tuple) and value else value
@@ -260,12 +290,26 @@ _DUO_SHORT_REACTIONS = frozenset({
 _DUO_REACTION_TAGS = ("tepki", "şaş", "sası", "onay", "gül", "alay", "merak", "heyecan")
 
 
+# Cümle sonu. Düz bitiş `[.!?…]+(?=\s|$)` her zaman sayılır. Bitişik kapanış
+# tırnağı/parantezi ise YALNIZ cümleyi gerçekten kapatıyorsa sayılır
+# (`... "Bu bir kanıt değil."` → cümle sonu; `... "gerçekten mi?" diye sordu`
+# içerideki alıntıdır, ayrı cümle değildir). Önceden kapanış tırnağı hiç
+# tanınmıyordu: alıntıyla biten çok cümleli blok 1 cümle ölçülüyor, doğal metin
+# "tek cümlelik salınım" gibi görünüyordu. Kapı EŞİKLERİ değişmedi; yalnız ölçüm
+# yanlış pozitifi kapatıldı.
+_DUO_CUMLE_SONU = re.compile(r"[.!?…]+(?=\s|$)")
+_DUO_CUMLE_SONU_KAPANISLI = re.compile(r"[.!?…]+[\"'”’»)\]]+(?=\s+[A-ZÇĞİÖŞÜ]|\s*$)")
+
+
 def _duo_cumle_sayisi(metin):
     """Basit deterministik cümle sayısı; TTS yönergeleri konuşma metni sayılmaz."""
     konusma, _ = replik_tts_hazirla(metin, "")
     if not konusma:
         return 0
-    return max(1, len(re.findall(r"[.!?…]+(?=\s|$)", konusma)))
+    return max(
+        1,
+        len(_DUO_CUMLE_SONU.findall(konusma)) + len(_DUO_CUMLE_SONU_KAPANISLI.findall(konusma)),
+    )
 
 
 def _duo_etiket_tepki_mi(segment, word_count):
@@ -392,17 +436,58 @@ def _duo_ritim_kontrolu(script_state):
     }
 
 
-def _duo_ritim_geri_bildirimi(result):
-    return (
-        "Deterministik DUO ritim kapısı, yeterince uzun metinde tek cümlelik söz alma ile "
-        "neredeyse kesintisiz kadın-erkek salınımı buldu "
-        f"({result.get('turn_count', 0)} anlamlı blok; tek cümle oranı "
-        f"{result.get('single_sentence_ratio', 0):.0%}; geçiş oranı "
-        f"{result.get('alternation_ratio', 0):.0%}). Aynı düşünceyi tek konuşmacının "
-        "tek segmentte tamamlamasını sağla; sonraki cevap önceki iddia/kaygıya özel ve "
-        "gerekçeli olsun. Sabit cümle/tur sayısı koyma, doğal kısa tepkileri ve kısa videoyu "
-        "koru; Fact Lock dışına çıkma."
+def _duo_ritim_geri_bildirimi(result, hedef_kelime=0, tekrar_sayisi=0):
+    """Ritim reddini YAPISAL, sayılabilir ve kesilse bile etkili bir talimata çevirir.
+
+    KÖK NEDEN (Aralık 2026, son DUO üretimi): talimat yalnız "aynı düşünceyi tek
+    konuşmacının tek segmentte tamamlamasını sağla" diyordu. Writer'ın elindeki
+    TEK sayılabilir kısıt toplam cümle bütçesiydi (TAM N CÜMLE); kaç blok, kaç
+    tek cümlelik blok, kaç cümle çok-cümleli blokta olacak bilgisi verilmiyordu.
+    Bu yüzden üç aday da aynı yapıyı (N cümle → N tek cümlelik replik) üretti.
+
+    İkinci kök neden: birikimli geri bildirim metni her maddeye eşit bütçe
+    paylaştırıp karakterden kırpıyor; uzun tanı cümlesi talimatın KENDİSİNİ
+    kesiyordu ("... Aynı düşünceyi tek konuşmacının tek se…"). Bu yüzden talimat
+    ARTIK EN BAŞTA ve kısa; ölçüm/tanı sonra gelir. Ölçüm kesilse bile Writer
+    ne yapacağını bilir.
+    """
+    turn_count = int(result.get("turn_count") or 0)
+    ratios = result.get("sentence_counts") or []
+    tek_cumle = sum(1 for sayi in ratios if int(sayi or 0) <= 1)
+    oran = float(result.get("single_sentence_ratio") or 0)
+    gecis = float(result.get("alternation_ratio") or 0)
+    cumle_hedefi = _duo_cumle_hedefi(hedef_kelime)
+    talimat = (
+        "Deterministik DUO ritim kapısı bu metni mekanik buldu. RİTİM REVİZYONU — metni AYNI "
+        "toplam cümle/kelime bütçesiyle yeniden yaz: tek cümlelik bloklar blok sayısının "
+        "yarısını GEÇMESİN. Bir konuşmacı düşüncesini 2-3 cümleyle kesintisiz söylesin, diğeri "
+        "ancak ondan sonra girsin; her cümleye yeni replik açma. Söz değiştiğinde gelen kişi "
+        "önceki iddiaya gerekçeli karşılık versin. "
     )
+    olcum = (
+        f"Ölçüm: {turn_count} anlamlı blok, bunların {tek_cumle} tanesi tek cümle "
+        f"(tek-cümle oranı {oran:.0%}), konuşma sırası değişim oranı {gecis:.0%}. "
+    )
+    hedef = ""
+    if cumle_hedefi:
+        # Sayılabilir hedef: toplam cümle bütçesi N ise tek cümlelik blokların
+        # sayısı, blok sayısının yarısını aşmamalı. Blok sayısı/kim sırada
+        # konuşacağı SERBEST; burada sabit bir diyalog sırası dayatılmaz.
+        hedef = (
+            f"Bu metin için cümle bütçesi yaklaşık {cumle_hedefi} cümle; bu bütçeyi "
+            "cümle cümle paslaşmaya bölme, düşünce bloklarına dağıt. "
+        )
+    tekrar = ""
+    if tekrar_sayisi:
+        tekrar = (
+            f"Bu yapı {tekrar_sayisi + 1}. adayda da aynı çıktı: önceki talimat "
+            "uygulanmamış. Aynı N-cümle/N-replik dağılımını tekrar üretme. "
+        )
+    kapanis = (
+        "Sabit tur/cümle şablonu kurma; doğal kısa tepkileri, kısa videoyu ve Fact Lock "
+        "sınırını koru."
+    )
+    return talimat + olcum + hedef + tekrar + kapanis
 
 
 def _scripti_tts_icin_hazirla(script_state, fact_state, log, mod):
@@ -416,14 +501,21 @@ def _scripti_tts_icin_hazirla(script_state, fact_state, log, mod):
 
 
 def _geri_bildirim_kirp(metin, sinir):
-    """Tek gerekçeyi, sonu '…' ile işaretlenecek biçimde keser."""
+    """Tek gerekçeyi, sonu '…' ile işaretlenecek biçimde keser.
+
+    Kesim KELİME sınırında yapılır: karakter sınırında kesmek talimatı
+    "... tek konuşmacının tek se…" gibi anlamsız bir yerde bırakıyordu.
+    """
     if sinir <= 0:
         return ""
     if len(metin) <= sinir:
         return metin
     if sinir == 1:
         return "…"
-    return metin[:sinir - 1].rstrip() + "…"
+    kesik = metin[:sinir - 1].rstrip()
+    if kesik and not metin[len(kesik)] == " " and " " in kesik:
+        kesik = kesik.rsplit(" ", 1)[0].rstrip(" ,;:-–—")
+    return (kesik or metin[:sinir - 1].rstrip()) + "…"
 
 
 def _birikimli_geri_bildirim_metni(birikim, limit=1200):
@@ -531,7 +623,7 @@ def _segment_butcesi_olustur(hedef, minimum, maksimum, mod):
         hedef, minimum, maksimum = 0, 0, 0
     if hedef <= 0:
         hedef, minimum, maksimum = 60, 54, 66
-    hedef_cumle = max(4, round(hedef / CUMLE_KELIME_ORTALAMA))
+    hedef_cumle = _duo_cumle_hedefi(hedef)
     # Kabul aralığı kelime aralığının cümle karşılığı: en uzun cümle varsayımı
     # alt sınırı, en kısa cümle varsayımı üst sınırı verir.
     cumle_min = max(3, round(minimum / (CUMLE_KELIME_MAX + 1)))
@@ -539,6 +631,16 @@ def _segment_butcesi_olustur(hedef, minimum, maksimum, mod):
     replik_min = max(4, -(-hedef_cumle // 2))
     replik_max = max(replik_min + 1, hedef_cumle)
     if mod == "DUO":
+        # KÖK NEDEN (Aralık 2026, son DUO üretimi): bütçenin TEK sayılabilir
+        # kısıtı toplam cümle sayısıydı ("TAM N CÜMLE", "Cümleleri TEK TEK
+        # SAY"). Blok yapısı yalnız niteliksel anlatılıyordu ("3-5 cümlelik
+        # düşünce bloğu"), oysa kısa videoda N = 4-8 cümledir: 3-5 cümlelik
+        # tek bir blok bütün bütçeyi yutar, yani MODEL İÇİN TUTARSIZDIR.
+        # Model sayılabilir kısıtı uygulayıp N cümleyi N tek cümlelik repliğe
+        # böldü; ritim kapısı da tam bu yapıyı mekanik saydı. Üç aday da aynı
+        # yapıyı üretti. Artık blok yapısı da SAYILABİLİR: tek cümlelik blok
+        # sayısı blok sayısının yarısını geçmez. Konuşmacı sırası SERBEST.
+        tek_cumle_siniri = _duo_tek_cumle_blok_siniri(hedef_cumle)
         tur_butcesi = (
             "DUO SÖZ ALMA: Tur sayısı için alt/üst kota YOK; bir segment, aynı konuşmacının kesintisiz söz aldığı düşünce bloğudur. "
             "Bir tur 3-5 cümle veya düşünce gerektiriyorsa daha uzun olabilir; tek cümlelik cevap da doğaldır. "
@@ -547,6 +649,11 @@ def _segment_butcesi_olustur(hedef, minimum, maksimum, mod):
             "Söz, düşünce tamamlandığında ya da anlamlı bir itiraz/katkı geldiğinde değişsin; 1/1 veya 1/2/1 mekanik salınımına DİZME. "
             "Kısa tepki yalnız gerçekten gerekiyorsa gelsin; tepki kotası YOK, tepkiyi mümkünse aynı kişinin devam eden cevabına kat. "
             "İki konuşmacının cümleleri BİRLİKTE toplam süre/kelime bütçesini oluşturur; uzun tur toplam bütçeye ek süre değildir. "
+            f"🧮 BLOK ARİTMETİĞİ: {hedef_cumle} cümle, {hedef_cumle} ayrı replik demek DEĞİLDİR; cümle bütçesi bir söz alma kotası değildir. "
+            f"Tek cümlelik blokların sayısı blok sayısının yarısını geçmesin (yaklaşık en fazla {tek_cumle_siniri}); "
+            "yani cümlelerin belirgin bir kısmı aynı konuşmacının 2-3 cümlelik kesintisiz düşünce bloğunda yer alsın. "
+            "Kısa videoda bile bir düşünce çoğu zaman iki cümle sürer: gözlem + gerekçe, iddia + sonuç aynı blokta kalabilir. "
+            "Hangi konuşmacının hangi sırada gireceğini biz belirlemiyoruz; kural yalnız düşüncenin tamamlanmasıyla ilgilidir. "
         )
     else:
         tur_butcesi = (
@@ -893,7 +1000,11 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
             "Son soru tek başına payoff değildir; malzemenin desteklemediği bomba, fiyat veya sonuç uydurma.\n"
             "DÜŞÜNCE BLOKLARI: Bir segment aynı kişinin kesintisiz söz aldığı bütündür. Tur/cümle kotası YOK. "
             "Biri fikrini, gerekçesini ve sonucunu 3-5 cümlede veya gerekirse daha uzun anlatabilsin; diğeri onu dinleyip aynı somut meseleye kendi gerekçesiyle cevap versin. "
-            "Sırf cümle bitti diye söz değiştirme; aynı kişinin devam eden sözünü yapay biçimde 2-3 replik üst üste parçalama.\n"
+            "Sırf cümle bitti diye söz değiştirme; aynı kişinin devam eden sözünü yapay biçimde 2-3 replik üst üste parçalama. "
+            "CÜMLE BÜTÇESİ ≠ SÖZ ALMA KOTASI: aşağıdaki süre bütçesi toplam cümle sayısını verir, kaç kez söz değişeceğini DEĞİL. "
+            "N cümlelik bir metin N tek cümlelik replik değildir; bir konuşmacı çoğu zaman 2-3 cümleyi kesintisiz söyler, diğeri ondan sonra girer. "
+            "Kısa videoda bile bir düşünce genellikle iki cümle sürer: gözlem + gerekçe ya da iddia + sonuç aynı blokta kalır. "
+            "Tek cümlelik bloklar metnin çoğunluğunu oluşturmasın; cümle cümle kadın-erkek paslaşması metni mekanik yapar.\n"
             "LEXİCAL UPTAKE: Cevap önceki sözün iddiasını, kaygısını veya sonucunu gerçekten ele alsın. "
             "Aynı kelimeyi tekrar edip yeni konuya geçmek cevap değildir. Karşı tarafın sözünü çıkardığında cevap hiç değişmeden çalışıyorsa yeniden yaz. "
             "Bir kişi örneğin kullanım derdini açsın; diğeri o derdin neden önemli olduğunu tartışıp doğrulanmış kanıtla yanıtlasın. "
@@ -1675,6 +1786,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
     critic_cagri_sayisi = 0       # Critic çağrısı (iş geneli teşhis sayacı)
     # Her reddin gerekçesi birikir; sonraki adaya TÜMÜ birlikte gider.
     geri_bildirim_birikimi = []
+    # Ritim redlerinin YAPISAL imzaları (iş geneli). Aynı imza tekrarlandığında
+    # Writer'a "aynı yapıyı tekrar üretme" bilgisi sayılabilir talimatla gider;
+    # böylece üç aday aynı mekanik dağılımı tekrarlamaz.
+    rhythm_imzasi_gecmisi = []
 
     def _duo_yazma_butcesi_kaldi():
         """DUO'da iş geneli Writer aday bütçesi kaldı mı? (DUO dışında hep True.)"""
@@ -1834,15 +1949,55 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 rhythm_failed = not rhythm_check["passed"]
                 if rhythm_failed:
                     candidate["critic_not_called_reason"] = "rhythm_gate_failed"
+                    # AYNI YAPI TEKRARI: önceki aday(lar) da aynı ritim
+                    # imzasıyla (aynı blok/tümü tek cümle) reddedildiyse Writer'a
+                    # "önceki talimat uygulanmadı" bilgisi yapısal talimatla
+                    # birlikte gider. Aksi halde üç aday aynı N-cümle/N-replik
+                    # dağılımını tekrar üretiyordu (Aralık 2026 üretimi).
+                    rhythm_imzasi = (
+                        rhythm_check.get("reason") or "",
+                        int(rhythm_check.get("turn_count") or 0),
+                        round(float(rhythm_check.get("single_sentence_ratio") or 0), 2),
+                    )
+                    tekrar_sayisi = sum(
+                        1 for imza in rhythm_imzasi_gecmisi if imza == rhythm_imzasi
+                    )
+                    rhythm_imzasi_gecmisi.append(rhythm_imzasi)
+                    candidate["rhythm_repeat_count"] = tekrar_sayisi
+                    ritim_geri_bildirimi = _duo_ritim_geri_bildirimi(
+                        rhythm_check, hedef_kelime=hedef, tekrar_sayisi=tekrar_sayisi,
+                    )
+                    candidate["rhythm_feedback"] = ritim_geri_bildirimi
                     critic_durumu = {
                         "status": "rejected", "reason": "duo_rhythm_revision_failed",
-                        "approved": False, "feedback": _duo_ritim_geri_bildirimi(rhythm_check),
+                        "approved": False, "feedback": ritim_geri_bildirimi,
                         "evaluations": critic_cagri_sayisi, "rhythm_check": rhythm_check,
                     }
-                    geri_bildirim_birikimi.append({
-                        "candidate": candidate.get("candidate_number"), "source": "ritim kapısı",
-                        "text": _duo_ritim_geri_bildirimi(rhythm_check),
-                    })
+                    # RİTİM MADDESİ BİRLEŞTİRİLİR (silinmez): aynı yapısal
+                    # talimat ikinci kez eklendiğinde birikim bütçesi iki
+                    # neredeyse aynı metne bölünüyor ve kırpma talimatın
+                    # kendisini yiyordu ("... tek konuşmacının tek se…").
+                    # Önceki madde SİLİNMEZ: aday etiketi birleşir
+                    # ("Aday 1, 2 · ritim kapısı") ve metin yeni ölçüm +
+                    # tekrar uyarısını taşır; böylece hiçbir aday sessizce
+                    # düşmez, talimat kırpılmadan Writer'a ulaşır.
+                    ritim_kaydi = next(
+                        (k for k in geri_bildirim_birikimi if k.get("source") == "ritim kapısı"),
+                        None,
+                    )
+                    if ritim_kaydi is None:
+                        geri_bildirim_birikimi.append({
+                            "candidate": candidate.get("candidate_number"),
+                            "source": "ritim kapısı",
+                            "text": ritim_geri_bildirimi,
+                            "candidates": [candidate.get("candidate_number")],
+                        })
+                    else:
+                        adaylar = list(ritim_kaydi.get("candidates") or [ritim_kaydi.get("candidate")])
+                        adaylar.append(candidate.get("candidate_number"))
+                        ritim_kaydi["candidates"] = adaylar
+                        ritim_kaydi["candidate"] = ", ".join(str(a) for a in adaylar)
+                        ritim_kaydi["text"] = ritim_geri_bildirimi
                 elif (kritik_atla and ilk_aday_bu_tur
                       and _critic_kayitli_onay_gecerli_mi(onceki_critic_durumu, mod=mod)):
                     candidate["critic_not_called_reason"] = "stored_approval_reused"

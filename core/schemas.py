@@ -160,7 +160,7 @@ SCRIPT_WRITER_SCHEMA = {
     "properties": {
         "segments": {
             "type": "array",
-            "description": "DUO modunda her segment aynı konuşmacının kesintisiz söz aldığı tek düşünce bloğudur; yalnız anlamlı söz değişiminde yeni segment aç. SOLO modunda bu DUO kuralını uygulama; mevcut tek-anlatıcı talimatını izle.",
+            "description": "DUO modunda her segment aynı konuşmacının kesintisiz söz aldığı tek düşünce bloğudur; yalnız anlamlı söz değişiminde yeni segment aç. Bir segmentin text alanı çoğu zaman 2-3 cümledir: her cümle için yeni segment açmak, aynı konuşmacının sözünü parçalamak veya tek cümlelik bloklardan oluşan kadın-erkek paslaşması üretmek YANLIŞTIR. SOLO modunda bu DUO kuralını uygulama; mevcut tek-anlatıcı talimatını izle.",
             "items": {
                 "type": "object",
                 "properties": {
