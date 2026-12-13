@@ -61,7 +61,9 @@ class QaFactFailTests(unittest.TestCase):
 
         def fake_agentic(*args, **kwargs):
             calls.append(kwargs)
-            return _agentic_ret(wav)
+            # A factual QA rejection requires genuinely new narration, not the
+            # old fixture text with a second (fake) PASS verdict.
+            return _agentic_ret(wav, text="metin" if len(calls) == 1 else "yenilenmiş metin")
 
         qa_iter = iter(qa_results)
         logs = []
@@ -143,7 +145,7 @@ class QaFactFailTests(unittest.TestCase):
 
         def fake_agentic(*args, **kwargs):
             hook_flags.append(bool(kwargs.get("baglam", {}).get("hook_yenile")))
-            return _agentic_ret(self._wav)
+            return _agentic_ret(self._wav, text="metin" if len(hook_flags) == 1 else "yenilenmiş metin")
 
         self._wav = _make_wav()
         result, calls, _ = self._run([qa_fail, qa_ok], agentic_side=fake_agentic)
