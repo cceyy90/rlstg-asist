@@ -105,11 +105,13 @@ QA_SCHEMA = {
         "length_check": {"type": "string"}, "caption_check": {"type": "string"}, "hashtag_check": {"type": "string"},
         "threads_check": {"type": "string"}, "brand_check": {"type": "string"}, "tone_check": {"type": "string"},
         "viral_priority_check": {"type": "string"},
+        "narrative_axis_check": {"type": "string", "description": "ANLATI EKSENİ DENETİMİ (ZORUNLU, DUO ve SOLO): anlatı ekseni kilidiyle uyum. Tek bir PASS/FAIL hükmü ve metne bağlı kısa gerekçe yaz; örn. 'PASS: eksen kilidiyle uyumlu, kanıtsız teknik iddia yok'. Boş/çok kelimeli belirsiz cevap QA'yı doğrulanamaz yapar."},
         "duo_check": {"type": "string", "description": "DUO'da anlamlı/bağımlı cevapları bağımsız monologlardan ayır; SOLO'da yalnız gerçek tek-speaker ihlalini değerlendir."},
         "overall": {"type": "string"},
         "regeneration_targets": {"type": "array", "items": {"type": "string"}}
     },
-    "required": ["tone_check", "viral_priority_check", "overall", "regeneration_targets"],
+    "required": ["tone_check", "viral_priority_check", "narrative_axis_check",
+                  "overall", "regeneration_targets"],
 }
 
 # ==========================================

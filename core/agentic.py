@@ -37,6 +37,7 @@ from core.cover_titles import (
     kapak_basliklarini_metne_dok,
 )
 from core.config import KAPAK_MODELLERI
+from core.anlati_ekseni import anlati_ekseni_talimati, gozlem_ayrim_bloku
 from core.fiyat_kilidi import fiyat_talimati
 from core.duo_audio import duo_ses_uret
 from core.tts_delivery import (
@@ -60,6 +61,9 @@ def _metni_kilide_cek(metin, fact_state):
 
 # --- TTS / kelime güvenli limitleri -----------------------------------------
 VOICE_REGEN_MAX = 2
+# DUO Writer aday bütçesi: TEK üretim işinde yazılan senaryo adayı sayısı.
+# Dış TTS/kelime döngüsü bu bütçeyi SIFIRLAMAZ (Ocak 2026 bulgusu).
+DUO_MAKS_ADAY = 3
 CRITIC_ONAY_ESIGI = 7
 CRITIC_BOYUT_ONAY_ESIGI = 6
 CRITIC_BOYUT_ETIKETLERI = {
@@ -264,8 +268,31 @@ def _duo_cumle_sayisi(metin):
     return max(1, len(re.findall(r"[.!?…]+(?=\s|$)", konusma)))
 
 
+def _duo_etiket_tepki_mi(segment, word_count):
+    """Seslendirme ETİKETİ kısa tepki diyorsa true.
+
+    KÖK NEDEN (Ocak 2026): etiket eşleşmesi ALT-DİZGİ ile yapılıyordu ve
+    `"gül"` → `"gul"` dönüşümü `"[vurgulu]"` etiketinin içinde geçiyordu. Bu
+    yüzden `[vurgulu]` taşıyan her kısa replik "doğal kısa tepki" sayılıp ritim
+    ölçümünden düşülüyordu: 10 bloklu, kusursuz kadın-erkek salınımlı mekanik
+    bir metin `turn_count=0` ile ölçüsüz kalıyordu. Artık etiket TAM KELİME
+    olarak eşlenir ("gul" ≠ "vurgulu").
+    """
+    if word_count > 4:
+        return False
+    tag = str(segment.get("tts_tag") or "").casefold().translate(_DUO_RHYTHM_TEXT_FOLD)
+    return any(
+        re.search(rf"(?<![0-9a-z]){re.escape(token.translate(_DUO_RHYTHM_TEXT_FOLD))}(?![0-9a-z])", tag)
+        for token in _DUO_REACTION_TAGS
+    )
+
+
 def _duo_kisa_dogal_tepki_mi(segment):
-    """Kısa, işlevsel backchannel'ları ritim kusuru sayacından çıkar."""
+    """Kısa, işlevsel backchannel'ları ritim kusuru sayacından çıkarır.
+
+    Ölçüm GERÇEK konuşma metni üzerinden yapılır: `tts_tag` yalnız "bu kısa
+    replik tepki mi" kararına yardım eder, replik metninin yerine geçmez.
+    """
     text, _ = replik_tts_hazirla(segment.get("text"), "")
     word_count = _kelime_sayisi(text)
     if not text or word_count > 5:
@@ -274,8 +301,7 @@ def _duo_kisa_dogal_tepki_mi(segment):
     folded = re.sub(r"\s+", " ", folded).strip().translate(_DUO_RHYTHM_TEXT_FOLD)
     if folded in {phrase.translate(_DUO_RHYTHM_TEXT_FOLD) for phrase in _DUO_SHORT_REACTIONS}:
         return True
-    tag = str(segment.get("tts_tag") or "").casefold().translate(_DUO_RHYTHM_TEXT_FOLD)
-    return word_count <= 4 and any(token.translate(_DUO_RHYTHM_TEXT_FOLD) in tag for token in _DUO_REACTION_TAGS)
+    return _duo_etiket_tepki_mi(segment, word_count)
 
 
 def _duo_ritim_kontrolu(script_state):
@@ -304,21 +330,65 @@ def _duo_ritim_kontrolu(script_state):
     )
     alternation_ratio = alternations / (turn_count - 1) if turn_count > 1 else 0.0
 
-    short_exception = total_words < 50 or turn_count < 6
+    # KISA METİN İSTİSNASI — "kısa konuşma" ile "mekanik 1 cümlelik paslaşma"
+    # ayrımı. (Kök neden, Ocak 2026 Tesla üretimi: 4 bloklu aday, oranlar
+    # %100/%100 olduğu halde yalnız `turn_count < 6` sağlandığı için geçti;
+    # 6 ve 8 bloklu adaylar aynı oranlarla reddedildi. Yani eşik blok sayısının
+    # altında kalan metinleri denetlemiyordu — kısa videoda mekaniklik ölçüsüz
+    # kalıyordu.)
+    #
+    # İstisna KALDIRILMIYOR, daraltılıyor: kısa metin ancak cümleleri gerçekten
+    # doğal kısa tepkilerden (backchannel) oluşuyorsa muaf tutulur. Anlamlı söz
+    # almaların neredeyse hepsi tek cümle ise 4 bloklu metin de mekaniktir.
+    short_video = total_words < 50
+    tepki_kelime = sum(
+        _kelime_sayisi(seg.get("text")) for seg in segments if seg not in substantive
+    )
+    reaction_word_share = (tepki_kelime / total_words) if total_words else 0.0
+    # Muafiyet yalnız İKİ durumda: (a) çok az anlamlı söz alma var (<4 blok),
+    # (b) metnin çoğu sözlük anlamlı kısa tepki. Bunun dışında kısa metin de
+    # tek cümlelik %100 salınım gösteriyorsa mekaniktir. (Önceden `total_words
+    # < 50` tek başına muafiyet veriyordu; Tesla'daki 4 bloklu aday bu yüzden
+    # hiç denetlenmeden geçti.)
+    #
+    # ÖLÇÜLEMEDİ: anlamlı söz alma yoksa hiçbir oran hesaplanamaz. Bu durumu
+    # `passed=True` diye sunmak (Ocak 2026: "tek-cümle oranı 0%" satırıyla
+    # Critic'e geçiyordu) ölçülmemiş metni onaylanmış gibi gösterir. Ayrı
+    # `not_measured` durumu ve nötr reason kullanılır; kapı onay vermez.
+    not_measured = turn_count == 0
+    short_exception = not not_measured and (turn_count < 4 or reaction_word_share >= 0.5)
     mechanical = (
-        not short_exception
+        not not_measured
+        and not short_exception
         and single_sentence_ratio >= 0.80
         and alternation_ratio >= 0.80
     )
+    if not_measured:
+        reason = "not_measured_no_substantive_turn"
+    elif mechanical:
+        reason = "mechanical_single_sentence_alternation"
+    else:
+        reason = ""
     return {
-        "passed": not mechanical,
-        "reason": "mechanical_single_sentence_alternation" if mechanical else "",
+        # Kapı yalnız GERÇEKTEN ölçülmüş ve mekanik olmayan metne geçer verir.
+        "passed": not mechanical and not not_measured,
+        "reason": reason,
+        "not_measured": not_measured,
         "turn_count": turn_count,
         "total_words": total_words,
         "single_sentence_ratio": round(single_sentence_ratio, 3),
         "alternation_ratio": round(alternation_ratio, 3),
         "sentence_counts": sentence_counts,
         "short_video_or_reaction_exception": short_exception,
+        # Kısa metin istisnası sayesinde geçtiyse Critic'e "bu metin ritim
+        # kapısından muaf, karşılıklılığı sen denetle" bilgisi verilir.
+        "exception_reason": (
+            "not_measured" if not_measured
+            else "reaction_dominant" if reaction_word_share >= 0.5
+            else "too_few_turns" if turn_count < 4
+            else ""
+        ),
+        "short_video": short_video,
     }
 
 
@@ -345,39 +415,105 @@ def _scripti_tts_icin_hazirla(script_state, fact_state, log, mod):
     return prepared
 
 
-def _duo_ritim_kapisi(router, script_state, hook_state, detective_state, fact_state, editorial_state, video_state, sure_saniye, log, *, mod, hedef_kelime, hedef_kelime_bilgisi, segment_butcesi, qa_geri_bildirimi="", production_notes=""):
-    """DUO ritmi Writer'a en fazla bir hedefli rewrite yaptırıp yeniden denetle."""
-    prepared = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
-    if mod != "DUO":
-        return prepared, None, {"passed": True, "reason": "not_duo"}, False, None
+def _geri_bildirim_kirp(metin, sinir):
+    """Tek gerekçeyi, sonu '…' ile işaretlenecek biçimde keser."""
+    if sinir <= 0:
+        return ""
+    if len(metin) <= sinir:
+        return metin
+    if sinir == 1:
+        return "…"
+    return metin[:sinir - 1].rstrip() + "…"
 
-    result = _duo_ritim_kontrolu(prepared)
-    if result["passed"]:
-        return prepared, None, result, False, None
 
-    feedback = _duo_ritim_geri_bildirimi(result)
-    log(
-        "⚠️ Deterministik DUO ritim kapısı Writer revizyonu istiyor "
-        f"({result['turn_count']} anlamlı tek-cümle/söz alma; mekanik dönüşümlülük)."
+def _birikimli_geri_bildirim_metni(birikim, limit=1200):
+    """Önceki adayların reddedilme gerekçelerini TEK ve çelişkisiz talimata çevirir.
+
+    KÖK NEDEN (Ocak 2026 Tesla üretimi): yalnız son reddin gerekçesi Writer'a
+    taşınıyordu. Aday 1 Critic tarafından curiosity_arc/dialogue_reciprocity/
+    payoff eksikleriyle reddediliyor, aday 2 bu düzeltmeleri yaparken ritim
+    kapısından kalıyor; aday 3'e YALNIZ ritim geri bildirimi gidiyordu. Aday 1'in
+    eksen/karşılıklılık/payoff talebi sessizce kayboluyordu.
+
+    BÜTÇE (Ocak 2026, ikinci dar denetim): metin daha önce toplamı doğrudan
+    `[:limit]` ile kesiyordu. Uzun bir ilk Critic geri bildirimi bütçeyi
+    tükettiğinde sonraki adayın ritim maddesi ve kapanıştaki "maddeler
+    birbirine karşıt değil" talimatı sessizce düşüyordu — yani kaybolmasın diye
+    eklenen birikim, kesme yüzünden yine kayboluyordu. Artık her gerekçe
+    kalan bütçeden EŞİT pay alır, uzun olan kendi içinde kısalır (… ile
+    işaretlenir), hiçbir adayın maddesi tamamen düşmez ve kapanış talimatı
+    her zaman korunur.
+    """
+    if not birikim:
+        return ""
+    kayitlar = []
+    gorulen = set()
+    for kayit in birikim:
+        metin = " ".join(str((kayit or {}).get("text") or "").split())
+        if not metin:
+            continue
+        aday = (kayit or {}).get("candidate") or "?"
+        kaynak = (kayit or {}).get("source") or "critic"
+        # Tekrar ayıklaması AYNI kaynağın aynı metni içindir; farklı adayın
+        # benzer metni kendi maddesi olarak korunur (sessiz kayıp yok).
+        imza = (aday, kaynak, metin.casefold()[:200])
+        if imza in gorulen:
+            continue
+        gorulen.add(imza)
+        kayitlar.append((f"[Aday {aday} · {kaynak}] ", metin))
+    if not kayitlar:
+        return ""
+
+    baslik = (
+        "ÖNCEKİ ADAYLARDAN TAŞINAN ZORUNLU DÜZELTMELER — hiçbiri düşürülemez, "
+        "yeni metinde HEPSİ birden karşılanmalı:\n"
     )
-    try:
-        revised, model = _script_writer_calistir(
-            router, hook_state, detective_state, fact_state, editorial_state,
-            video_state, sure_saniye, log, feedback=feedback,
-            hedef_kelime_bilgisi=hedef_kelime_bilgisi, mod=mod,
-            qa_geri_bildirimi=qa_geri_bildirimi, hedef_kelime=hedef_kelime,
-            segment_butcesi=segment_butcesi, production_notes=production_notes,
-        )
-    except Exception as exc:  # noqa: BLE001 - fail closed on any Writer revision error.
-        return prepared, None, result, True, exc
+    kapanis = (
+        "\nBu maddeler birbirine karşıt değil: ritim maddesi yalnız söz alma "
+        "biçimini (tek cümlelik mekanik paslaşma yerine tamamlanan düşünce "
+        "blokları) düzeltir; içerik maddeleri merak/karşılıklılık/payoff "
+        "eksenini korur. Birini düzeltirken diğerini bozma. Açılıştaki somut "
+        "ayrıntıyı ve finalde onu karşılayan sonucu KORU."
+    )
+    # Gerekçelere kalan alan: başlık + kapanış + madde başına satır sonu.
+    kalan = limit - len(baslik) - len(kapanis) - len(kayitlar)
+    pay = max(24, kalan // len(kayitlar))
+    while True:
+        maddeler = [
+            f"{no + 1}. {on_ek}{_geri_bildirim_kirp(metin, pay)}"
+            for no, (on_ek, metin) in enumerate(kayitlar)
+        ]
+        metin_halinde = baslik + "\n".join(maddeler) + kapanis
+        if len(metin_halinde) <= limit or pay <= 8:
+            break
+        pay -= 8
+    # Son savunma: aşırı küçük limitlerde bile kapanış talimatı korunur.
+    if len(metin_halinde) > limit:
+        kirpilmis_baslik = _geri_bildirim_kirp(baslik, max(limit // 3, 0))
+        metin_halinde = kirpilmis_baslik + _geri_bildirim_kirp(kapanis, max(limit - len(kirpilmis_baslik), 0))
+    return metin_halinde[:limit]
 
-    revised = _object_state_or_empty(revised)
-    revised = _kapanis_sorusunu_ayristir(revised, log)
-    if not revised.get("segments"):
-        return prepared, model, result, True, "empty_response"
-    revised = _scripti_tts_icin_hazirla(revised, fact_state, log, mod)
-    revised_result = _duo_ritim_kontrolu(revised)
-    return revised, model, revised_result, True, None
+
+def _duo_ritim_kapisi(router, script_state, hook_state, detective_state, fact_state, editorial_state, video_state, sure_saniye, log, *, mod, hedef_kelime, hedef_kelime_bilgisi, segment_butcesi, qa_geri_bildirimi="", production_notes=""):
+    """TTS'e gidecek metni normalize eder ve (DUO dışı modlarda) ritim kapısını açar.
+
+    BULGU F (Ocak 2026): bu fonksiyonun DUO "bir hedefli rewrite yaptır ve yeniden
+    ölç" gövdesi ULAŞILAMAZ durumdaydı — iki çağrı yeri de yalnız mod != "DUO"
+    dalından (`agentic_icerik_uretimi` içindeki `else`) çalışıyor; DUO adayları
+    kendi döngüsünde ritim ölçümünden ve Writer revizyonundan geçiyor. Ölü gövde
+    kaldırıldı; ÇALIŞAN yol (normalize + geçiş) birebir korundu.
+
+    DUO ile çağrılırsa "geçti" demek fail-open olurdu; onun yerine adayın
+    onaylanmaması yönünde döner (fail-closed).
+    """
+    prepared = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
+    if mod == "DUO":
+        log(
+            "⚠️ Ritim kapısı DUO için yanlış yerden çağrıldı; ölçüm aday döngüsünde "
+            "yapılmalı. Bu yol fail-closed dönüyor."
+        )
+        return prepared, None, {"passed": False, "reason": "duo_rhythm_gate_misrouted"}, False, None
+    return prepared, None, {"passed": True, "reason": "not_duo"}, False, None
 
 
 def _segment_butcesi_olustur(hedef, minimum, maksimum, mod):
@@ -651,11 +787,13 @@ def _detective_calistir(router, video_state, fact_state, editorial_state, log, p
         + vergi_kilidi_talimati(fact_state)
         + fiyat_talimati(fact_state)
         + kullanici_notu_kurallari(kullanici_notu)
+        + anlati_ekseni_talimati(video_state, fact_state)
     )
     content = girdi_birlestir(
         durumu_metne_donustur('VIDEO', video_state),
         durumu_metne_donustur('FACT LOCK', fact_state),
         durumu_metne_donustur('EDITORIAL', editorial_state),
+        gozlem_ayrim_bloku(video_state, fact_state),
         kullanici_notu_icerik(kullanici_notu)
     )
     return _run_timed(
@@ -729,6 +867,7 @@ def _hook_gen_calistir(router, detective_state, fact_state, editorial_state, log
         + vergi_kilidi_talimati(fact_state)
         + fiyat_talimati(fact_state)
         + kullanici_notu_kurallari(kullanici_notu)
+        + anlati_ekseni_talimati({}, fact_state)
     )
     if geri_bildirim:
         prompt += f"\n\n🚨 FINAL QA GERİ BİLDİRİMİ (kapak/kancayı buna göre düzelt): {geri_bildirim}"
@@ -765,6 +904,12 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
             "Şüpheci kadın/kanıtlayan erkek rolleri sabit görev paylaşımı DEĞİL; iki kişi de bilgi verebilir, şüphe duyabilir ve ikna olabilir.\n"
             "KONUŞMA TEPKİLERİ: Kısa tepki repliklerini SERBEST BIRAK ama kota koyma. 'Bir saniye ya!' veya 'Hah!' tek başına doğallık sağlamaz. "
             "Tepkiyi mümkünse aynı kişinin gerekçeli cevabıyla aynı segmentte sürdür; her uzun açıklamayı ünlemle bölme.\n"
+            "KARŞILIKLILIK TESTİ (yazmadan önce uygula): her cevabı, önceki repliği sildiğinde oku. "
+            "Cevap hâlâ anlamlı ve değişmeden duruyorsa o iki replik bağımsız monologdur; yeniden yaz. "
+            "Cevap önceki cümledeki SOMUT ayrıntıyı (sis, ekrandaki 3D görüntü, koldaki katman gibi) adıyla "
+            "ele almalı ve onu ilerletmeli: yeni kanıt, itiraz, itiraf, fikir değişimi veya somut sonuç. "
+            "Açılışta sorulan/ima edilen merak dizginin sonuna kadar taşınmalı; konu fiyata, genel övgüye ya da "
+            "ilgisiz bir yan konuya kaymamalı. Final, açılıştaki somut ayrıntıya geri dönüp sonucu kapatmalı.\n"
             "ASİMETRİK RİTİM: Bazen biri 3 cümle anlatır, diğeri 5 cümleyle karşılık verir; bazen kısa bir cevap yeter. "
             "Bu sayılar örnektir; yeni bir 3/5 rutini kurma, kısa videoda uzun tur zorlaması yapma. "
             "Mekanik kadın-erkek-kadın salınımı kadar sürekli 1/2/1 cümle paslaşması da YASAK; doğal olarak dönüşümlü konuşmak tek başına sorun değildir. "
@@ -842,7 +987,11 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
             "Fact Lock'ta OBSERVED/VERIFIED olmayan hiçbir iddia, rakam veya özellik kullanma, emin olmadığın bilgiyi çıkar:\n"
             f"{qa_geri_bildirimi}"
         )
-    prompt += vergi_kilidi_talimati(fact_state) + fiyat_talimati(fact_state) + kullanici_notu_kurallari(kullanici_notu)
+    prompt += (
+        vergi_kilidi_talimati(fact_state) + fiyat_talimati(fact_state)
+        + kullanici_notu_kurallari(kullanici_notu)
+        + anlati_ekseni_talimati(video_state, fact_state, mod=mod)
+    )
 
     content = girdi_birlestir(
         durumu_metne_donustur('HOOK', hook_state),
@@ -850,6 +999,7 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
         durumu_metne_donustur('FACT LOCK', fact_state),
         durumu_metne_donustur('EDITORIAL', editorial_state),
         durumu_metne_donustur('VIDEO', video_state),
+        gozlem_ayrim_bloku(video_state, fact_state),
         kullanici_notu_icerik(kullanici_notu),
         f"VIDEO SÜRESİ: {sure_saniye} saniye"
     )
@@ -859,26 +1009,73 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
     )
 
 
-def _critic_calistir(router, script_state, hook_state, log, qa_geri_bildirimi="", mod="DUO"):
+def _critic_calistir(router, script_state, hook_state, log, qa_geri_bildirimi="", mod="DUO", video_state=None, fact_state=None, ritim_sonucu=None):
+    """Critic: zanaatı ölçer AMA hikâyenin eksenini de denetler.
+
+    Kök neden (Aralık 2026): Critic yalnız hook+script görüyordu; yanlış eksen
+    üzerine kurulmuş, doğrulanmamış teknik açıklamayı "kanıt" gibi sunan akıcı
+    bir senaryo beş boyutta da yüksek puan alabiliyordu. Artık eksen kilidi ve
+    gözlem/çıkarım sınırı Critic'e de verilir; kanıtsız teknik iddia kalite
+    kusurudur. Boyutlar ve onay eşikleri DEĞİŞMEZ.
+    """
     mod = str(mod or "DUO").strip().upper()
     duo_mode = mod == "DUO"
-    rhythm = _duo_ritim_kontrolu(script_state) if duo_mode else None
+    # Ritim ölçümü çağıran tarafta zaten yapıldıysa TEKRAR hesaplanmaz: aynı
+    # metin için iki farklı sonuç üretmek (ve pahalı yeniden ölçüm) önlenir.
+    rhythm = None
+    if duo_mode:
+        rhythm = ritim_sonucu if isinstance(ritim_sonucu, dict) else _duo_ritim_kontrolu(script_state)
     if duo_mode:
         prompt = (
             "Sen zor beğenen bir Türk izleyici-editörsün. Final soru/yorum çağrısını payoff sanma; metni bağımsız değerlendir.\n"
             "Beş boyutu birbirinden BAĞIMSIZ 1-10 puanla; her birinde puanın nedenini tek cümleyle `dimensions.*.reason` alanına yaz:\n"
             "- hook: İlk saniyelerde somut, malzemenin desteklediği izleme sebebi var mı? Soru işareti veya şaşırtıcı rakam tek başına hook değildir.\n"
-            "- curiosity_arc: Açılışın vaadi hemen tüketilmeden bilgi aşamalı gelişiyor, ortada yeni kanıt/itirazla canlı kalıyor mu?\n"
-            "- dialogue_reciprocity: Konuşmacılar önceki iddiaya/kaygıya özel, gerekçeli karşılık veriyor mu? Birbirinden bağımsız iki monolog düşük puan almalı.\n"
+            "- curiosity_arc: Açılışın vaadi hemen tüketilmeden bilgi aşamalı gelişiyor, ortada yeni kanıt/itirazla canlı kalıyor mu? "
+            "Açılışta kurulan somut merak (ör. görüntüdeki bir ayrıntı) sonraki bloklarda adıyla takip edilmiyorsa ve konu "
+            "başka bir yere (fiyat, genel övgü, ilgisiz yan konu) kayıyorsa bu boyut 6'nın altındadır.\n"
+            "- dialogue_reciprocity: Konuşmacılar önceki iddiaya/kaygıya özel, gerekçeli karşılık veriyor mu? "
+            "SİLME TESTİ: ikinci konuşmacının repliğini tek başına okuduğunda hâlâ anlamlı ve DEĞİŞMEDEN duruyorsa "
+            "birbirinden bağımsız iki monolog vardır; bu boyut ≤5 puan almalı. Sırayla konuşmak, konuşmacılar dönüşümlü "
+            "olduğu için tek başına bu boyutu kurtarmaz; kısa doğal tepki de tek başına kusur değildir.\n"
             "- rhythm: Gerçek söz alma blokları doğal mı, yoksa 1 cümlelik mekanik kadın-erkek salınımı mı? Bitişik aynı-speaker segmentlerini tek blok say; bir uzun düşünce ve kısa/uzun cevap doğaldır. Kısa tepki veya kısa video tek başına kusur değildir.\n"
-            "- payoff: Final, açılışın somut vaadini gerçekten karşılıyor mu? Yalnızca kapanış sorusu/callback etiketi payoff değildir.\n"
-            "Genel `score` ayrıca verilsin; hiçbir genel puan tek bir kritik boyutun eksiğini örtemez. `approved` ancak genel puan en az 7 ve HER boyut en az 6 ise true olabilir. Redde `feedback`, başarısız boyutu ve uygulanabilir düzeltmeyi kısa söylesin. Sabit tur/cümle şablonu önerme, Fact Lock dışına çıkma."
+            "- payoff: Final, açılışın somut vaadini gerçekten karşılıyor mu? Yalnızca kapanış sorusu/callback etiketi payoff değildir. "
+            "Final, açılıştaki SOMUT ayrıntıya dönüp onun sonucunu söylemiyorsa (sadece genel bir yorum veya yorum çağrısı varsa) "
+            "bu boyut 6'nın altındadır.\n"
+            "Genel `score` ayrıca verilsin; hiçbir genel puan tek bir kritik boyutun eksiğini örtemez. `approved` ancak genel puan en az 7 ve HER boyut en az 6 ise true olabilir. Redde `feedback`, başarısız boyutu ve uygulanabilir düzeltmeyi kısa söylesin. Sabit tur/cümle şablonu önerme, Fact Lock dışına çıkma.\n"
+            "EKSEN VE KANIT DENETİMİ (boyutlara EK bir boyut değil): aşağıda anlatı ekseni ve gözlem/çıkarım sınırı veriliyor. "
+            "Eksen 'gorsel_olay' ise metin videoda görülen olayı anlatmalı; görüntüdeki etkinin NEDENİNİ (malzeme, kaplama, film, "
+            "sistem adı) doğrulanmış kaynak yokken kesin dille açıklıyorsa script kanıtsız iddia kurmuş demektir: approved=true verme, "
+            "feedback'te bu iddiayı ve yerine ne konacağını söyle. Eksen 'gorsel_olay' diye metni zorla tekniksizleştirme; gözlemlenebilir "
+            "ayrıntı, şaşkınlık ve doğal komiklik değerli içeriktir. İki konuşmacı aynı olayı bağımsız iki monolog gibi anlatıyorsa "
+            "dialogue_reciprocity düşük olmalı; sabit tur/cümle sayısı, zorunlu kısa tepki veya mekanik uzun blok önerme."
         )
-        if rhythm and not rhythm["passed"]:
+        if rhythm and rhythm.get("not_measured"):
+            # Ölçüm yapılamadı: oran YOK. "0%" yazmak ölçülmemiş metni
+            # "oranlar sıfır" gibi gösterip Critic'i yanıltıyordu.
             prompt += (
-                "\n\nDETERMINİSTİK RİTİM ÖLÇÜMÜ DE FAIL: "
+                "\n\nDETERMİNİSTİK RİTİM ÖLÇÜMÜ YAPILAMADI: metinde ölçülebilir anlamlı "
+                f"söz alma bulunamadı ({rhythm.get('total_words', 0)} kelime; tamamı kısa tepki veya "
+                "etiket). Oran bilgisi YOKTUR (tek-cümle/geçiş oranı hesaplanmadı). "
+                "Bunu doğallık kanıtı sayma: bloklar yalnız kısa tepkilerden kuruluyorsa ve "
+                "düşünce geliştirmiyorsa rhythm ve dialogue_reciprocity boyutlarını 6'nın altında puanla."
+            )
+        elif rhythm and not rhythm["passed"]:
+            prompt += (
+                "\n\nDETERMİNİSTİK RİTİM ÖLÇÜMÜ DE FAIL: "
                 f"{rhythm['turn_count']} anlamlı blok, tek-cümle oranı {rhythm['single_sentence_ratio']:.0%}, "
                 f"konuşmacı değişim oranı {rhythm['alternation_ratio']:.0%}."
+            )
+        elif rhythm and rhythm.get("exception_reason") and not rhythm.get("not_measured"):
+            # Kısa metinler ritim kapısından muaf geçer; bu durumda mekanik
+            # tek-cümleli salınımı YALNIZ Critic yakalayabilir.
+            prompt += (
+                "\n\nNOT — RİTİM KAPISI MUAFİYETİ: bu metin kısa olduğu için "
+                f"({rhythm.get('exception_reason')}) deterministik ritim kapısına takılmadı; "
+                f"tek-cümle oranı {rhythm.get('single_sentence_ratio', 0):.0%}, "
+                f"geçiş oranı {rhythm.get('alternation_ratio', 0):.0%}. "
+                "Kısa olması onu otomatik olarak doğal yapmaz: bloklar tek cümlelik ve kesintisiz "
+                "kadın-erkek salınımıysa rhythm boyutunu 6'nın altında puanla. Buna karşılık gerçek kısa "
+                "tepkiler ('Oha!', 'Yok artık!') ve birkaç tamamlanmış blok kusur değildir."
             )
         schema = CRITIC_SCHEMA
         label = "🔥 Critic Ajan (Ölçülebilir dramaturji değerlendirmesi)"
@@ -912,9 +1109,14 @@ def _critic_calistir(router, script_state, hook_state, log, qa_geri_bildirimi=""
             "giderilmediyse onaylama. Düzeltmeyi geri alma veya doğrulanmamış iddia/rakam/özellik ekletme:\n"
             f"{qa_geri_bildirimi}"
         )
+    # Eksen kilidi + gözlem/çıkarım sınırı yalnız DUO değerlendirmesine eklenir;
+    # SOLO sözleşmesi (scalar critic) değişmeden kalır.
+    if duo_mode:
+        prompt += anlati_ekseni_talimati(video_state, fact_state, mod=mod)
     content = girdi_birlestir(
         durumu_metne_donustur('HOOK', hook_state),
-        durumu_metne_donustur('SCRIPT', script_state)
+        durumu_metne_donustur('SCRIPT', script_state),
+        gozlem_ayrim_bloku(video_state, fact_state) if duo_mode else "",
     )
     return _run_timed(
         log, label,
@@ -942,6 +1144,18 @@ def _metadata_gen_calistir(router, script_state, hook_state, fact_state, log, to
         log, "🏷️ Metadata Generator Ajan (Başlık & Caption)",
         lambda: router.metin_uret(content, prompt, METADATA_GEN_SCHEMA, log, arama_kullan=False),
     )
+
+
+def _critic_karari_gecerli_mi(durum):
+    """Critic adaya GERÇEK bir karar (approved/rejected) verdi mi?
+
+    `unverified` (API hatası/geçersiz yanıt) ve `skipped` durumlarında
+    değerlendirme YOKTUR; puan ve boyut üretilmemiştir. Bu ayrım hem aday
+    teşhisinde hem raporda korunur.
+    """
+    if not isinstance(durum, dict):
+        return False
+    return str(durum.get("status") or "").strip().lower() in {"approved", "rejected"}
 
 
 def _critic_yanitini_dogrula(critic_state, mod="DUO"):
@@ -1100,7 +1314,7 @@ def _critic_hata_nedeni(exc):
     return "api_error"
 
 
-def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, evaluation, mod="DUO"):
+def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, evaluation, mod="DUO", video_state=None, fact_state=None, ritim_sonucu=None):
     """Critic'i mevcut isteğe bağlı-ajan yük politikasıyla çalıştırır; sonuç asla fail-open değildir."""
     if _asiri_yukte_atla_mi(router, atlanabilir=True):
         log("⏭️ 🔥 Critic Ajan atlandı: API yakın zamanda aşırı yük verdi; senaryo onaylanmadı.")
@@ -1110,6 +1324,8 @@ def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, e
             raw_state, _model = _critic_calistir(
                 router, script_state, hook_state, log,
                 qa_geri_bildirimi=qa_geri_bildirimi, mod=mod,
+                video_state=video_state, fact_state=fact_state,
+                ritim_sonucu=ritim_sonucu,
             )
     except Exception as exc:
         reason = _critic_hata_nedeni(exc)
@@ -1450,16 +1666,50 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
     rhythm_check = None
     rhythm_failed = False
 
+    # BULGU D (Ocak 2026): Writer aday bütçesi İŞ GENELİNDE sayılır. Önceki kod
+    # aday döngüsünü dış döngünün her turunda (yani her kelime/boş/TTS hatasından
+    # sonra) yeniden başlatıyordu: tek bir işte 6 Writer adayı yazılabiliyor ama
+    # rapor "3 aday (en fazla 3)" diyordu. Sayaç dış döngüde sıfırlanmaz.
+    duo_writer_cagri_sayisi = 0   # Writer çağrısı (API hatası/boş yanıt dahil)
+    tts_deneme_sayisi = 0         # TTS denemesi (yeni aday DEĞİLDİR)
+    critic_cagri_sayisi = 0       # Critic çağrısı (iş geneli teşhis sayacı)
+    # Her reddin gerekçesi birikir; sonraki adaya TÜMÜ birlikte gider.
+    geri_bildirim_birikimi = []
+
+    def _duo_yazma_butcesi_kaldi():
+        """DUO'da iş geneli Writer aday bütçesi kaldı mı? (DUO dışında hep True.)"""
+        return mod != "DUO" or duo_writer_cagri_sayisi < DUO_MAKS_ADAY
+
+    def _duo_writer_cagrisi_baslat():
+        """True ise Writer çağrılabilir; DUO'da her çağrı aday bütçesini tüketir."""
+        nonlocal duo_writer_cagri_sayisi
+        if mod != "DUO":
+            return True
+        if duo_writer_cagri_sayisi >= DUO_MAKS_ADAY:
+            return False
+        duo_writer_cagri_sayisi += 1
+        return True
+
     for deneme in range(VOICE_REGEN_MAX + 1):
         kritik_atla = False
         writer_error = None
 
         # 3. Script Writer (zorunlu ajan: router'ın aşırı-yük tekrarlarına rağmen
         # düşerse hata yukarı taşınır)
-        if strateji == "uzat":
+        if strateji == "tts_tekrar":
+            # Onaylı metin değişmedi: Writer çağrılmaz, yeni aday sayılmaz.
+            # Saklanan Critic onayı bu metin için geçerlidir (aynı metin).
+            kritik_atla = True
+        elif strateji == "uzat":
             # Kapanış sorusu replik değil: replik listesinde duruyorsa önce
             # çıkar (sistem soruyu en sona ekler) — böylece modelin gördüğü
             # "mevcut senaryo" gövdedir ve soru uzatmada metnin ortasına gömülmez.
+            if not _duo_writer_cagrisi_baslat():
+                log(
+                    f"❌ DUO Writer aday bütçesi tükendi ({duo_writer_cagri_sayisi}/{DUO_MAKS_ADAY}); "
+                    "ek replik yazımı yapılmıyor."
+                )
+                break
             eski_script = _kapanis_sorusunu_ayristir(dict(script_state), log)
             eski_segments = [seg for seg in (eski_script.get("segments") or []) if isinstance(seg, dict) and str(seg.get("text") or "").strip()]
             eski_parcalar = [str(seg.get("text") or "") for seg in eski_segments]
@@ -1499,6 +1749,12 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 else:
                     continue
         else:
+            if not _duo_writer_cagrisi_baslat():
+                log(
+                    f"❌ DUO Writer aday bütçesi tükendi ({duo_writer_cagri_sayisi}/{DUO_MAKS_ADAY}); "
+                    "yeni senaryo yazılmıyor."
+                )
+                break
             try:
                 script_state, model_script = _script_writer_calistir(
                     router, hook_state, detective_state, fact_state, editorial_state,
@@ -1518,21 +1774,40 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             script_state = _kapanis_sorusunu_ayristir(script_state, log)
         son_model = model_script
 
-        if mod == "DUO":
+        if mod == "DUO" and strateji == "tts_tekrar":
+            # Aynı onaylı metin için TTS tekrarı: yeni aday YOK, Writer YOK.
+            # Kayıtlı onay bu metne aittir ve yeniden kullanılır.
+            script_state = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
+            critic_durumu = {**onceki_critic_durumu, "reused": True}
+            log("♻️ TTS yeniden denemesi: onaylı metin değişmedi; Writer/Critic çağrılmıyor.")
+        elif mod == "DUO":
             # Kalite adayları VOICE_REGEN_MAX kelime/boş/TTS döngüsünden bağımsızdır.
             # İlk Writer dahil en fazla üç sıfırdan yazılmış aday; her aday kendi
             # normalize edilmiş metniyle ritim ve (ritim geçerse) Critic görür.
-            critic_cagri_sayisi = 0
-            duo_candidate_diagnostics = []
-            pending_feedback = None
-            for aday in range(3):
+            # BULGU D: numaralandırma, liste ve geri bildirim birikimi İŞ GENELİDİR;
+            # dış döngü bunları sıfırlamaz (TTS tekrarı aday üretmez).
+            # Bu dış tur içindeki ilk aday mı? (Değişmeyen metnin kayıtlı onayı
+            # yalnız turun ilk adayında yeniden kullanılabilir.)
+            tur_ilk_aday = True
+            while len(duo_candidate_diagnostics) < DUO_MAKS_ADAY:
+                aday = len(duo_candidate_diagnostics)
+                ilk_aday_bu_tur = tur_ilk_aday
+                tur_ilk_aday = False
                 candidate = {
-                    "candidate_number": aday + 1,
+                    "candidate_number": len(duo_candidate_diagnostics) + 1,
                     "writer_result": "api_error" if writer_error else "received",
                     "writer_error_type": type(writer_error).__name__ if writer_error else None,
-                    "revision_feedback": pending_feedback or "",
+                    "revision_feedback": _birikimli_geri_bildirim_metni(geri_bildirim_birikimi),
+                    "carried_feedback": [
+                        {"candidate": k.get("candidate"), "source": k.get("source")}
+                        for k in geri_bildirim_birikimi
+                    ],
                     "rhythm_check": None,
                     "critic_called": False,
+                    # `critic_called` yalnız çağrı girişimidir; geçerli karar
+                    # (approved/rejected) alındıysa critic_evaluated true olur.
+                    # API hatası/geçersiz yanıtta puan YOKTUR.
+                    "critic_evaluated": False,
                     "critic_not_called_reason": "writer_api_error" if writer_error else "",
                 }
                 if writer_error:
@@ -1564,19 +1839,88 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                         "approved": False, "feedback": _duo_ritim_geri_bildirimi(rhythm_check),
                         "evaluations": critic_cagri_sayisi, "rhythm_check": rhythm_check,
                     }
-                elif (kritik_atla and aday == 0
+                    geri_bildirim_birikimi.append({
+                        "candidate": candidate.get("candidate_number"), "source": "ritim kapısı",
+                        "text": _duo_ritim_geri_bildirimi(rhythm_check),
+                    })
+                elif (kritik_atla and ilk_aday_bu_tur
                       and _critic_kayitli_onay_gecerli_mi(onceki_critic_durumu, mod=mod)):
                     candidate["critic_not_called_reason"] = "stored_approval_reused"
                     critic_durumu = {**onceki_critic_durumu, "reused": True}
                 else:
+                    # SAYAÇLAR (Ocak 2026, ikinci denetim): gerçek API çağrısı ile
+                    # aşırı yük nedeniyle ATLANAN deneme ayrı tutulur. Önceki kod
+                    # ikinci deneme `overload_skip` döndüğünde `critic_called=False`
+                    # yazıyor ve ilk GERÇEK çağrının bilgisini siliyordu: raporda
+                    # aday "Critic çağrılmadı" görünüyordu.
+                    critic_api_cagrisi = 0      # gerçekten yapılan API çağrısı
+                    critic_atlanan = 0          # overload_skip ile atlanan deneme
+                    ilk_durum = None            # ilk gerçek çağrının sonucu
                     critic_cagri_sayisi += 1
                     critic_durumu = _critic_kontrolu(
                         router, script_state, hook_state, log, qa_geri_bildirimi,
                         evaluation=critic_cagri_sayisi, mod=mod,
+                        video_state=video_state, fact_state=fact_state,
+                        ritim_sonucu=rhythm_check,
                     )
-                    candidate["critic_called"] = critic_durumu.get("reason") != "overload_skip"
-                    if not candidate["critic_called"]:
-                        candidate["critic_not_called_reason"] = critic_durumu.get("reason") or "critic_skipped"
+                    if critic_durumu.get("reason") == "overload_skip":
+                        critic_atlanan += 1
+                        candidate["critic_not_called_reason"] = "overload_skip"
+                    else:
+                        critic_api_cagrisi += 1
+                        ilk_durum = dict(critic_durumu)
+                        # İlk GERÇEK çağrının sonucu teşhiste kalır; ek deneme
+                        # atlansa da kanıt silinmez.
+                        candidate["critic_first_result"] = {
+                            "status": str(ilk_durum.get("status") or ""),
+                            "reason": str(ilk_durum.get("reason") or ""),
+                        }
+                    # KÖK NEDEN (Ocak 2026, bağımsız denetim): API hatası/geçersiz
+                    # yanıt (`unverified`) veya çelişkili karar durumunda döngü
+                    # HEMEN kesiliyordu; 3 aday hakkı varken üretim ilk adayda
+                    # bitiyordu. Aynı metin için EN FAZLA BİR ek Critic denemesi
+                    # yapılır (yeni Writer adayı üretilmez, maliyet sınırlı kalır).
+                    if critic_api_cagrisi and not _critic_karari_gecerli_mi(critic_durumu):
+                        candidate["critic_retry_reason"] = critic_durumu.get("reason") or critic_durumu.get("status")
+                        critic_cagri_sayisi += 1
+                        yeni_durum = _critic_kontrolu(
+                            router, script_state, hook_state, log, qa_geri_bildirimi,
+                            evaluation=critic_cagri_sayisi, mod=mod,
+                            video_state=video_state, fact_state=fact_state,
+                            ritim_sonucu=rhythm_check,
+                        )
+                        if yeni_durum.get("reason") == "overload_skip":
+                            # Deneme HİÇ yapılmadı: gerçek API çağrısı sayılmaz ve
+                            # ilk çağrının sonucu korunur.
+                            critic_atlanan += 1
+                            candidate["critic_retry_skipped"] = "overload_skip"
+                            log(
+                                "⚠️ Critic ek denemesi aşırı yük nedeniyle atlandı; ilk çağrı sonucu "
+                                f"korunuyor ({critic_durumu.get('reason') or critic_durumu.get('status')})."
+                            )
+                        else:
+                            critic_api_cagrisi += 1
+                            critic_durumu = yeni_durum
+                            candidate["critic_retry_called"] = True
+                            candidate["critic_retry_evaluated"] = _critic_karari_gecerli_mi(critic_durumu)
+                            if not candidate["critic_retry_evaluated"]:
+                                log(
+                                    "⚠️ Critic aynı aday için ikinci kez de geçerli karar veremedi "
+                                    f"({critic_durumu.get('reason') or critic_durumu.get('status')}); aday onaylanmıyor."
+                                )
+                    candidate["critic_api_calls"] = critic_api_cagrisi
+                    candidate["critic_skipped_attempts"] = critic_atlanan
+                    # `critic_attempted`: yapılan GERÇEK API çağrısı sayısı.
+                    candidate["critic_attempted"] = critic_api_cagrisi
+                    # İlk gerçek çağrı bilgisi hiçbir koşulda silinmez.
+                    candidate["critic_called"] = bool(critic_api_cagrisi)
+                    # Etkin sonuç `critic_durumu`dur: ek deneme ATLANDIysa ilk
+                    # çağrının sonucu, yapıldıysa ikinci çağrının sonucu.
+                    candidate["critic_evaluated"] = bool(
+                        critic_api_cagrisi and _critic_karari_gecerli_mi(critic_durumu)
+                    )
+                    if critic_api_cagrisi and not candidate["critic_evaluated"]:
+                        candidate["critic_unverified"] = True
                 critic_detail = {
                     key: critic_durumu[key]
                     for key in ("status", "reason", "score", "approved", "dimensions",
@@ -1589,11 +1933,47 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     critic_durumu.get("reason") or critic_durumu.get("status") or "quality_gate_failed"
                 )
                 duo_candidate_diagnostics.append(candidate)
-                if critic_durumu["status"] != "rejected" or aday == 2:
+                if critic_durumu["status"] == "approved" or not _duo_yazma_butcesi_kaldi():
                     break
-                feedback = critic_durumu.get("feedback") or "Başarısız kalite boyutlarını somut biçimde düzelt."
-                pending_feedback = feedback
-                log(f"⚠️ Critic/ritim onaylamadı (Score: {critic_durumu.get('score')}). Revize başlatılıyor...")
+                if critic_durumu["status"] == "unverified" and not candidate.get("critic_called"):
+                    # Critic aşırı yük nedeniyle hiç çağrılamadı: yeni aday da aynı
+                    # duvara çarpar. Fail-closed durulur (sonsuz/kontrolsüz API yok).
+                    break
+                if candidate.get("critic_retry_skipped"):
+                    # Ek deneme aşırı yük nedeniyle HİÇ yapılmadı: Critic erişilemez
+                    # durumda. Yeni Writer adayı yazmak aday bütçesini boşa harcar;
+                    # fail-closed durulur (kalan bütçe korunur, onay verilmez).
+                    log(
+                        "❌ Critic erişilemez (ek deneme aşırı yük nedeniyle atlandı); "
+                        "kalan Writer aday bütçesi harcanmıyor, senaryo onaylanmıyor."
+                    )
+                    break
+                # API hatası/geçersiz yanıt KALİTE REDDİ DEĞİLDİR: birikime içerik
+                # kusuru olarak yazılmaz. Kalan aday hakkı varsa yeni aday, önceki
+                # GERÇEK kalite gerekçeleriyle denenir.
+                if critic_durumu["status"] == "rejected" and not rhythm_failed:
+                    # Ritim reddi gerekçesi yukarıda zaten birikime eklendi;
+                    # içerik reddi de aynı listeye girer, üzerine yazmaz.
+                    geri_bildirim_birikimi.append({
+                        "candidate": candidate.get("candidate_number"), "source": "Critic",
+                        "text": critic_durumu.get("feedback") or "Başarısız kalite boyutlarını somut biçimde düzelt.",
+                    })
+                feedback = _birikimli_geri_bildirim_metni(geri_bildirim_birikimi) or (
+                    "Başarısız kalite boyutlarını somut biçimde düzelt."
+                    if geri_bildirim_birikimi
+                    else ""
+                )
+                log(
+                    "⚠️ Critic/ritim onaylamadı "
+                    f"(Score: {critic_durumu.get('score')}). Revize başlatılıyor "
+                    f"({len(geri_bildirim_birikimi)} birikmiş gerekçe sonraki adaya taşınıyor)..."
+                )
+                if not _duo_writer_cagrisi_baslat():
+                    log(
+                        f"❌ DUO Writer aday bütçesi tükendi ({duo_writer_cagri_sayisi}/{DUO_MAKS_ADAY}); "
+                        "yeni aday yazılmıyor."
+                    )
+                    break
                 try:
                     yeni, model_script = _script_writer_calistir(
                         router, hook_state, detective_state, fact_state, editorial_state,
@@ -1608,10 +1988,14 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     candidate["revision_writer_result"] = "api_error"
                     candidate["revision_writer_error_type"] = type(exc).__name__
                     failed_attempt = {
-                        "candidate_number": aday + 2,
+                        "candidate_number": len(duo_candidate_diagnostics) + 1,
                         "writer_result": "api_error",
                         "writer_error_type": type(exc).__name__,
                         "revision_feedback": feedback,
+                        "carried_feedback": [
+                            {"candidate": k.get("candidate"), "source": k.get("source")}
+                            for k in geri_bildirim_birikimi
+                        ],
                         "rhythm_check": None,
                         "critic_called": False,
                         "critic_not_called_reason": "writer_api_error",
@@ -1624,9 +2008,13 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 if not yeni.get("segments"):
                     critic_durumu["revision_status"] = "empty_response"
                     failed_attempt = {
-                        "candidate_number": aday + 2,
+                        "candidate_number": len(duo_candidate_diagnostics) + 1,
                         "writer_result": "empty_response",
                         "revision_feedback": feedback,
+                        "carried_feedback": [
+                            {"candidate": k.get("candidate"), "source": k.get("source")}
+                            for k in geri_bildirim_birikimi
+                        ],
                         "rhythm_check": None,
                         "critic_called": False,
                         "critic_not_called_reason": "writer_empty_response",
@@ -1700,7 +2088,8 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             else:
                 critic_durumu = _critic_kontrolu(
                     router, script_state, hook_state, log, qa_geri_bildirimi,
-                    evaluation=1, mod=mod,
+                    evaluation=1, mod=mod, video_state=video_state, fact_state=fact_state,
+                    ritim_sonucu=rhythm_check,
                 )
 
             # Yalnız geçerli Critic reddi Writer revizyonunu tetikler. Revize script
@@ -1751,7 +2140,8 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     else:
                         critic_durumu = _critic_kontrolu(
                             router, script_state, hook_state, log, qa_geri_bildirimi,
-                            evaluation=2, mod=mod,
+                            evaluation=2, mod=mod, video_state=video_state, fact_state=fact_state,
+                            ritim_sonucu=rhythm_check,
                         )
                         if critic_durumu["status"] == "approved":
                             log("✅ Revize senaryo ikinci Critic değerlendirmesinden onay aldı.")
@@ -1834,6 +2224,14 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             "critic": dict(critic_durumu) if mod == "DUO" else {k: v for k, v in critic_durumu.items() if k != "feedback"},
             "rhythm_check": rhythm_check,
             "candidate_diagnostics": duo_candidate_diagnostics if mod == "DUO" else [],
+            # BULGU D teşhisi: Writer çağrısı, gerçek aday sayısı ve TTS denemesi
+            # AYRI raporlanır. TTS yeniden denemesi yeni aday değildir.
+            "production_metrics": {
+                "writer_calls": duo_writer_cagri_sayisi if mod == "DUO" else None,
+                "candidate_budget": DUO_MAKS_ADAY if mod == "DUO" else None,
+                "candidate_count": len(duo_candidate_diagnostics) if mod == "DUO" else None,
+                "tts_attempts": tts_deneme_sayisi,
+            },
             "model": "agentic"
         }
         if rhythm_failed:
@@ -1937,22 +2335,43 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
 
         # TTS Üretimi
         ses_dosyasi = gecici_ses_yolu()
+        tts_deneme_sayisi += 1
         ok, info, mod_tts = _duo_ses_veya_legacy_uret(router, duo_script, full_text, legacy_voice, log, ses_dosyasi)
+        if isinstance(duo_script.get("production_metrics"), dict):
+            # TTS denemesi sayacı çağrıdan SONRA yazılır: rapor gerçek deneme
+            # sayısını gösterir (Writer adayı değildir).
+            duo_script["production_metrics"]["tts_attempts"] = tts_deneme_sayisi
 
         if not ok:
             # Bu senaryo için başlatılan metadata artık geçersiz; sonucu beklenmez.
             metadata_future.cancel()
             temp_dosya_temizle(ses_dosyasi)
             if deneme < VOICE_REGEN_MAX:
-                strateji = "yaz"
-                hedef_kelime_bilgisi = "TTS üretimi başarısız oldu. Daha doğal ve okunabilir bir metin yaz."
-                if mod == "DUO":
-                    hedef_kelime_bilgisi += " DUO modunda hem female hem male konuşmacı mutlaka yer almalı."
+                # BULGU D: TTS hatası METİN kalitesi hatası değildir. Onaylı metin
+                # korunur (Writer yeni aday yazmaz); yeniden deneme aynı metinle
+                # yapılır. Yazılım hatası kullanıcıya "yeni aday" gibi raporlanmaz.
+                strateji = "tts_tekrar"
+                hedef_kelime_bilgisi = (
+                    "TTS üretimi başarısız oldu; metin DEĞİŞMEDEN ses yeniden üretilecek."
+                )
+                log(
+                    f"🔁 TTS üretimi başarısız (deneme {tts_deneme_sayisi}); "
+                    "onaylı metin korunuyor, yeni Writer adayı yazılmıyor."
+                )
                 continue
             return reels_state, "hata", duo_plan, duo_script, False, None, "LEGACY", "", {}
 
         uyumlu, ses_suresi, oran = _ses_sure_uyumlu_mu(ses_dosyasi, sure_saniye)
         log(f'🎚️ Agentic TTS gerçek süre kontrolü: video {sure_saniye:.2f}s → ses {ses_suresi:.2f}s | oran {oran:.2f}x')
+        # Rapor "WAV süresi doğrulandı" iddiasını yalnız bu ölçüm gerçekten
+        # yapıldıysa kurabilsin (Ocak 2026: TTS çalışmadan da bu satır basılıyordu).
+        sync_note = ""
+        if ses_suresi and ses_suresi > 0:
+            durum = "uyumlu" if uyumlu else "tolerans dışı (FFmpeg senkronu uygulanacak)"
+            sync_note = (
+                f"TTS gerçek WAV süresi doğrulandı: video {sure_saniye:.2f}s → ses {ses_suresi:.2f}s "
+                f"(oran {oran:.2f}x, {durum})"
+            )
 
         if os.path.exists(ses_dosyasi) and ses_suresi > 0:
             if not uyumlu:
@@ -1967,6 +2386,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 metadata_state, ("reels_aciklama", "reels_aciklamasi"), fact_state, log, kanal="aciklama",
             )
             reels_state["metadata"] = metadata_state
+            # Gerçek WAV ölçümü yapıldıysa kanıtı senaryo durumuna taşı:
+            # rapor katmanı yalnız bu kaydı görürse "doğrulandı" der.
+            if sync_note:
+                reels_state["sync_note"] = sync_note
             reels_state = _kapak_kurtarmayi_uygula(kapak_kurtarma, reels_state, baglam, log)
 
             return reels_state, "agentic", duo_plan, duo_script, True, info, mod_tts, ses_dosyasi, metadata_state

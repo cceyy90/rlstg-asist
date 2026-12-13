@@ -2,6 +2,11 @@ import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from core.anlati_ekseni import (
+    ANLATI_EKSENI_EDITORIAL_KURALI,
+    ANLATI_EKSENI_RESEARCH_KURALI,
+)
+
 _PROMPT_DIR = os.path.join(os.path.dirname(__file__), "prompts")
 
 def _oku(ad):
@@ -132,10 +137,14 @@ def forensic_analiz_promptunu_olustur(ek_notlar="", sure_saniye=0):
 def research_promptunu_olustur():
     bugun = datetime.now(ZoneInfo("Europe/Istanbul")).date().isoformat()
     guncellik = _oku("guncellik_talimati.txt").replace("{bugunun_tarihi}", bugun)
-    return _oku("research_prompt.txt") + "\n" + guncellik
+    return _oku("research_prompt.txt") + "\n" + ANLATI_EKSENI_RESEARCH_KURALI + "\n" + guncellik
 
 def editorial_promptunu_olustur(icerik_tonu=None):
-    return _oku("editorial_prompt.txt") + icerik_tonu_talimati(icerik_tonu, "Editorial Brain")
+    return (
+        _oku("editorial_prompt.txt")
+        + ANLATI_EKSENI_EDITORIAL_KURALI
+        + icerik_tonu_talimati(icerik_tonu, "Editorial Brain")
+    )
 
 def caption_promptunu_olustur(icerik_tonu=None):
     return _oku("caption_prompt.txt") + icerik_tonu_talimati(icerik_tonu, "Caption")

@@ -28,6 +28,9 @@ from core.agentic import (
     _object_state_or_empty,
     agentic_icerik_uretimi, kapaklari_yeniden_uret,
 )
+from core.anlati_ekseni import (
+    GORSEL_OLAY, anlati_ekseni_talimati, bilgi_yogunlugunu_olc, gozlem_ayrim_bloku,
+)
 from core.fiyat_kilidi import fiyat_talimati
 from core.web_search import (
     kimlik_notla_celisiyor_mu, kullanici_notu_arastirmasi,
@@ -201,6 +204,9 @@ def _payload(reels_state, caption_state, threads_state, ses_basarili, ses_dosyas
         'threads_aciklamasi': thr.get('threads_aciklamasi', ''),
         'ses_basarili': ses_basarili,
         'ses_dosyasi': ses_dosyasi,
+        # Yalnız gerçek WAV süresi ölçüldüyse dolu gelir; rapor katmanı
+        # "doğrulandı" iddiasını bu kayda bağlar (uydurma varsayılan yok).
+        'sync_note': reels.get('sync_note', ''),
         'secilen_ses_ingilizce': legacy_voice,
         'kullanilan_metin_modeli': model_reels,
         'kullanilan_ses_modeli': kullanilan_ses_modeli,
@@ -458,6 +464,58 @@ def _editorial_oncelik_denetimi(editorial_state, log):
     return state
 
 
+def _editorial_eksen_denetimi(editorial_state, video_state, fact_state, log):
+    """Kanıtsız videoda Editorial'ın "güçlü gerçek" uydurup uydurmadığını izler.
+
+    Kök neden (Aralık 2026): kanıtsız videoda Editorial, `fact_strength` ve
+    `turkish_audience_relevance` en ağır kriter olduğu için uydurulmuş teknik
+    adayı en yüksek puanla seçip Writer'a yanlış eksen veriyordu. Eksen artık
+    deterministik olarak kilitleniyor; bu denetim Ek olarak sapmayı loglar ve
+    `_anlati_ekseni_audit` alanına yazar (ret kararı üretmez, QA denetler).
+    """
+    state = _object_state_or_empty(editorial_state)
+    olcum = bilgi_yogunlugunu_olc(video_state, fact_state)
+    options = state.get("story_options") if isinstance(state.get("story_options"), list) else []
+    supheli = []
+    if olcum["eksen"] == GORSEL_OLAY:
+        for index, option in enumerate(options):
+            if not isinstance(option, dict):
+                continue
+            try:
+                fact_strength = float(option.get("fact_strength"))
+            except (TypeError, ValueError):
+                continue
+            # Dış kanıt yokken yüksek kanıt gücü puanı verilmiş aday: kanıtsız iddia.
+            if fact_strength >= 7:
+                supheli.append({
+                    "index": index,
+                    "isim": str(option.get("isim") or ""),
+                    "kategori": str(option.get("kategori") or ""),
+                    "fact_strength": fact_strength,
+                })
+    state["_anlati_ekseni_audit"] = {
+        "eksen": olcum["eksen"],
+        "kanit_ozeti": {
+            "verified": olcum["kanit_sayimi"]["VERIFIED"],
+            "contradicted": olcum["kanit_sayimi"]["CONTRADICTED"],
+            "guclu_turkiye_sinyali": olcum["guclu_turkiye_sinyali"],
+            "dogrulanmis_fiyat": olcum["dogrulanmis_fiyat"],
+        },
+        "status": "review" if supheli else "aligned",
+        "dusuk_kanitli_guclu_adaylar": supheli,
+    }
+    if supheli:
+        log(
+            "⚠️ Editorial eksen uyarısı: dış kanıt yokken "
+            f"{len(supheli)} adaya yüksek fact_strength verilmiş "
+            f"({', '.join(item['isim'] or item['kategori'] for item in supheli[:3])}); "
+            "Writer görsel olay ekseniyle kilitli, iddialar Fact Lock dışına taşınamaz."
+        )
+    else:
+        log(f"✅ Editorial eksen denetimi: {olcum['eksen']} ekseniyle uyumlu.")
+    return state
+
+
 def _editorial_calistir(router, video_state, fact_state, notes, log, ton=None):
     kullanici_notu = kullanici_notu_temizle(notes)
     content = girdi_birlestir(durumu_metne_donustur('VIDEO STATE', video_state), durumu_metne_donustur('FACT LOCK', fact_state), kullanici_notu_icerik(kullanici_notu), vergi_kilidi_talimati(fact_state))
@@ -470,6 +528,7 @@ def _editorial_calistir(router, video_state, fact_state, notes, log, ton=None):
                 EDITORIAL_SCHEMA, log, arama_kullan=False,
             ),
         )
+    result = _editorial_eksen_denetimi(result, video_state, fact_state, log)
     return _editorial_oncelik_denetimi(result, log), model
 
 
@@ -741,6 +800,10 @@ QA_TARGET_ALIASES = {
     "DUO_FAIL": "DUO_SCRIPT_FAIL",
     "CURIOSITY_ARC_FAIL": "DUO_SCRIPT_FAIL",
     "PAYOFF_FAIL": "DUO_SCRIPT_FAIL",
+    # Anlatı ekseni ihlali bir MODÜL hedefidir: DUO'da senaryo, SOLO/LEGACY'de
+    # seslendirme yenilenir (bkz. _esle). Sabit tek hedefe bağlanmaz.
+    "NARRATIVE_AXIS_FAIL": "NARRATIVE_AXIS",
+    "NARRATIVE_AXIS_CHECK_FAIL": "NARRATIVE_AXIS",
 }
 # Tekil kontrol alanı → hedef (hedef listesi boş/eksik geldiğinde kullanılır).
 QA_CHECK_TARGETS = {
@@ -753,6 +816,12 @@ QA_CHECK_TARGETS = {
     "caption_check": "CAPTION_FAIL", "hashtag_check": "CAPTION_FAIL",
     "threads_check": "THREADS_FAIL",
     "duo_check": "DUO_SCRIPT_FAIL",
+    # KÖK NEDEN (Ocak 2026, bağımsız denetim): bu alan promptta ve şemada vardı
+    # ama karar haritasında YOKTU. Model overall=PASS + boş hedef listesi verip
+    # narrative_axis_check=FAIL yazdığında üretim render'a gidiyordu (fail-open);
+    # tersinde ise hedef çözülemediği için hedefli yenileme yerine tam duruş
+    # oluyordu. Artık eksen ihlali karar zincirine dahildir.
+    "narrative_axis_check": "NARRATIVE_AXIS",
 }
 QA_DUO_ONLY_CHECKS = frozenset({"curiosity_arc_check", "payoff_check"})
 QA_DUO_ONLY_TARGETS = frozenset({
@@ -767,6 +836,11 @@ QA_SOCIAL_NONBLOCKING_TARGETS = {"CAPTION_FAIL", "THREADS_FAIL", "COVER_FAIL"}
 
 def _qa_check_fail_mi(value):
     return bool(re.match(r"\s*(FAIL|BAŞARISIZ|❌)", str(value or ""), re.IGNORECASE))
+
+
+def _qa_check_pass_mi(value):
+    """Kontrol alanı açık bir PASS hükmü mü? (boş/None/belirsiz → değil)"""
+    return bool(re.match(r"\s*(PASS|GEÇTİ|✅)", str(value or ""), re.IGNORECASE))
 
 
 def _qa_overall_coz(qa_state):
@@ -982,6 +1056,11 @@ def _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi=None, 
             hedef = QA_TARGET_ALIASES.get(hedef, hedef)
         if hedef == "FACT":
             return _fact_kapsami(fact_gerekceleri)
+        if hedef == "NARRATIVE_AXIS":
+            # Eksen ihlali senaryonun kendisinde: DUO'da DUO_SCRIPT_FAIL,
+            # SOLO/LEGACY'de seslendirme yenilenir. Yeni bir yenileme türü
+            # (yeni mekanizma) icat edilmez; mevcut fail-closed yollar kullanılır.
+            return {"VOICEOVER_FAIL"} if solo_mode else {"DUO_SCRIPT_FAIL"}
         return {hedef} if hedef in QA_REGEN_TARGETS else set()
 
     hedefler = set()
@@ -1170,7 +1249,7 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
     # QA'nın denetlediği Threads metni, kullanıcıya teslim edilecek 500-char
     # canonical sürümle aynı olmalı.
     threads_state = _threads_state_normalize(threads_state)
-    content = girdi_birlestir(durumu_metne_donustur('VIDEO', video_state), durumu_metne_donustur('FACT LOCK', fact_state), durumu_metne_donustur('EDITORIAL', editorial_state), durumu_metne_donustur('REELS', reels_state), durumu_metne_donustur('DUO PLAN', duo_plan or {}), durumu_metne_donustur('DUO SCRIPT', duo_script or {}), durumu_metne_donustur('CAPTION', caption_state), durumu_metne_donustur('THREADS', threads_state), kullanici_notu_icerik(kullanici_notu), f'VIDEO SÜRESİ: {sure_saniye}', f'SEÇİLEN İÇERİK TÜRÜ: {ton or "dengeli"}', vergi_kilidi_talimati(fact_state))
+    content = girdi_birlestir(durumu_metne_donustur('VIDEO', video_state), durumu_metne_donustur('FACT LOCK', fact_state), durumu_metne_donustur('EDITORIAL', editorial_state), durumu_metne_donustur('REELS', reels_state), durumu_metne_donustur('DUO PLAN', duo_plan or {}), durumu_metne_donustur('DUO SCRIPT', duo_script or {}), durumu_metne_donustur('CAPTION', caption_state), durumu_metne_donustur('THREADS', threads_state), kullanici_notu_icerik(kullanici_notu), f'VIDEO SÜRESİ: {sure_saniye}', f'SEÇİLEN İÇERİK TÜRÜ: {ton or "dengeli"}', vergi_kilidi_talimati(fact_state), gozlem_ayrim_bloku(video_state, fact_state), anlati_ekseni_talimati(video_state, fact_state, mod=_beklenen_gercek_mod(duo_plan, duo_script)))
     try:
         with _istek_profili(router, "uzun_metin"):
             result, model = _run_timed(
@@ -1195,6 +1274,18 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
         return _qa_dogrulanamadi("empty_response", "Final QA boş JSON state döndürdü", log)
     if not isinstance(result, dict):
         return _qa_dogrulanamadi("schema_error", "QA JSON kökü object değil", log)
+    # ANLATI EKSENİ DENETİMİ ZORUNLU (Ocak 2026, ikinci denetim): alan şemada
+    # tanımlıydı ama `required` değildi ve alan tamamen yoksa `overall=PASS`
+    # kabul ediliyordu; yani A düzeltmesi eksik kalıyordu. Kontrol şema
+    # doğrulamasından ÖNCE yapılır ki doğrulanamama gerekçesi alanı adıyla
+    # raporlanabilsin. Eksik/boş/belirsiz cevap QA'yı doğrulanamaz yapar
+    # (fail-closed): açık PASS hükmü olmadan render'a izin verilmez.
+    if "narrative_axis_check" not in result or not _qa_acik_karar_mi(result.get("narrative_axis_check")):
+        return _qa_dogrulanamadi(
+            "schema_error",
+            "narrative_axis_check tek bir PASS/FAIL hükmü ve metne bağlı kısa gerekçe içermiyor",
+            log,
+        )
     try:
         validate_structured_output(result, QA_SCHEMA, "Final QA")
     except StructuredOutputValidationError as exc:
@@ -1234,6 +1325,24 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
         result = dict(result)
         result["overall_model"] = result["overall"]
         result["overall"] = "FAIL"
+    elif overall == "PASS":
+        # FAIL kontrolleri ve hedef listesi boş olsa da yalnız "overall=PASS"
+        # sözüne güvenilmez: eksen denetimi karar haritasında tanımlıysa ve
+        # PASS hükmü taşımıyorsa (FAIL, boş, belirsiz) o kontrol değerlendirilmemiş
+        # sayılır. `_qa_sonucunu_coz` bu durumda hedefi doğru moda eşler
+        # (DUO → DUO_SCRIPT_FAIL, SOLO/LEGACY → VOICEOVER_FAIL) ve üretim
+        # fail-closed kalır.
+        axis_karari = result.get("narrative_axis_check")
+        if not _qa_check_pass_mi(axis_karari):
+            result = dict(result)
+            result["overall_model"] = result["overall"]
+            result["overall"] = "FAIL"
+            result["narrative_axis_unverified"] = True
+            if callable(log):
+                log(
+                    "⚠️ QA overall PASS dedi ama narrative_axis_check açık PASS hükmü taşımıyor "
+                    f"({str(axis_karari)[:80]}); eksen denetimi değerlendirilmemiş sayılıyor, üretim geçmiyor."
+                )
     return result, model
 
 
@@ -1596,6 +1705,12 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     video_state, _ = _forensic_analiz_calistir(router, video_bytes, mime_type, kullanici_notu, sure_saniye, log_ekle, dosya_yolu=gemini_dosya_yolu); state['video_state'] = video_state
     _ilerleme(ilerlemeyi_guncelle, 2); log_ekle('🔎 Gerçekler doğrulanıyor (Research / Fact Lock)...')
     fact_state, _ = _research_calistir(router, video_state, log_ekle, kullanici_notu=kullanici_notu); state['fact_state'] = fact_state
+    # Anlatı ekseni deterministik ölçülür (modele sorulmaz): doğrulanmış dış
+    # kanıt yoksa hikâye videoda görülen olaydan kurulur, teknik açıklama
+    # uydurulmaz. Editorial/Detective/Hook/Writer/Critic/QA aynı kilidi görür.
+    _eksen = bilgi_yogunlugunu_olc(video_state, fact_state)
+    state['anlati_ekseni'] = _eksen
+    log_ekle(f"🧭 Anlatı ekseni: {_eksen['eksen']} ({_eksen['eksen_etiketi']}) — {_eksen['gerekce']}")
     _ilerleme(ilerlemeyi_guncelle, 3); log_ekle('🧠 Hikâye seçiliyor (Editorial Brain)...')
     editorial_state, _ = _editorial_calistir(router, video_state, fact_state, kullanici_notu, log_ekle, icerik_tonu)
     mod_future = _anlatim_modu_arka_planda(router, video_state, fact_state, editorial_state, sure_saniye, icerik_tonu, kullanici_notu, log_ekle)
@@ -1744,6 +1859,9 @@ def metin_pipeline_calistir(router, metin, icerik_tonu, secilen_ses_ingilizce, l
     _ilerleme(ilerlemeyi_guncelle, 1, '📝 Metin girdisi'); log_ekle('📝 Metin girdisi işleniyor (video analizi atlanıyor)...')
     state['kullanici_notu'] = metin
     _ilerleme(ilerlemeyi_guncelle, 2, '🔎 Research / Fact Lock'); fact_state, _ = _research_calistir(router, video_state, log_ekle, kullanici_notu=metin); state['fact_state'] = fact_state
+    _eksen = bilgi_yogunlugunu_olc(video_state, fact_state)
+    state['anlati_ekseni'] = _eksen
+    log_ekle(f"🧭 Anlatı ekseni: {_eksen['eksen']} ({_eksen['eksen_etiketi']}) — {_eksen['gerekce']}")
     _ilerleme(ilerlemeyi_guncelle, 3, '🧠 Editorial Brain'); editorial_state, _ = _editorial_calistir(router, video_state, fact_state, metin, log_ekle, icerik_tonu)
     # Metin modda kullanıcı metni = üretim notu; açık ses modu talebi burada aranır.
     mod_future = _anlatim_modu_arka_planda(router, video_state, fact_state, editorial_state, sure_saniye, icerik_tonu, metin, log_ekle)

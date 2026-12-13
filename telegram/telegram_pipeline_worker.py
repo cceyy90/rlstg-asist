@@ -128,6 +128,7 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
     if duo_mode and (duo_script.get("candidate_diagnostics") or duo_script.get("critic") or duo_script.get("quality_failure")):
         document["duo_quality_diagnostics"] = {
             "candidates": duo_script.get("candidate_diagnostics", []),
+            "candidate_summary": _duo_aday_ozeti(result),
             "final_critic": duo_script.get("critic", {}),
             "quality_failure": duo_script.get("quality_failure", {}),
         }
@@ -295,6 +296,112 @@ def _extract_media_lines(warnings):
     return [x for x in warnings if x.startswith("📐 ") or x.startswith("🎚️ ")]
 
 
+def _critic_gecerli_karar_mi(candidate):
+    """Critic adaya GERÇEK bir karar (approved/rejected) verdi mi?
+
+    `unverified`/`skipped` durumlarında değerlendirme yoktur: puan, boyutlar ve
+    gerekçe üretilmemiştir. Bu ayrım raporda sayı ve metin olarak korunur.
+    """
+    if isinstance(candidate.get("critic_evaluated"), bool):
+        return candidate["critic_evaluated"]
+    critic = candidate.get("critic") if isinstance(candidate.get("critic"), dict) else {}
+    return str(critic.get("status") or "").strip().lower() in {"approved", "rejected"}
+
+
+def _duo_aday_ozeti(result):
+    """Etiketli DUO aday sayısı (QA regeneration sayısından AYRI raporlanır).
+
+    Kök neden (Ocak 2026): "QA regeneration: 0 / 1" satırı, üç DUO adayının
+    üretildiği bir koşuda aday üretimi hiç olduğu izlenimini veriyordu. Aday
+    üretimi (Writer/Critic kalite kapısı) ile QA yenileme turu farklı
+    sayaçlardır; raporda ayrı gösterilir.
+    """
+    result = result if isinstance(result, dict) else {}
+    script = result.get("duo_script") if isinstance(result.get("duo_script"), dict) else {}
+    if not script:
+        state = result.get("pipeline_state") if isinstance(result.get("pipeline_state"), dict) else {}
+        script = state.get("duo_script") if isinstance(state.get("duo_script"), dict) else {}
+    candidates = [c for c in (script.get("candidate_diagnostics") or []) if isinstance(c, dict)]
+    if not candidates:
+        return None
+    writer_only = sum(1 for c in candidates if c.get("writer_result") in {"api_error", "empty_response"})
+    # ÇAĞRI GİRİŞİMİ ≠ GEÇERLİ DEĞERLENDİRME. `critic_called` yalnız "istek
+    # atıldı" demektir; API hatası veya şema doğrulama hatasında sonuç
+    # `status="unverified"` olur ve adayın puanı YOKTUR. Kök neden (Ocak 2026
+    # raporu): kalitesiz reddedilen aday ile "Critic'e ulaşılamadı" adayı aynı
+    # "Critic değerlendirdi" sayacında toplanıyordu.
+    attempted = [c for c in candidates if c.get("critic_called")]
+    evaluated = [c for c in attempted if _critic_gecerli_karar_mi(c)]
+    # GERÇEK API ÇAĞRISI ≠ ATLANAN DENEME (Ocak 2026, ikinci denetim): ikinci
+    # deneme aşırı yük nedeniyle atlanırsa ilk çağrı kaybolmamalı ve atlanan
+    # deneme "yapılmış API çağrısı" gibi sayılmamalı.
+    def _api_calls(c):
+        return int(c.get("critic_api_calls", c.get("critic_attempted") or 0) or 0)
+
+    def _skipped(c):
+        return int(c.get("critic_skipped_attempts") or 0)
+
+    # Ek deneme: ikinci API çağrısı gerçekten yapıldıysa (retry_called) sayılır.
+    retried = [c for c in attempted if _api_calls(c) > 1 or c.get("critic_retry_called")]
+    accepted = [c.get("candidate_number") for c in candidates if c.get("decision") == "accepted"]
+    # BULGU D: Writer çağrısı, GERÇEK aday sayısı ve TTS denemesi ayrı alanlardır.
+    # TTS yeniden denemesi yeni aday üretmez; dış döngü bütçeyi sıfırlamaz.
+    metrik = script.get("production_metrics") if isinstance(script.get("production_metrics"), dict) else {}
+    writer_calls = metrik.get("writer_calls")
+    tts_attempts = metrik.get("tts_attempts")
+    return {
+        "total": len(candidates),
+        "writer_calls": int(writer_calls) if isinstance(writer_calls, int) else len(candidates),
+        "candidate_budget": metrik.get("candidate_budget"),
+        "tts_attempts": int(tts_attempts) if isinstance(tts_attempts, int) else None,
+        "writer_failed": writer_only,
+        "critic_attempted": len(attempted),
+        "critic_evaluated": len(evaluated),
+        "critic_unverified": len(attempted) - len(evaluated),
+        "critic_retried": len(retried),
+        # Yalnız GERÇEKLEŞEN API çağrıları toplanır; atlanan deneme sayılmaz.
+        "critic_calls": sum(_api_calls(c) for c in candidates),
+        "critic_skipped": sum(_skipped(c) for c in candidates),
+        "accepted_candidate": accepted[-1] if accepted else None,
+    }
+
+
+def _duo_aday_satiri(result):
+    ozet = _duo_aday_ozeti(result)
+    if not ozet:
+        return ""
+    parcalar = [f"{ozet['total']} aday (en fazla 3)", f"Writer çağrısı: {ozet['writer_calls']}",
+                f"Critic değerlendirdi: {ozet['critic_evaluated']}"]
+    if ozet.get("tts_attempts") is not None:
+        # TTS tekrarı aynı onaylı metinle yapılır; yeni Writer adayı değildir.
+        parcalar.insert(2, f"TTS denemesi: {ozet['tts_attempts']}")
+    if ozet.get("critic_unverified"):
+        # API hatası/geçersiz yanıt kalite reddi DEĞİLDİR; ayrı gösterilir.
+        parcalar.append(f"Critic doğrulanamadı: {ozet['critic_unverified']}")
+    if ozet.get("critic_retried"):
+        parcalar.append(
+            f"Critic ek deneme: {ozet['critic_retried']} aday "
+            f"(toplam {ozet.get('critic_calls', 0)} çağrı)"
+        )
+    if ozet.get("critic_skipped"):
+        # Aşırı yük nedeniyle HİÇ yapılmayan deneme API çağrısı gibi gösterilmez.
+        parcalar.append(f"Critic erişilemedi (atlanan deneme): {ozet['critic_skipped']}")
+    if ozet["writer_failed"]:
+        parcalar.append(f"Writer hatası/boş: {ozet['writer_failed']}")
+    parcalar.append(
+        f"kabul edilen: {ozet['accepted_candidate']}" if ozet["accepted_candidate"] else "kabul edilen: yok"
+    )
+    return "🎭 DUO adayları: " + " · ".join(parcalar)
+
+
+def _senkron_varsayilani(result):
+    """Senkron satırının güvenli varsayılanı: doğrulanmamış iddia basmaz."""
+    result = result if isinstance(result, dict) else {}
+    if result.get("ses_basarili") and str(result.get("ses_dosyasi") or ""):
+        return "TTS üretildi; süre uyumu kaydı yok"
+    return "TTS üretilmedi; WAV süresi doğrulanamadı"
+
+
 def _qa_final_label(result):
     qa = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
     if qa.get("qa_unavailable"):
@@ -413,7 +520,12 @@ def _duo_quality_lines(result):
         else:
             rhythm_summary = "ritim ölçülmedi"
         critic = candidate.get("critic") if isinstance(candidate.get("critic"), dict) else {}
-        if candidate.get("critic_called"):
+        if candidate.get("critic_called") and not _critic_gecerli_karar_mi(candidate):
+            # Çağrı denendi ama geçerli karar yok: puan/gerekçe uydurulmaz.
+            critic_summary = (
+                f"Critic doğrulanamadı ({critic.get('reason') or 'unverified'}; puan yok)"
+            )
+        elif candidate.get("critic_called"):
             critic_summary = (
                 f"Critic {critic.get('status', 'unknown')} score={critic.get('score', '?')} "
                 f"reason={critic.get('reason', '')}"
@@ -436,6 +548,22 @@ def _duo_quality_lines(result):
             lines.append(f"  - Geri bildirim: {_scrub(feedback)[:240]}")
     final_critic = script.get("critic") if isinstance(script.get("critic"), dict) else {}
     failure = script.get("quality_failure") if isinstance(script.get("quality_failure"), dict) else {}
+    # Son aday ile Critic'in GERÇEKTEN değerlendirdiği son aday ayrı gösterilir:
+    # ritim kapısında kalan veya Writer'ı düşen bir aday için Critic puanı yoktur,
+    # önceki adayın puanı "son adayın puanı" gibi okunmamalı.
+    son_aday = candidates[-1] if candidates else {}
+    son_aday_no = son_aday.get("candidate_number") if isinstance(son_aday, dict) else None
+    critic_adaylari = [
+        c for c in candidates
+        if isinstance(c, dict) and c.get("critic_called") and _critic_gecerli_karar_mi(c)
+    ]
+    if critic_adaylari:
+        critic_aday = critic_adaylari[-1]
+        if critic_aday.get("candidate_number") != son_aday_no:
+            lines.append(
+                f"• Critic'in değerlendirdiği son aday: {critic_aday.get('candidate_number')} "
+                f"(son aday {son_aday_no}; o aday için Critic puanı yok)"
+            )
     if failure:
         lines.append(f"• Nihai red: {failure.get('reason') or 'quality_gate_failed'}")
     if final_critic:
@@ -472,9 +600,10 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
         f"🎙️ Gerçek TTS sesi: {result.get('ses_modu_sesi') or result.get('kullanilan_ses_modeli') or result.get('secilen_ses_ingilizce') or 'Bilinmiyor'}",
         _tts_hiz_etiketi(),
         f"🔁 QA regeneration: {result.get('qa_regeneration_rounds', 0)} / {MAX_QA_REGEN}"
-        + (f" (+{SOCIAL_QA_EXTRA_REGEN} sosyal)" if SOCIAL_QA_EXTRA_REGEN else ""),
+        + (f" (+{SOCIAL_QA_EXTRA_REGEN} sosyal, ayrı sayaç)" if SOCIAL_QA_EXTRA_REGEN else ""),
         f"✅ QA final: {_qa_final_label(result)}",
-        f"🎚️ Senkron: {result.get('sync_note') or 'TTS gerçek WAV süresi doğrulandı'}",
+        *([_duo_aday_satiri(result)] if _duo_aday_satiri(result) else []),
+        f"🎚️ Senkron: {result.get('sync_note') or _senkron_varsayilani(result)}",
     ]
     if input_media:
         lines.append(f"📥 Input: {input_media.get('width','?')}x{input_media.get('height','?')} | {input_media.get('fps',0):.3f} FPS | {input_media.get('duration',0):.2f}s")
@@ -975,7 +1104,17 @@ def process(path):
     except Exception as exc:
         log(f"⚠️ Telegram sıkıştırma kontrolü atlandı: {type(exc).__name__}: {str(exc)[:180]}")
 
-    result["sync_note"] = next((x for x in warnings if "senkron" in x.lower() or "süre uyumu" in x.lower()), "TTS gerçek WAV süresi doğrulandı")
+    # Kök neden (Ocak 2026 raporu): TTS/render hiç çalışmadığı halde rapor
+    # "TTS gerçek WAV süresi doğrulandı" basıyordu. Varsayılan artık nötr;
+    # yalnız gerçekten doğrulanmış bir ses dosyası varsa iddia edilir.
+    senkron_uyarisi = next((x for x in warnings if "senkron" in x.lower() or "süre uyumu" in x.lower()), "")
+    if senkron_uyarisi:
+        result["sync_note"] = senkron_uyarisi
+    elif result.get("sync_note"):
+        # Üretim katmanı gerçek WAV ölçümünü yaptıysa kanıtı o taşır.
+        result["sync_note"] = str(result["sync_note"])
+    else:
+        result["sync_note"] = _senkron_varsayilani(result)
     caption, hashtags, threads = _ensure_social_outputs(result, warnings)
     caption_mesaji = _caption_mesaji(caption, hashtags)
     for i in range(len(PIPELINE_STEPS)):

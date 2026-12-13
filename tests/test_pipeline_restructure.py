@@ -146,6 +146,9 @@ def _qa_pass():
         "duo_check": "PASS: diyalog karşılıklı ve doğal",
         "tts_check": "PASS: söz alma ritmi doğal, TTS transkripti korunuyor",
         "repetition_check": "PASS: gereksiz tekrar yok",
+        # Ocak 2026: narrative_axis_check final QA şemasında ZORUNLU; eksik
+        # fixture gerçek QA akışında doğrulanamaz sayılır (fail-closed).
+        "narrative_axis_check": "PASS: eksen kilidiyle uyumlu, kanıtsız teknik iddia yok",
         "overall": "PASS",
         "regeneration_targets": [],
     }
@@ -656,10 +659,35 @@ class FinalQaFailureTests(unittest.TestCase):
                 self.assertEqual("unverified", result[10]["qa_status"])
                 self.assertEqual(0, result[11])
 
+    def test_missing_or_ambiguous_narrative_axis_check_blocks_render_in_real_loop(self):
+        """Ocak 2026 (ikinci denetim): eksen alanı zorunlu; yoksa render yok.
+
+        Gerçek QA yenileme döngüsü kullanılır: TTS geçerli olsa bile alan eksik,
+        boş veya belirsizse QA doğrulanamaz sayılır ve üretim geçmez.
+        """
+        for variant in ("missing", "empty", "ambiguous"):
+            with self.subTest(variant=variant):
+                qa = _qa_pass()
+                if variant == "missing":
+                    qa.pop("narrative_axis_check")
+                elif variant == "empty":
+                    qa["narrative_axis_check"] = ""
+                else:
+                    qa["narrative_axis_check"] = "belirsiz"
+                result, logs = self._run_real_qa_loop(qa)
+                self.assertTrue(result[4], "geçerli TTS dosyası mevcut")
+                self.assertFalse(result[14], "eksen denetimi yoksa render onaylanmamalı")
+                self.assertEqual("FAIL", result[10]["overall"])
+                self.assertEqual("schema_error", result[10]["qa_error_type"])
+                self.assertEqual("unverified", result[10]["qa_status"])
+                self.assertIn("narrative_axis_check", result[10]["reason"])
+                self.assertTrue(any("QA PASS verilmedi" in line for line in logs))
+
     def test_solo_qa_does_not_require_duo_trio_or_explicit_duo_verdict(self):
         base = {
             "tone_check": "PASS",
             "viral_priority_check": "PASS",
+            "narrative_axis_check": "PASS: eksen kilidiyle uyumlu, kanıtsız teknik iddia yok",
             "overall": "PASS",
             "regeneration_targets": [],
         }
