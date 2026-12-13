@@ -1066,7 +1066,7 @@ class SmartRouter:
                 notlar.append(line)
         return "; ".join(notlar)
 
-    def _tts_structured_contents(self, metin, segments=None, *, multi_speaker=False, speaker_names=(), teslimat=""):
+    def _tts_structured_contents(self, metin, segments=None, *, multi_speaker=False, speaker_names=(), teslimat="", single_part=False):
         """Gemini 3.8 TTS'nin turn-level transcript + speech_metadata formatı."""
         parts = []
         valid_speakers = set(speaker_names or [])
@@ -1075,6 +1075,26 @@ class SmartRouter:
             if multi_speaker
             else "Natural, conversational Turkish narration; clear and grounded; speak verbatim."
         )
+
+        if single_part and not multi_speaker:
+            # SOLO: aynı konuşmacıya ait segmentler tek, kesintisiz bir Part olarak gider.
+            # Segment başına stil notları burada bilinçli olarak kullanılmaz; tek genel stil korunur.
+            solo_texts = []
+            for segment in segments or []:
+                if not isinstance(segment, dict):
+                    continue
+                spoken, _style = segment_konusma(segment)
+                if spoken:
+                    solo_texts.append(spoken)
+            solo_text = re.sub(r"\s+", " ", " ".join(solo_texts)).strip()
+            if solo_text:
+                parts.append(
+                    types.Part(
+                        text=solo_text,
+                        speech_metadata=types.SpeechMetadata(style=default_style),
+                    )
+                )
+                return [types.Content(role="user", parts=parts)]
 
         for segment in segments or []:
             if not isinstance(segment, dict):
@@ -1158,6 +1178,7 @@ class SmartRouter:
         hiz_carpani: float = 1.0,
         teslimat: str = "",
         segments=None,
+        single_part: bool = False,
     ) -> Tuple[bool, Optional[str]]:
         try:
             temiz, cikarilan = transkripti_ayikla(metin)
@@ -1181,6 +1202,7 @@ class SmartRouter:
             else:
                 modern_contents = self._tts_structured_contents(
                     temiz or metin, segments=segments, teslimat=teslimat,
+                    single_part=single_part,
                 )
                 response, info = self._tts_modern_request(
                     modern_contents, modern_config, legacy_prompt, modern_config, log_ekle,
