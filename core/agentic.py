@@ -990,7 +990,7 @@ def _hook_gen_calistir(router, detective_state, fact_state, editorial_state, log
     )
 
 
-def _script_writer_calistir(router, hook_state, detective_state, fact_state, editorial_state, video_state, sure_saniye, log, feedback="", hedef_kelime_bilgisi="", mod="DUO", qa_geri_bildirimi="", hedef_kelime=0, segment_butcesi="", mevcut_script=None, mevcut_kelime=0, eksik_kelime=0, production_notes=""):
+def _script_writer_calistir(router, hook_state, detective_state, fact_state, editorial_state, video_state, sure_saniye, log, feedback="", hedef_kelime_bilgisi="", mod="DUO", qa_geri_bildirimi="", hedef_kelime=0, segment_butcesi="", mevcut_script=None, mevcut_kelime=0, eksik_kelime=0, production_notes="", independent_candidate=False):
     kullanici_notu = kullanici_notu_temizle(production_notes)
     if mod == "DUO":
         karakter_bilgisi = "Karakterler: Autonoe (şüpheci, zeki kadın), Charon (iddialı, kanıtlayan erkek). İki kişilik doğal muhabbet."
@@ -1090,6 +1090,10 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
             "Kısa senaryo YASAK: bu hedefin belirgin şekilde altında kalan senaryo otomatik REDDEDİLİR ve yeniden yazdırılır.\n"
             f"{segment_butcesi}\n"
         )
+    if independent_candidate:
+        prompt += ("\n\nBu, bağımsız bir anlatım adayıdır. Kaynağa sadık kalarak açılış, "
+                   "görsel olay sırası, ritim ve kapanış için özgün bir yaklaşım geliştir; "
+                   "tek bir anlatı formülü veya diğer adaylara benzeme zorunluluğu yoktur.")
     if feedback:
         prompt += f"\n\n🚨 ELEŞTİRMEN GERİ BİLDİRİMİ (Revize Et): {feedback}"
     if qa_geri_bildirimi:
@@ -1741,8 +1745,38 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 "kapak-kurtarma",
             )
 
-    # Anlatım modu (arka planda hesaplanıyorsa burada sonucu beklenir).
-    mod = _mod_coz(mod_karari)
+    # Video hattında mod önceden tahmin edilmez: iki formatın gerçek adayları
+    # değerlendirilir. Eski doğrudan agentic çağrıları aynı sözleşmeyle kalır.
+    secim = None
+    if baglam.get("dual_format_selection"):
+        from core.candidate_selection import select_candidates, select_remaining
+        solo_mode = "SOLO_MALE" if str(legacy_voice).strip().lower() == "charon" else "SOLO_FEMALE"
+        onceki_secim = baglam.get("candidate_selection")
+        if qa_geri_bildirimi and isinstance(onceki_secim, dict):
+            secim = select_remaining(router, onceki_secim, video_state, fact_state, log, qa_geri_bildirimi)
+        else:
+            secim = select_candidates(router, video_state, fact_state, editorial_state,
+                                       hook_state, detective_state, sure_saniye, solo_mode, log,
+                                       production_notes=kullanici_notu, qa_feedback=qa_geri_bildirimi)
+        baglam["candidate_selection"] = secim
+        kazanan = secim.get("selected")
+        if secim["status"] not in {"approved", "fallback_selected"}:
+            # Without an independently verified safe recovery there is no TTS.
+            fallback_script = (kazanan or {}).get("script") or {}
+            fallback_text = _senaryo_metni(fallback_script)
+            fallback_mode = (kazanan or {}).get("mode") or "SOLO_FEMALE"
+            summary = {k: v for k, v in secim.items() if k != "selected"}
+            summary["winner_id"] = (kazanan or {}).get("id")
+            return ({"seslendirme_metni": fallback_text}, "agentic",
+                    {"mode": fallback_mode},
+                    {"status": "quality_failed", "contract": {"mode": fallback_mode},
+                     "segments": fallback_script.get("segments") or [], "selection": summary,
+                     "quality_failure": {"reason": secim["status"], "target": "VOICEOVER_FAIL"}},
+                    False, None, fallback_mode, "", {})
+        mod = kazanan["mode"]
+    else:
+        # Anlatım modu (arka planda hesaplanıyorsa burada sonucu beklenir).
+        mod = _mod_coz(mod_karari)
 
     son_reels = {}
     son_duo_plan = {}
@@ -1811,7 +1845,11 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
 
         # 3. Script Writer (zorunlu ajan: router'ın aşırı-yük tekrarlarına rağmen
         # düşerse hata yukarı taşınır)
-        if strateji == "tts_tekrar":
+        if secim is not None:
+            # Seçici tarafından değerlendirilen birebir metni yeniden yazma.
+            script_state = secim["selected"]["script"]
+            model_script = secim["selected"].get("writer_model") or "agentic"
+        elif strateji == "tts_tekrar":
             # Onaylı metin değişmedi: Writer çağrılmaz, yeni aday sayılmaz.
             # Saklanan Critic onayı bu metin için geçerlidir (aynı metin).
             kritik_atla = True
@@ -1889,7 +1927,11 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             script_state = _kapanis_sorusunu_ayristir(script_state, log)
         son_model = model_script
 
-        if mod == "DUO" and strateji == "tts_tekrar":
+        if secim is not None:
+            critic_durumu = dict(secim["selected"].get("critic") or {"status": "unverified", "reason": "missing_critic", "evaluations": 0})
+            rhythm_check = secim["selected"].get("rhythm_check") or {"passed": True, "reason": "not_duo"}
+            rhythm_failed = False
+        elif mod == "DUO" and strateji == "tts_tekrar":
             # Aynı onaylı metin için TTS tekrarı: yeni aday YOK, Writer YOK.
             # Kayıtlı onay bu metne aittir ve yeniden kullanılır.
             script_state = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
@@ -2389,6 +2431,9 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             },
             "model": "agentic"
         }
+        if secim is not None:
+            duo_script["selection"] = {k: v for k, v in secim.items() if k != "selected"}
+            duo_script["selection"]["winner_id"] = secim["selected"]["id"]
         if rhythm_failed:
             duo_script["quality_failure"] = {
                 "reason": "duo_rhythm_revision_failed",
@@ -2428,7 +2473,28 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             log('❌ Script Writer geçerli senaryo üretemedi.')
             break
 
-        if not _critic_kayitli_onay_gecerli_mi(critic_durumu, mod=mod):
+        from core.candidate_selection import fallback_authorized, _fact_lock_contradiction
+        if _fact_lock_contradiction(script_state, fact_state):
+            duo_script["status"] = "quality_failed"
+            duo_script["quality_failure"] = {"reason": "fact_lock_contradiction", "target": "VOICEOVER_FAIL"}
+            son_duo_script = duo_script
+            log("❌ Fact Lock ile kesin çelişki: TTS başlatılmıyor.")
+            break
+        rejected_texts = baglam.get("qa_fact_rejected_texts") or set()
+        if " ".join(full_text.casefold().split()) in rejected_texts:
+            duo_script["status"] = "quality_failed"
+            duo_script["quality_failure"] = {"reason": "qa_fact_rejected_script", "target": "VOICEOVER_FAIL"}
+            son_duo_script = duo_script
+            log("❌ Olgusal QA reddi alan metin yeniden TTS'e gönderilmiyor.")
+            break
+        fallback_valid = fallback_authorized(duo_script) if secim is not None else False
+        if fallback_valid:
+            log("⚠️ Bağımsız kurtarma: kalite eşiği geçilmedi; güvenli fallback TTS'e uyarıyla gönderiliyor.")
+        if secim is not None and secim.get("status") == "fallback_selected":
+            gate_valid = fallback_valid
+        else:
+            gate_valid = _critic_kayitli_onay_gecerli_mi(critic_durumu, mod=mod)
+        if not gate_valid:
             duo_script["status"] = "quality_failed"
             son_duo_script = duo_script
             if kapak_kurtarma is not None:

@@ -124,6 +124,15 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
     duo_script = result.get("duo_script") if isinstance(result.get("duo_script"), dict) else {}
     if not duo_script and isinstance(pipeline_state.get("duo_script"), dict):
         duo_script = pipeline_state["duo_script"]
+    selection = duo_script.get("selection")
+    if isinstance(selection, dict):
+        document["candidate_selection"] = {
+            **{k: v for k, v in selection.items() if k != "candidates"},
+            "candidates": [
+                {k: v for k, v in candidate.items() if k != "script"}
+                for candidate in (selection.get("candidates") or []) if isinstance(candidate, dict)
+            ],
+        }
     duo_mode = str((duo_script.get("contract") or {}).get("mode") or (result.get("duo_plan") or {}).get("mode") or "").upper() == "DUO"
     if duo_mode and (duo_script.get("candidate_diagnostics") or duo_script.get("critic") or duo_script.get("quality_failure")):
         document["duo_quality_diagnostics"] = {
@@ -408,6 +417,8 @@ def _qa_final_label(result):
         return f"FAIL (QA doğrulanamadı: {qa.get('qa_error_type') or 'unknown'})"
     if not result.get("qa_pass"):
         return "FAIL"
+    if qa.get("narration_quality_status") == "fallback_selected":
+        return "PASS (uyarılı: normal Critic kalite eşiği geçilmedi; güvenli fallback)"
     nonblocking = qa.get("nonblocking_targets") or []
     if nonblocking:
         return f"PASS (uyarılı: {', '.join(str(x) for x in nonblocking)})"
@@ -576,6 +587,33 @@ def _duo_quality_lines(result):
     return lines
 
 
+def _candidate_selection_lines(result):
+    script = (result or {}).get("duo_script") or {}
+    if not isinstance(script, dict):
+        return []
+    selection = script.get("selection")
+    if not isinstance(selection, dict):
+        return []
+    metrics = selection.get("metrics") or {}
+    decision = selection.get("decision") or {}
+    lines = [
+        "🎬 ADAY SEÇİMİ",
+        f"• Durum: {selection.get('status', 'unknown')} | aday: {selection.get('winner_id') or 'yok'}",
+        f"• Gerekçe: {_scrub(decision.get('reason', ''))[:300]}",
+        f"• Seçici: {decision.get('source', 'unknown')} | Writer: {metrics.get('writer_calls', {})} | Critic: {metrics.get('critic_calls', {})}",
+    ]
+    if selection.get("status") == "fallback_selected":
+        lines.append("⚠️ Normal Critic kalite eşiği geçilmedi; bağımsız güvenlik kontrolüyle fallback seçildi.")
+    lines.append(f"• Kurtarma çağrısı: {metrics.get('recovery_calls', 0)} | retry: {metrics.get('recovery_retries', 0)}")
+    for item in selection.get("candidates") or []:
+        if isinstance(item, dict):
+            verdict = item.get("recovery_assessment") or item.get("round_one_assessment") or {}
+            category = verdict.get("classification") or item.get("rejection_category")
+            lines.append(f"• {item.get('id', '?')}: {'approved' if item.get('approved') else item.get('rejection_reason', 'unverified')}" +
+                         (f" | {_scrub(str(category))}" if category else ""))
+    return lines
+
+
 def _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=""):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
@@ -625,6 +663,9 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     qa_lines = _qa_issue_lines(result.get("qa_result"))
     if qa_lines:
         lines += ["", "🔍 QA BULGULARI"] + qa_lines
+    selection_lines = _candidate_selection_lines(result)
+    if selection_lines:
+        lines += ["", *selection_lines]
     duo_lines = _duo_quality_lines(result)
     if duo_lines:
         lines += ["", *duo_lines]

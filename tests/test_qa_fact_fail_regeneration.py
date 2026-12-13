@@ -24,14 +24,15 @@ def _make_wav():
     return path
 
 
-def _agentic_ret(wav, text="metin"):
+def _agentic_ret(wav, text="eski metin"):
+    first, _, second = text.partition(" ")
     return (
         {"seslendirme_metni": text, "kapak_basliklari": [{"ust": "A B", "alt": "c d e f"}], "turkiye_ilgi_kancasi": "k"},
         "m-reels",
         {"mode": "DUO"},
         {
             "status": "ready",
-            "segments": [{"speaker": "female", "text": "a"}, {"speaker": "male", "text": "b"}],
+            "segments": [{"speaker": "female", "text": first}, {"speaker": "male", "text": second}],
             "contract": {"mode": "DUO"},
             "critic": {
                     "status": "approved", "score": 8, "approved": True, "evaluations": 1,
@@ -57,11 +58,18 @@ class _Router:
 class QaFactFailTests(unittest.TestCase):
     def _run(self, qa_results, agentic_side=None, extra_patches=()):
         wav = _make_wav()
+        wavs = [wav]
         calls = []
+        self._fake_outputs = []
 
         def fake_agentic(*args, **kwargs):
             calls.append(kwargs)
-            return _agentic_ret(wav)
+            # Regeneration has distinct matching text, segments and fake audio.
+            if len(calls) > 1:
+                wavs.append(_make_wav())
+            result = _agentic_ret(wavs[-1], text="eski metin" if len(calls) == 1 else "yenilenmiş metin")
+            self._fake_outputs.append(result)
+            return result
 
         qa_iter = iter(qa_results)
         logs = []
@@ -79,8 +87,9 @@ class QaFactFailTests(unittest.TestCase):
         finally:
             for p in patches:
                 p.stop()
-            if os.path.exists(wav):
-                os.remove(wav)
+            for path in wavs:
+                if os.path.exists(path):
+                    os.remove(path)
         return result, calls, logs
 
     def test_fact_fail_triggers_guided_regeneration_and_passes(self):
@@ -94,6 +103,13 @@ class QaFactFailTests(unittest.TestCase):
         self.assertTrue(result[14], "FACT_FAIL sonrası yenileme + PASS ile render devam etmeli")
         self.assertEqual(result[11], 1)
         self.assertEqual(len(calls), 2)
+        first, second = self._fake_outputs
+        self.assertNotEqual(first[7], second[7])
+        for output in (first, second):
+            self.assertEqual(output[0]["seslendirme_metni"],
+                             " ".join(seg["text"] for seg in output[3]["segments"]))
+        self.assertNotEqual(first[3]["segments"], second[3]["segments"])
+        self.assertEqual(result[7], second[7])
         # 2. çağrı QA gerekçesini Script Writer'a taşır ve 1. turun bağlamını kullanır.
         self.assertIn("250 beygir", calls[1]["qa_geri_bildirimi"])
         self.assertIs(calls[0]["baglam"], calls[1]["baglam"])
@@ -143,9 +159,13 @@ class QaFactFailTests(unittest.TestCase):
 
         def fake_agentic(*args, **kwargs):
             hook_flags.append(bool(kwargs.get("baglam", {}).get("hook_yenile")))
-            return _agentic_ret(self._wav)
+            return _agentic_ret(self._wav if len(hook_flags) == 1 else self._new_wav,
+                                text="eski metin" if len(hook_flags) == 1 else "yenilenmiş metin")
 
         self._wav = _make_wav()
+        self._new_wav = _make_wav()
+        self.addCleanup(lambda: os.path.exists(self._wav) and os.remove(self._wav))
+        self.addCleanup(lambda: os.path.exists(self._new_wav) and os.remove(self._new_wav))
         result, calls, _ = self._run([qa_fail, qa_ok], agentic_side=fake_agentic)
         self.assertTrue(result[14])
         self.assertEqual(hook_flags, [False, True], "gerçeklik hatasında Hook da QA geri bildirimiyle yenilenir")

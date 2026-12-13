@@ -1249,7 +1249,16 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
     # QA'nın denetlediği Threads metni, kullanıcıya teslim edilecek 500-char
     # canonical sürümle aynı olmalı.
     threads_state = _threads_state_normalize(threads_state)
-    content = girdi_birlestir(durumu_metne_donustur('VIDEO', video_state), durumu_metne_donustur('FACT LOCK', fact_state), durumu_metne_donustur('EDITORIAL', editorial_state), durumu_metne_donustur('REELS', reels_state), durumu_metne_donustur('DUO PLAN', duo_plan or {}), durumu_metne_donustur('DUO SCRIPT', duo_script or {}), durumu_metne_donustur('CAPTION', caption_state), durumu_metne_donustur('THREADS', threads_state), kullanici_notu_icerik(kullanici_notu), f'VIDEO SÜRESİ: {sure_saniye}', f'SEÇİLEN İÇERİK TÜRÜ: {ton or "dengeli"}', vergi_kilidi_talimati(fact_state), gozlem_ayrim_bloku(video_state, fact_state), anlati_ekseni_talimati(video_state, fact_state, mod=_beklenen_gercek_mod(duo_plan, duo_script)))
+    qa_script = duo_script or {}
+    if isinstance(qa_script, dict) and isinstance(qa_script.get("selection"), dict):
+        selection = qa_script["selection"]
+        # Candidate diagnostics and decisions may contain rejected scripts. QA
+        # receives only the actual spoken turns and minimal selection metadata.
+        qa_script = {k: qa_script[k] for k in ("status", "segments", "contract") if k in qa_script}
+        qa_script["selection"] = {k: selection[k] for k in ("status", "winner_id") if k in selection}
+        if selection.get("status") == "fallback_selected":
+            qa_script["selection"]["quality_warning"] = "Kalite eşiği geçilmedi; bağımsız kurtarma seçildi."
+    content = girdi_birlestir(durumu_metne_donustur('VIDEO', video_state), durumu_metne_donustur('FACT LOCK', fact_state), durumu_metne_donustur('EDITORIAL', editorial_state), durumu_metne_donustur('REELS', reels_state), durumu_metne_donustur('DUO PLAN', duo_plan or {}), durumu_metne_donustur('DUO SCRIPT', qa_script), durumu_metne_donustur('CAPTION', caption_state), durumu_metne_donustur('THREADS', threads_state), kullanici_notu_icerik(kullanici_notu), f'VIDEO SÜRESİ: {sure_saniye}', f'SEÇİLEN İÇERİK TÜRÜ: {ton or "dengeli"}', vergi_kilidi_talimati(fact_state), gozlem_ayrim_bloku(video_state, fact_state), anlati_ekseni_talimati(video_state, fact_state, mod=_beklenen_gercek_mod(duo_plan, duo_script)))
     try:
         with _istek_profili(router, "uzun_metin"):
             result, model = _run_timed(
@@ -1388,7 +1397,7 @@ def _threads_future_sonucu(future, router, video_state, fact_state, editorial_st
         return _threads_calistir(router, video_state, fact_state, editorial_state, log, ton, kullanici_notu=kullanici_notu)
 
 
-def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reels_state, caption_state, threads_state, duo_plan, duo_script, sure_saniye, ton, legacy_voice, log, voice_initial_instruction='', production_notes='', ses_modu_notlari=None, editorial_hazirlayici=None):
+def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reels_state, caption_state, threads_state, duo_plan, duo_script, sure_saniye, ton, legacy_voice, log, voice_initial_instruction='', production_notes='', ses_modu_notlari=None, editorial_hazirlayici=None, dual_format_selection=False):
     """Agentic üretim + caption/threads + final QA.
 
     En fazla bir olağan yenileme ve yalnız sosyal hata kaldıysa bir ek sosyal
@@ -1440,7 +1449,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
     threads_future = _arka_planda(_threads_calistir, router, video_state, fact_state, editorial_ilk, log, ton, kullanici_notu=kullanici_notu)
 
     # QA yenilemesinde Detective/Hook çıktıları yeniden kullanılır.
-    baglam = {}
+    baglam = {"dual_format_selection": True} if dual_format_selection else {}
 
     # Agentic Üretim Başlatılıyor
     reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, metadata_state = agentic_icerik_uretimi(
@@ -1483,7 +1492,14 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             break
 
         critic_state = duo_script.get("critic") if isinstance(duo_script, dict) else None
-        if not _critic_kayitli_onay_gecerli_mi(critic_state, mod=expected_mode):
+        from core.candidate_selection import fallback_authorized
+        fallback_valid = fallback_authorized(duo_script)
+        selection_state = (duo_script.get("selection") or {}) if isinstance(duo_script, dict) else {}
+        if isinstance(selection_state, dict) and selection_state.get("status") == "fallback_selected":
+            gate_valid = fallback_valid
+        else:
+            gate_valid = _critic_kayitli_onay_gecerli_mi(critic_state, mod=expected_mode)
+        if not gate_valid:
             critic_status = str(critic_state.get("status") or "missing") if isinstance(critic_state, dict) else "missing"
             critic_reason = str(critic_state.get("reason") or critic_status) if isinstance(critic_state, dict) else "missing"
             if critic_status == "approved":
@@ -1512,6 +1528,9 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
         if not isinstance(qa_state, dict):
             qa_state = _object_state_or_empty(qa_state)
         qa_state = dict(qa_state)
+        if fallback_valid:
+            qa_state["narration_quality_status"] = "fallback_selected"
+            qa_state["quality_warning"] = "Normal Critic kalite eşiği geçilmedi; bağımsız kurtarma ile güvenli fallback seçildi."
         if qa_state.get("qa_unavailable"):
             qa_state["overall"] = "FAIL"
             log(
@@ -1584,6 +1603,12 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
         log(f"⚠️ QA başarısız bulundu ({', '.join(supported_targets)}). İlgili agentic katmanlar QA geri bildirimiyle yeniden üretiliyor...")
 
         if voice_needed:
+            fact_rejected = (any(k in failing_checks for k in QA_FACT_CHECKS)
+                             or any(QA_TARGET_ALIASES.get(t) == "FACT" for t in targets_ham))
+            if fact_rejected:
+                rejected_text = " ".join(str(reels_state.get("seslendirme_metni") or "").casefold().split())
+                if rejected_text:
+                    baglam.setdefault("qa_fact_rejected_texts", set()).add(rejected_text)
             onceki = (reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, model_caption)
             baglam["hook_yenile"] = cover_needed or hook_sorunu
             try:
@@ -1593,7 +1618,15 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                     production_notes=kullanici_notu,
                 )
                 yeni_critic = duo_script.get("critic") if isinstance(duo_script, dict) else None
-                yeni_critic_onayli = _critic_kayitli_onay_gecerli_mi(yeni_critic, mod=expected_mode)
+                yeni_mod = _beklenen_gercek_mod(duo_plan, duo_script)
+                yeni_critic_onayli = (_critic_kayitli_onay_gecerli_mi(yeni_critic, mod=yeni_mod)
+                                      or fallback_authorized(duo_script))
+                new_text = " ".join(str(reels_state.get("seslendirme_metni") or "").casefold().split())
+                if fact_rejected and (not ses_basarili or new_text in baglam.get("qa_fact_rejected_texts", set())):
+                    log("❌ Olgusal QA reddi sonrası güvenli yeni ses üretilemedi; eski aday geri yüklenmiyor.")
+                    reels_state, model_reels, duo_plan, duo_script = {}, "hata", {}, {}
+                    ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi = False, None, "", ""
+                    break
                 if not ses_basarili and onceki[4] and yeni_critic_onayli:
                     # Critic'i geçen aday yalnız TTS aşamasında düştüyse önceki üretim korunur.
                     log("⚠️ QA yenilemesi geçerli TTS üretemedi; önceki agentic çıktı korunuyor.")
@@ -1606,6 +1639,11 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                     model_caption = "agentic"
                     caption_state, model_caption = _caption_eksikse_tamamla(router, caption_state, model_caption, reels_state, fact_state, editorial_state, video_state, log, ton, kullanici_notu=kullanici_notu)
             except Exception as exc:
+                if fact_rejected:
+                    log(f"❌ Olgusal QA reddi sonrası yenileme başarısız ({type(exc).__name__}); eski aday kullanılmıyor.")
+                    reels_state, model_reels, duo_plan, duo_script = {}, "hata", {}, {}
+                    ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi = False, None, "", ""
+                    break
                 # QA yenilemesi API yoğunluğunda düşerse elde kalan geçerli
                 # üretim çöpe atılmaz; önceki sürüm korunur.
                 log(f"⚠️ QA yenilemesi üretilemedi; önceki agentic çıktı korunuyor: {type(exc).__name__}: {str(exc)[:160]}")
@@ -1713,14 +1751,21 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     log_ekle(f"🧭 Anlatı ekseni: {_eksen['eksen']} ({_eksen['eksen_etiketi']}) — {_eksen['gerekce']}")
     _ilerleme(ilerlemeyi_guncelle, 3); log_ekle('🧠 Hikâye seçiliyor (Editorial Brain)...')
     editorial_state, _ = _editorial_calistir(router, video_state, fact_state, kullanici_notu, log_ekle, icerik_tonu)
-    mod_future = _anlatim_modu_arka_planda(router, video_state, fact_state, editorial_state, sure_saniye, icerik_tonu, kullanici_notu, log_ekle)
-    _ilerleme(ilerlemeyi_guncelle, 4); log_ekle('🎙️ Agentic Viral Üretim Döngüsü Başlatılıyor (4 Ajan)...')
+    # Video için mod tahmini yapılmaz; Writer adayları iki formatta üretilir.
+    _ilerleme(ilerlemeyi_guncelle, 4); log_ekle('🎙️ DUO ve SOLO adayları hazırlanıyor...')
     legacy_voice = secilen_ses_ingilizce if isinstance(secilen_ses_ingilizce, str) and secilen_ses_ingilizce.strip() else 'Autonoe'
     reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, qa_pass = _qa_regeneration_loop(
         router, video_state, fact_state, editorial_state, {}, {}, {}, {}, {}, sure_saniye, icerik_tonu, legacy_voice, log_ekle, production_notes=kullanici_notu,
-        editorial_hazirlayici=mod_future.result,
+        dual_format_selection=True,
     )
-    editorial_state = mod_future.result()
+    if isinstance(duo_script, dict) and isinstance(duo_script.get("selection"), dict):
+        secim = duo_script["selection"]
+        editorial_state = dict(_object_state_or_empty(editorial_state))
+        editorial_state["anlatim_modu_karari"] = {
+            "mode": (duo_plan or {}).get("mode"), "source": "candidate_selection",
+            "reason": (secim.get("decision") or {}).get("reason", ""),
+            "status": secim.get("status"),
+        }
     if qa_pass:
         try:
             reels_state = _kapak_basligini_sec_ve_uygula(router, reels_state, video_state, fact_state, editorial_state, icerik_tonu, kullanici_notu, log_ekle)
