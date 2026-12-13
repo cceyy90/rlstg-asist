@@ -36,15 +36,19 @@ def _fact_lock_contradiction(script, fact):
     segments = list(script.get('segments') or []) if isinstance(script, dict) else []
     if isinstance(script, dict):
         segments.append({'text': script.get('yorum_tetikleyici_soru')})
+    spoken = {}
     for segment in segments:
         if not isinstance(segment, dict):
             continue
         # Keep question marks: a question is not an assertion.
         for sentence in re.findall(r'[^.!?]+[.!?]?', str(segment.get('text') or '')):
             pair = assertion(sentence)
-            if pair and len(locked.get(pair[0], set())) == 1 and pair[1] not in locked[pair[0]]:
-                return True
-    return False
+            if pair:
+                spoken.setdefault(pair[0], set()).add(pair[1])
+    # Both states in the script may describe different times. Without temporal
+    # information, do not convert that ambiguity into a deterministic veto.
+    return any(len(states) == 1 and len(locked.get(subject, set())) == 1
+               and states != locked[subject] for subject, states in spoken.items())
 
 
 def _spoken_key(script):

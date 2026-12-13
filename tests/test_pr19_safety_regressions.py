@@ -235,3 +235,15 @@ def test_selector_ignores_reversed_cross_format_raw_scores(single, multiple):
     group[0]['critic']['score'] = 10
     group[1]['critic']['score'] = 9
     assert _select([lone, *group]) == first
+
+
+def test_fact_veto_does_not_assume_same_time_for_both_explicit_states():
+    fact = {'facts': [{'status': 'OBSERVED', 'fact': 'Kapı kapalı.'}]}
+    script = {'segments': [{'text': 'Kapı açık. Bir süre sonra. Kapı kapalı.'}]}
+    assert not selection._fact_lock_contradiction(script, fact)
+
+
+def test_fact_veto_matching_question_does_not_neutralize_opposite_assertion():
+    fact = {'facts': [{'status': 'OBSERVED', 'fact': 'Kapı kapalı.'}]}
+    script = {'segments': [{'text': 'Kapı açık. Kapı kapalı mı?'}]}
+    assert selection._fact_lock_contradiction(script, fact)
