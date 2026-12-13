@@ -1191,7 +1191,12 @@ class SmartRouter:
                     )
                 ),
             )
-            legacy_prompt = self._tts_performans_promptu_olustur(temiz or metin, ses_adi, teslimat)
+            # SOLO tek-Part yolunda segment başına teslimat notları modele giden
+            # tek Part'a girmiyor. Modern istek başarısız olup legacy fallback'a
+            # düşüldüğünde aynı notların ikinci kez gönderilmesini engelliyoruz;
+            # genel anlatım karakteri performans promptu'nun kendisinde korunur.
+            legacy_teslimat = "" if single_part else teslimat
+            legacy_prompt = self._tts_performans_promptu_olustur(temiz or metin, ses_adi, legacy_teslimat)
             if segments is None:
                 # Dış/legacy callers without structured turns retain the original
                 # transcript + prompt path. Internal pipeline passes segments.

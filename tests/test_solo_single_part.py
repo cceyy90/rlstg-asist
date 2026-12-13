@@ -15,6 +15,7 @@ os.environ.setdefault("GEMINI_API_KEY", "test-only")
 from core.agentic import _duo_ses_veya_legacy_uret
 from core.config import SES_LEGACY_MODELLERI, SES_MODELLERI
 from core.router import SmartRouter
+from core.tts_delivery import teslimat_blogu
 
 
 def _audio_response(data=b"pcm"):
@@ -205,6 +206,74 @@ class SoloSinglePartTests(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertEqual(len(captured["contents"][0].parts), 2)
+
+    def _fallback_router(self, captured):
+        router = SmartRouter.__new__(SmartRouter)
+
+        def fake_request(models, contents, config, log):
+            captured.append((models, contents))
+            if models == SES_MODELLERI:
+                raise RuntimeError("modern TTS unavailable")
+            return _audio_response(), "test-fallback"
+
+        router._make_request = fake_request
+        router._tts_kaydet = lambda audio, path, speed, log: True
+        router.istek_profili = lambda *a, **k: _noop()
+        return router
+
+    def test_legacy_fallback_drops_segment_style_notes_for_single_part(self):
+        captured = []
+        router = self._fallback_router(captured)
+        segments = [
+            {"speaker": "female", "text": "Bir.", "tts_tag": "[duraksayarak]"},
+            {"speaker": "female", "text": "İki.", "tts_tag": "[tepki]"},
+            {"speaker": "female", "text": "Üç.", "tts_tag": "[gülerek]"},
+        ]
+
+        ok, _info = router.ses_uret(
+            "Bir İki Üç",
+            "Autonoe",
+            "/tmp/not-written.wav",
+            lambda *_: None,
+            teslimat=teslimat_blogu(segments),
+            segments=segments,
+            single_part=True,
+        )
+
+        self.assertTrue(ok)
+        self.assertEqual(len(captured), 2)
+        fallback_models, fallback_prompt = captured[1]
+        self.assertEqual(fallback_models, SES_LEGACY_MODELLERI)
+        self.assertIsInstance(fallback_prompt, str)
+        for note in ("[duraksayarak]", "[tepki]", "[gülerek]", "# LINE DELIVERY"):
+            self.assertNotIn(note, fallback_prompt)
+        # Genel SOLO anlatım karakteri ve transkript korunuyor.
+        self.assertIn("Natural human delivery", fallback_prompt)
+        self.assertIn("#### TRANSCRIPT", fallback_prompt)
+        self.assertIn("Bir", fallback_prompt)
+
+    def test_legacy_fallback_keeps_segment_style_notes_without_single_part(self):
+        captured = []
+        router = self._fallback_router(captured)
+        segments = [
+            {"speaker": "female", "text": "Bir.", "tts_tag": "[duraksayarak]"},
+            {"speaker": "female", "text": "İki.", "tts_tag": "[tepki]"},
+        ]
+
+        ok, _info = router.ses_uret(
+            "Bir İki",
+            "Autonoe",
+            "/tmp/not-written.wav",
+            lambda *_: None,
+            teslimat="[duraksayarak]",
+            segments=segments,
+        )
+
+        self.assertTrue(ok)
+        fallback_models, fallback_prompt = captured[1]
+        self.assertEqual(fallback_models, SES_LEGACY_MODELLERI)
+        self.assertIn("# LINE DELIVERY", fallback_prompt)
+        self.assertIn("[duraksayarak]", fallback_prompt)
 
     def test_solo_production_path_requests_single_part(self):
         captured = {}
