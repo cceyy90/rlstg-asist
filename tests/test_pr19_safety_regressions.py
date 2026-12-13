@@ -224,3 +224,14 @@ def test_non_fact_technical_tts_failure_keeps_existing_retry_behavior():
     assert result[14] is True
     assert result[0]['seslendirme_metni'] == 'OLD'
     assert qa_mock.call_count == 2
+
+
+@pytest.mark.parametrize('single,multiple', [('DUO', 'SOLO'), ('SOLO', 'DUO')])
+def test_selector_ignores_reversed_cross_format_raw_scores(single, multiple):
+    lone = _candidate(single, 1, 10)
+    group = [_candidate(multiple, 2, 7), _candidate(multiple, 3, 8)]
+    first = _select([lone, *group])
+    lone['critic']['score'] = 7
+    group[0]['critic']['score'] = 10
+    group[1]['critic']['score'] = 9
+    assert _select([lone, *group]) == first
