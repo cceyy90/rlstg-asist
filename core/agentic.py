@@ -868,6 +868,9 @@ def _duo_ses_veya_legacy_uret(router, duo_script, legacy_text, legacy_voice, log
             metin, effective_legacy_voice, output_path, log,
             hiz_carpani=SES_HIZ_CARPANI, teslimat=teslimat,
             segments=(duo_script or {}).get("segments") or [],
+            # SOLO: aynı konuşmacıya ait segmentler tek, kesintisiz bir Part'ta birleşir.
+            # DUO yolu yukarıda duo_ses_uret ile ayrıldığı için buraya ulaşmaz.
+            single_part=True,
         ),
     )
     return ok, info, mode
