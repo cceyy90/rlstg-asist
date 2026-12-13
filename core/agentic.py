@@ -2473,7 +2473,20 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             log('❌ Script Writer geçerli senaryo üretemedi.')
             break
 
-        from core.candidate_selection import fallback_authorized
+        from core.candidate_selection import fallback_authorized, _fact_lock_contradiction
+        if _fact_lock_contradiction(script_state, fact_state):
+            duo_script["status"] = "quality_failed"
+            duo_script["quality_failure"] = {"reason": "fact_lock_contradiction", "target": "VOICEOVER_FAIL"}
+            son_duo_script = duo_script
+            log("❌ Fact Lock ile kesin çelişki: TTS başlatılmıyor.")
+            break
+        rejected_texts = baglam.get("qa_fact_rejected_texts") or set()
+        if " ".join(full_text.casefold().split()) in rejected_texts:
+            duo_script["status"] = "quality_failed"
+            duo_script["quality_failure"] = {"reason": "qa_fact_rejected_script", "target": "VOICEOVER_FAIL"}
+            son_duo_script = duo_script
+            log("❌ Olgusal QA reddi alan metin yeniden TTS'e gönderilmiyor.")
+            break
         fallback_valid = fallback_authorized(duo_script) if secim is not None else False
         if fallback_valid:
             log("⚠️ Bağımsız kurtarma: kalite eşiği geçilmedi; güvenli fallback TTS'e uyarıyla gönderiliyor.")

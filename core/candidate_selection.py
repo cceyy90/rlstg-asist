@@ -16,6 +16,42 @@ DUO_DIMENSIONS = ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "pa
 SOLO_DIMENSIONS = ("hook", "visual_match", "curiosity", "clarity", "fluency", "payoff", "fact_fidelity")
 
 
+def _fact_lock_contradiction(script, fact):
+    """Veto only explicit, unqualified standalone opposite-state assertions.
+
+    This deliberately does not infer paraphrases, tense, questions or context.
+    Conflicting source assertions are ignored rather than arbitrarily choosing one.
+    """
+    pattern = re.compile(r"^([\wçğıöşü]+)\s+(açık|kapalı)(?:dır|dir|dur|dür)?[.!]?$", re.IGNORECASE)
+    def assertion(text):
+        match = pattern.fullmatch(str(text or '').strip())
+        return (match.group(1).casefold(), match.group(2).casefold()) if match else None
+    locked = {}
+    for item in (fact.get('facts') or []) if isinstance(fact, dict) else []:
+        if not isinstance(item, dict) or str(item.get('status', '')).upper() not in {'OBSERVED', 'VERIFIED'}:
+            continue
+        pair = assertion(item.get('fact'))
+        if pair:
+            locked.setdefault(pair[0], set()).add(pair[1])
+    segments = list(script.get('segments') or []) if isinstance(script, dict) else []
+    if isinstance(script, dict):
+        segments.append({'text': script.get('yorum_tetikleyici_soru')})
+    for segment in segments:
+        if not isinstance(segment, dict):
+            continue
+        # Keep question marks: a question is not an assertion.
+        for sentence in re.findall(r'[^.!?]+[.!?]?', str(segment.get('text') or '')):
+            pair = assertion(sentence)
+            if pair and len(locked.get(pair[0], set())) == 1 and pair[1] not in locked[pair[0]]:
+                return True
+    return False
+
+
+def _spoken_key(script):
+    from core.agentic import _senaryo_metni
+    return ' '.join(_senaryo_metni(script or {}).casefold().split())
+
+
 def _critic_schema(names):
     dimension = {
         "type": "object", "properties": {
@@ -106,7 +142,7 @@ def _quality_only_candidate(candidate):
 
 def _rejection_category(candidate):
     reason = candidate.get("rejection_reason")
-    if reason == "unsafe":
+    if reason in ("unsafe", "fact_lock_contradiction"):
         return "safety_or_fact_veto"
     if reason == "quality_rejected":
         return "quality_unadjudicated"
@@ -305,21 +341,27 @@ def _selector(router, finalists, video, fact, log, metrics, qa_feedback=""):
             return {**result, "model": model, "source": "ai"}
         except Exception as exc:
             log(f"⚠️ Son seçici doğrulanamadı ({type(exc).__name__}); {'tekrar deneniyor' if not attempt else 'deterministik yedek kullanılıyor'}.")
-    # Compare common gate outcomes, not raw DUO versus SOLO scores. Within
-    # each format use the critic's own score to produce an ordinal percentile.
-    # Remaining ties use a stable, format-neutral digest. This is a fallback,
-    # not a claim that the winner is objectively the best script.
-    def common_passes(c):
-        dims = c["critic"]["dimensions"]
-        return sum(dims[n]["score"] >= 6 for n in ("hook", "visual_match", "payoff", "fact_fidelity"))
+    # A shared text-only repetition measure is independent of format, number
+    # of finalists and uncalibrated format-specific Critic scores.
     def order_key(c):
-        same_format = [x for x in finalists if x["format"] == c["format"]]
-        scores = [x["critic"]["score"] for x in same_format]
-        ordinal = sum(score < c["critic"]["score"] for score in scores) / max(1, len(scores) - 1)
-        digest = hashlib.sha256(json.dumps(c["script"], sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-        return (-common_passes(c), -ordinal, digest)
-    winner = min(finalists, key=order_key)
-    return {"winner_id": winner["id"], "reason": "Son seçici kullanılamadı; ortak kapılar ve format içi sıralamayla deterministik yedek.",
+        text = _spoken_key(c['script'])
+        sentences = [s.strip() for s in re.split(r'[.!?]+', text) if s.strip()]
+        repetitions = len(sentences) - len(set(sentences))
+        digest = hashlib.sha256(json.dumps(c['script'], sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+        return (repetitions, digest)
+    # Pick one best text per format first. On equal shared quality, choose the
+    # format using the video/fact context rather than running a hash lottery for
+    # every finalist (which would favor the group with more entries).
+    by_format = {}
+    for candidate in finalists:
+        by_format.setdefault(candidate["format"], []).append(candidate)
+    representatives = {fmt: min(group, key=order_key) for fmt, group in by_format.items()}
+    best_repetitions = min(order_key(c)[0] for c in representatives.values())
+    tied_formats = sorted(fmt for fmt, c in representatives.items() if order_key(c)[0] == best_repetitions)
+    context = json.dumps([video, fact], sort_keys=True, ensure_ascii=False, default=str)
+    tie_index = int(hashlib.sha256(context.encode("utf-8")).hexdigest(), 16) % len(tied_formats)
+    winner = representatives[tied_formats[tie_index]]
+    return {"winner_id": winner["id"], "reason": "Son seçici kullanılamadı; ortak tekrar ölçümü ve kararlı eşitlik bozmayla deterministik yedek.",
             "weakness": "Karşılaştırmalı AI değerlendirmesi alınamadı.", "source": "deterministic_fallback",
             "other_candidates": [{"id": c["id"], "reason": "Kararlı yedek sıralamada seçilmedi."}
                                  for c in finalists if c["id"] != winner["id"]]}
@@ -367,9 +409,15 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
             # script text or individual candidate revisions are passed to the writer.
             reasons = []
             if round_number == 2:
+                rhythm_failures = [c.get("rhythm_check") or {} for c in previous
+                                   if c.get("rejection_reason") == "rhythm_gate_failed"]
+                if rhythm_failures:
+                    def signature(r):
+                        return (r.get("reason"), r.get("turn_count"), round(float(r.get("single_sentence_ratio") or 0), 2))
+                    last = rhythm_failures[-1]
+                    repeats = sum(signature(r) == signature(last) for r in rhythm_failures[:-1])
+                    reasons.append(a._duo_ritim_geri_bildirimi(last, hedef_kelime=target, tekrar_sayisi=repeats))
                 for c in previous:
-                    if c.get("rejection_reason") == "rhythm_gate_failed":
-                        reasons.append("Doğal düşünce blokları ve mekanik olmayan ritim kur.")
                     crit = c.get("critic") or {}
                     classification = (c.get("round_one_assessment") or {}).get("classification")
                     if classification == "writer_quality":
@@ -429,6 +477,9 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                 if critic is None:
                     continue
                 c["critic"] = critic
+                if _fact_lock_contradiction(script, fact):
+                    c.update(approved=False, rejection_reason="fact_lock_contradiction")
+                    continue
                 c["approved"] = critic["approved"]
                 c["rejection_reason"] = "" if c["approved"] else (
                     "unsafe" if critic["safety"] == "UNSAFE" else
@@ -460,8 +511,17 @@ def select_remaining(router, previous, video, fact, log, qa_feedback):
     No new Writer candidates are created: the two rounds are a per-video budget,
     not a per-QA-pass budget. Final QA must assess the replacement independently.
     """
-    old_id = (previous.get("selected") or {}).get("id")
-    finalists = [c for c in previous.get("candidates", []) if c.get("approved") and c.get("id") != old_id]
+    old = previous.get("selected") or {}
+    old_id = old.get("id")
+    rejected_ids = set(previous.get("qa_rejected_ids") or []) | ({old_id} if old_id else set())
+    rejected_hashes = set(previous.get("qa_rejected_hashes") or [])
+    def text_hash(script):
+        return hashlib.sha256(_spoken_key(script).encode("utf-8")).hexdigest()
+    if _spoken_key(old.get("script")):
+        rejected_hashes.add(text_hash(old.get("script")))
+    previous = {**previous, "qa_rejected_ids": sorted(rejected_ids), "qa_rejected_hashes": sorted(rejected_hashes)}
+    finalists = [c for c in previous.get("candidates", []) if c.get("approved")
+                 and c.get("id") not in rejected_ids and text_hash(c.get("script")) not in rejected_hashes]
     metrics = dict(previous.get("metrics") or {})
     if not finalists:
         return {**previous, "status": "qa_rejected_no_alternative", "selected": None,
