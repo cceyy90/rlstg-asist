@@ -452,6 +452,8 @@ def kullanici_notu_arastirmasi(kullanici_notu: str, log_ekle) -> str:
     for i, s in enumerate(sonuclar, 1):
         satirlar.append(f"  [{i}] {s.get('baslik', '')}")
         satirlar.append(f"      {s.get('icerik', '')}")
+        if s.get("kaynak"):
+            satirlar.append(f"      Kaynak: {s['kaynak']}")
     if callable(log_ekle):
         log_ekle(f"🔍 Kullanıcı notu kimliği için ek araştırma eklendi: '{sorgu[:60]}' → {len(sonuclar)} sonuç")
     return "\n".join(satirlar)
@@ -492,6 +494,8 @@ def otv_ek_arastirma(video_state: Dict[str, Any], log_ekle) -> str:
         for i, s in enumerate(sonuclar, 1):
             satirlar.append(f"  [{i}] {s['baslik']}")
             satirlar.append(f"      {s['icerik']}")
+            if s.get("kaynak"):
+                satirlar.append(f"      Kaynak: {s['kaynak']}")
         bloklar.append("\n".join(satirlar))
     if bloklar and callable(log_ekle):
         log_ekle(f"🔒 ÖTV kilidi için ek teknik/vergi araması: {len(bloklar)} sorgu.")
@@ -561,6 +565,8 @@ def web_arastirma_yap(video_state: Dict[str, Any], log_ekle) -> str:
             for i, s in enumerate(sonuclar, 1):
                 satirlar.append(f"  [{i}] {s['baslik']}")
                 satirlar.append(f"      {s['icerik']}")
+                if s.get("kaynak"):
+                    satirlar.append(f"      Kaynak: {s['kaynak']}")
             bloklar.append("\n".join(satirlar))
 
     if not bloklar:

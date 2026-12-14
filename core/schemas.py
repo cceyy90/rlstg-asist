@@ -19,9 +19,25 @@ FACT_LOCK_SCHEMA = {
                 "properties": {
                     "fact": {"type": "string"},
                     "status": {"type": "string", "description": "OBSERVED / VERIFIED / INFERENCE / UNKNOWN / CONTRADICTED"},
-                    "source": {"type": "string"},
-                    "source_type": {"type": "string", "description": "official / manufacturer / industry / news / forum / other"},
-                    "confidence": {"type": "string"}
+                    "source": {"type": "string", "description": "Kaynak adı/başlığı. VERIFIED ve CONTRADICTED için kaynak kanıtı zorunludur; kaynağı yoksa iddia VERIFIED olamaz."},
+                    "source_url": {"type": "string", "description": "Varsa kaynak URL'si."},
+                    "source_type": {"type": "string", "description": "official / manufacturer / industry / news / forum / video / other"},
+                    "confidence": {"type": "string"},
+                    "evidence": {
+                        "type": "array",
+                        "description": "İddiayı destekleyen/çürüten kaynak kanıtları. Çelişkide iki tarafın kaynağını ayrı ayrı yaz; tek doğruya sessizce indirgeme.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": {"type": "string"},
+                                "url": {"type": "string"},
+                                "source_type": {"type": "string"},
+                                "note": {"type": "string"},
+                                "supports": {"type": "string", "description": "supports / contradicts / unclear"},
+                            },
+                            "required": ["source"],
+                        },
+                    },
                 },
                 "required": ["fact", "status"]
             }

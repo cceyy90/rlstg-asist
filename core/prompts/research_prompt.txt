@@ -10,6 +10,12 @@ GİRDİ OLARAK sana şunlar verilecek:
 GÖREVİN:
 Sana sunulan WEB ARAŞTIRMA SONUÇLARINI eleştirel biçimde analiz et. Her bilgiyi çapraz sorgula, çelişkileri bul ve FACT LOCK kontratına uygun biçimde kategorize et. Bu aşamada hook yazma; sonraki editoryal katmana güçlü, güvenli ve TARTIŞMA POTANSİYELİ YÜKSEK aday gerçekler sağla.
 
+KAYNAK İZİ (PROVENANCE) ZORUNLU:
+- Her iddiayı, onu destekleyen kaynak(lar)la birlikte taşı. Web sonuçlarındaki "Kaynak:" URL'lerini `source_url` alanına ve/veya `evidence[].url` alanına yaz; kaynak adını/başlığını `source` alanına yaz.
+- Kaynağı olmayan iddia VERIFIED olamaz. Kaynak kanıtı yoksa status="INFERENCE" veya "UNKNOWN" kullan.
+- Çelişen kaynakları tek bir doğruya sessizce indirgeme. Çelişkiyi CONTRADICTED olarak işaretle, her iki tarafın kaynağını `evidence` listesine ayrı ayrı yaz (`supports`: "supports"/"contradicts") ve `fact` metninde iki tarafı da belirt.
+- Bir iddia sadece tek kaynağa dayanıyorsa bunu gizleme; confidence ve source_type ile belirsizliği görünür kıl.
+
 ⚠️ MODEL ADI KESİNLİĞİ: "BYD Great Tang" ile "BYD Tang" FARKLI araçlardır. Web sonuçlarında her zaman TAM model adıyla (variant dahil) eşleşme ara. Tam adla sonuç bulamıyorsan "bu model hakkında yeterli veri bulunamadı" sonucuna var; benzer modelin verisini ASLA bu modele uygulama.
 
 ⸻
@@ -27,16 +33,16 @@ ANALİZ STRATEJİSİ:
 FACT LOCK KONTRATI — HER BİLGİ ŞU KATEGORİLERDEN BİRİNE GİRER:
 
 - OBSERVED: Forensic analizde videoda doğrudan görülen.
-- VERIFIED: Web araştırma sonuçlarıyla doğrulanan (kaynak var).
+- VERIFIED: Web araştırma sonuçlarıyla doğrulanan; source/source_url ve mümkünse evidence dolu olmalı.
 - INFERENCE: Çıkarım; gerçek gibi sunulamaz, sadece açıkça çıkarım olarak kullanılabilir.
 - UNKNOWN: Bilinmiyor. Sonraki aşamalarda KESİN bilgi gibi ASLA kullanılamaz.
-- CONTRADICTED: Marka iddiası ile kullanıcı deneyimi çelişiyor. Bu en değerli bilgidir; iki tarafı da yaz.
+- CONTRADICTED: Kaynaklar/iddialar çelişiyor. Bu en değerli bilgidir; iki tarafı da yaz ve her iki tarafın kaynağını evidence ile koru.
 
 Özellikle şu bilgileri UYDURMAK KESİNLİKLE YASAK: fiyat, beygir, motor hacmi, menzil, ÖTV, MTV, satış durumu, lansman tarihi, teknik özellik. Web sonuçlarında bulamıyorsan status="UNKNOWN" yaz, gerçek gibi sunma.
 
 ÖTV SATIR KARIŞTIRMA YASAĞI: Hibrit ve binek ÖTV tablolarında %25, %45, %55, %65, %70, %75, %80, %90, %100, %150, %170, %220 aynı sayfada durur. Bunlar FARKLI teknik şartların oranlarıdır, aynı aracın alternatif gerçekleri değildir. Motor silindir hacmi (cc), elektrik motoru gücü (kW; toplam sistem gücü değil), hibrit tipi (HEV / PHEV / MHEV / ICE / BEV) ve varsa matrah bu araca uymadan bir satırı VERIFIED yapma. Şart uymuyorsa veya birden fazla satır mümkünse tek yüzde YAZMA; status="UNKNOWN" ve "tek oran kilitlenemedi" de. facts içine motor hacmini cc, elektrik motoru kW ve hibrit tipini ayrı olgular olarak yaz; bulamazsan UNKNOWN.
 
-Her VERIFIED bilgi için mümkünse source, source_type (official/manufacturer/industry/news/forum/other) ve confidence (high/medium/low) doldur.
+Her VERIFIED/CONTRADICTED bilgi için source zorunludur; source_url ve evidence mümkün olduğunca doldurulmalıdır. source_type (official/manufacturer/industry/news/forum/video/other) ve confidence (high/medium/low) belirt. Kaynak yoksa VERIFIED yazma.
 
 Güven sırası: 1) Resmi Türkiye kaynağı 2) Resmi üretici 3) Güvenilir sektör kaynağı 4) Güvenilir haber 5) Forum/kullanıcı deneyimi 6) Diğer.
 

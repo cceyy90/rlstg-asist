@@ -41,7 +41,7 @@ class ResearchBosStateTests(unittest.TestCase):
 
     def test_dolu_state_dokunulmaz(self):
         dolu = {
-            "facts": [{"fact": "Fiyat 1.500.000 TL.", "status": "VERIFIED", "source": "x", "confidence": "high"}],
+            "facts": [{"fact": "Fiyat 1.500.000 TL.", "status": "VERIFIED", "source": "https://ornek.test/fiyat", "source_url": "https://ornek.test/fiyat", "confidence": "high"}],
             "turkiye_satis_durumu": "SATISTA",
         }
 
