@@ -125,7 +125,8 @@ class QaFactFailTests(unittest.TestCase):
 
     def test_social_only_leftover_gets_extra_round_then_nonblocking(self):
         qa_fail = {"overall": "FAIL", "regeneration_targets": ["CAPTION_FAIL", "THREADS_FAIL"],
-                   "caption_check": "FAIL: 600 karakter altında"}
+                   "caption_check": "FAIL: 600 karakter altında",
+                   "threads_check": "FAIL: 280 karakter altında"}
         with patch("core.pipeline._caption_calistir", return_value=({"reels_aciklamasi": "c2", "reels_hashtagleri": ["#a"]}, "m")) as cap:
             result, calls, logs = self._run([qa_fail, qa_fail, qa_fail])
         qa_state, qa_pass = result[10], result[14]
