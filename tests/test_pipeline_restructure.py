@@ -402,7 +402,8 @@ class QaRegenerationLoopTests(unittest.TestCase):
 
         self.assertTrue(result[14], "SOLO moddaki temelsiz DUO etiketi geçerli TTS render'ını durdurmamalı")
         self.assertEqual(result[11], 1)
-        self.assertEqual(result[10]["overall"], "PASS")
+        self.assertEqual(result[10]["overall"], "FAIL")
+        self.assertEqual(result[10]["social_asset_status"]["caption"]["status"], "QUARANTINE_ASSET")
         self.assertEqual(result[10]["ignored_qa_targets"], ["DUO_SCRIPT_FAIL"])
         self.assertEqual(result[10]["regeneration_targets"], [])
 

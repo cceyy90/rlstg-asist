@@ -411,12 +411,25 @@ def _senkron_varsayilani(result):
     return "TTS üretilmedi; WAV süresi doğrulanamadı"
 
 
+def _social_quarantined(result, asset):
+    qa = result.get("qa_result") if isinstance(result, dict) else None
+    statuses = qa.get("social_asset_status") if isinstance(qa, dict) else None
+    state = statuses.get(asset) if isinstance(statuses, dict) else None
+    return isinstance(state, dict) and state.get("status") == "QUARANTINE_ASSET"
+
+
 def _qa_final_label(result):
     qa = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
     if qa.get("qa_unavailable"):
+        if qa.get("core_qa_from_previous_round") and result.get("qa_pass"):
+            quarantined = [asset for asset in ("caption", "threads") if _social_quarantined(result, asset)]
+            return f"KISMİ (son QA doğrulanamadı; {', '.join(quarantined)} karantinada, gönderilmedi)"
         return f"FAIL (QA doğrulanamadı: {qa.get('qa_error_type') or 'unknown'})"
     if not result.get("qa_pass"):
         return "FAIL"
+    quarantined = [asset for asset in ("caption", "threads") if _social_quarantined(result, asset)]
+    if quarantined:
+        return f"KISMİ (çekirdek devam; {', '.join(quarantined)} karantinada, gönderilmedi)"
     if qa.get("narration_quality_status") == "fallback_selected":
         return "PASS (uyarılı: normal Critic kalite eşiği geçilmedi; güvenli fallback)"
     nonblocking = qa.get("nonblocking_targets") or []
@@ -751,6 +764,7 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
         "delivered": "✅ Gönderildi",
         "failed": "❌ Gönderilemedi",
         "not_available": "— Üretilmedi / yok",
+        "quarantined": "⛔ Karantinada; gönderilmedi",
         "pending": "⏳ Bekliyor",
     }
     for key, label in delivery_labels.items():
@@ -953,9 +967,15 @@ def _ensure_social_outputs(result, warnings):
     """Caption/hashtags/threads boş ise core.social_fallbacks'un Fact Lock tabanlı
     güvenli metinleriyle tamamlar (artifact kontrolü pipeline'da yapılır)."""
     fact_state, editorial, video_state = _social_states(result)
+    caption_quarantined = _social_quarantined(result, "caption")
+    threads_quarantined = _social_quarantined(result, "threads")
     caption = _text(result.get("reels_aciklamasi"))
     hashtags = result.get("reels_hashtagleri") or []
-    if not caption or not hashtags:
+    if caption_quarantined:
+        caption, hashtags = "", []
+        result["reels_aciklamasi"], result["reels_hashtagleri"] = "", []
+        warnings.append("⚠️ Caption doğruluk açısından reddedildi veya doğrulanamadı; karantinada, gönderilmedi.")
+    elif not caption or not hashtags:
         fallback_caption, fallback_hashtags = caption_fallback(fact_state, editorial, video_state)
         if not caption:
             caption = fallback_caption
@@ -966,12 +986,16 @@ def _ensure_social_outputs(result, warnings):
             result["reels_hashtagleri"] = hashtags
             warnings.append("⚠️ Hashtag modeli boş döndü; güvenli varsayılan hashtag seti kullanıldı.")
     original_threads = _text(result.get("threads_aciklamasi"))
-    threads = limit_threads_text(original_threads)
-    if not threads:
-        threads = threads_fallback(fact_state, editorial, video_state)
-        warnings.append("⚠️ Threads modeli boş döndü; Fact Lock tabanlı güvenli sosyal fallback kullanıldı.")
-    if len(original_threads) > 500:
-        warnings.append("⚠️ Threads metni 500 karakter sınırına indirildi.")
+    if threads_quarantined:
+        threads = ""
+        warnings.append("⚠️ Threads doğruluk açısından reddedildi veya doğrulanamadı; karantinada, gönderilmedi.")
+    else:
+        threads = limit_threads_text(original_threads)
+        if not threads:
+            threads = threads_fallback(fact_state, editorial, video_state)
+            warnings.append("⚠️ Threads modeli boş döndü; Fact Lock tabanlı güvenli sosyal fallback kullanıldı.")
+        if len(original_threads) > 500:
+            warnings.append("⚠️ Threads metni 500 karakter sınırına indirildi.")
     result["threads_aciklamasi"] = threads
     return caption, hashtags, threads
 
@@ -1164,9 +1188,9 @@ def process(path):
         _timed_action(log, "Telegram final rapor mesajı", lambda: edit_message(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note)))
         # Yalnızca kapaklı video (açıklamasız); açıklama ve Threads ayrı mesajlar.
         _timed_action(log, "Telegram final video upload", lambda: _send_video_with_fallback(final, "", log, warnings))
-        if caption_mesaji:
+        if caption_mesaji and not _social_quarantined(result, "caption"):
             _timed_action(log, "Telegram açıklama mesajı", lambda: _send_telegram_text(caption_mesaji))
-        if threads:
+        if threads and not _social_quarantined(result, "threads"):
             _timed_action(log, "Telegram Threads mesajı", lambda: send_message(_threads_message(threads)))
     except Exception as exc:
         errors.append(f"{type(exc).__name__}: {str(exc)[:300]}")
@@ -1242,14 +1266,14 @@ def process_text(text):
     delivery_errors = []
 
     caption_message = _text_caption_message(caption, hashtags)
-    if caption_message:
+    if caption_message and not _social_quarantined(result, "caption"):
         _deliver_text_asset(
             "caption", "caption + hashtag",
             lambda: _timed_action(log, "Telegram caption + hashtag", lambda: _send_telegram_text(caption_message)),
             delivery_status, delivery_errors, log,
         )
     else:
-        delivery_status["caption"] = "not_available"
+        delivery_status["caption"] = "quarantined" if _social_quarantined(result, "caption") else "not_available"
 
     title_message = _format_title_options(result.get("kapak_basliklari") or [])
     _deliver_text_asset(
@@ -1259,14 +1283,14 @@ def process_text(text):
     )
 
     thread_message = _threads_message(threads)
-    if thread_message:
+    if thread_message and not _social_quarantined(result, "threads"):
         _deliver_text_asset(
             "threads", "Threads metni",
             lambda: _timed_action(log, "Telegram Threads metni", lambda: _send_telegram_text(thread_message)),
             delivery_status, delivery_errors, log,
         )
     else:
-        delivery_status["threads"] = "not_available"
+        delivery_status["threads"] = "quarantined" if _social_quarantined(result, "threads") else "not_available"
 
     voiceover_message = _text_voiceover_message(result)
     if voiceover_message:
