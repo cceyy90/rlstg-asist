@@ -236,8 +236,130 @@ def _kaynak_var(fact):
     return bool(str(fact.get("source") or "").strip() or str(fact.get("source_url") or "").strip() or fact.get("evidence"))
 
 
-if __name__ == "__main__":
-    unittest.main()
+class TraceableUrlProvenanceTests(unittest.TestCase):
+    def test_verified_source_name_without_url_is_not_verified(self):
+        # İstenen negatif senaryo: kaynak adı var ama izlenebilir URL yok.
+        state = {
+            "facts": [
+                {"fact": "Batarya 87 kWh.", "status": "VERIFIED", "source": "Resmi üretici sitesi", "confidence": "high"},
+            ]
+        }
+        out = _normalize_fact_lock(state, lambda m: None)
+        fact = out["facts"][0]
+        self.assertEqual("INFERENCE", fact["status"])
+        self.assertEqual("missing_traceable_url", fact["provenance_status"])
+        # Kaynak adı metadata olarak korunur; sadece doğrulanmış sayılmaz.
+        self.assertEqual("Resmi üretici sitesi", fact["source"])
+
+    def test_verified_invalid_source_url_placeholder_is_not_verified(self):
+        state = {
+            "facts": [
+                {"fact": "Menzil 500 km.", "status": "VERIFIED", "source": "Resmi site", "source_url": "yok"},
+            ]
+        }
+        out = _normalize_fact_lock(state, lambda m: None)
+        fact = out["facts"][0]
+        self.assertEqual("INFERENCE", fact["status"])
+        self.assertNotIn("source_url", fact)
+
+    def test_verified_with_traceable_source_url_remains_verified(self):
+        state = {
+            "facts": [
+                {"fact": "Menzil 500 km.", "status": "VERIFIED", "source": "Resmi site", "source_url": "https://oem.test/spec", "confidence": "high"},
+            ]
+        }
+        out = _normalize_fact_lock(state, lambda m: None)
+        fact = out["facts"][0]
+        self.assertEqual("VERIFIED", fact["status"])
+        self.assertEqual("https://oem.test/spec", fact["source_url"])
+
+    def test_verified_with_traceable_evidence_url_remains_verified(self):
+        state = {
+            "facts": [
+                {
+                    "fact": "Batarya 87 kWh.",
+                    "status": "VERIFIED",
+                    "source": "Resmi üretici sitesi",
+                    "evidence": [{"source": "Üretici", "url": "https://oem.test/battery", "supports": "supports"}],
+                }
+            ]
+        }
+        out = _normalize_fact_lock(state, lambda m: None)
+        fact = out["facts"][0]
+        self.assertEqual("VERIFIED", fact["status"])
+        self.assertEqual("https://oem.test/battery", fact["evidence"][0]["url"])
+
+    def test_contradicted_without_traceable_url_is_marked_but_not_hidden(self):
+        state = {
+            "facts": [
+                {
+                    "fact": "Marka 500 km diyor; kullanıcılar 380 km diyor.",
+                    "status": "CONTRADICTED",
+                    "source": "Forum ve üretici",
+                    "evidence": [
+                        {"source": "Üretici", "url": "", "supports": "supports"},
+                        {"source": "Forum", "url": "", "supports": "contradicts"},
+                    ],
+                }
+            ]
+        }
+        out = _normalize_fact_lock(state, lambda m: None)
+        fact = out["facts"][0]
+        self.assertEqual("CONTRADICTED", fact["status"])
+        self.assertEqual("missing_traceable_url", fact["provenance_status"])
+        # İki tarafın destek/çürütme ilişkisi korunur.
+        self.assertEqual("supports", fact["evidence"][0]["supports"])
+        self.assertEqual("contradicts", fact["evidence"][1]["supports"])
+
+    def test_contradicted_two_sided_evidence_needs_traceable_url_for_each_side(self):
+        state = {
+            "facts": [
+                {
+                    "fact": "Menzil çelişkili.",
+                    "status": "CONTRADICTED",
+                    "evidence": [
+                        {"source": "Üretici", "url": "https://oem.test/range", "supports": "supports"},
+                        {"source": "Forum", "url": "not-a-url", "supports": "contradicts"},
+                    ],
+                }
+            ]
+        }
+        out = _normalize_fact_lock(state, lambda m: None)
+        fact = out["facts"][0]
+        self.assertEqual("CONTRADICTED", fact["status"])
+        self.assertEqual("missing_traceable_url", fact["provenance_status"])
+        self.assertEqual(2, len(fact["evidence"]))
+
+    def test_contradicted_two_sided_traceable_evidence_preserved(self):
+        state = {
+            "facts": [
+                {
+                    "fact": "Menzil çelişkili.",
+                    "status": "CONTRADICTED",
+                    "evidence": [
+                        {"source": "Üretici", "url": "https://oem.test/range", "supports": "supports"},
+                        {"source": "Forum", "url": "https://forum.test/range", "supports": "contradicts"},
+                    ],
+                }
+            ]
+        }
+        out = _normalize_fact_lock(state, lambda m: None)
+        fact = out["facts"][0]
+        self.assertEqual("CONTRADICTED", fact["status"])
+        self.assertNotIn("provenance_status", fact)
+        self.assertEqual("supports", fact["evidence"][0]["supports"])
+        self.assertEqual("contradicts", fact["evidence"][1]["supports"])
+        self.assertEqual("https://oem.test/range", fact["evidence"][0]["url"])
+        self.assertEqual("https://forum.test/range", fact["evidence"][1]["url"])
+
+    def test_observed_forensic_exception_still_applies_without_url(self):
+        state = {"facts": [{"fact": "Kapı açılıyor.", "status": "OBSERVED", "source": "Forensic video analysis", "source_type": "video"}]}
+        out = _normalize_fact_lock(state, lambda m: None)
+        fact = out["facts"][0]
+        self.assertEqual("OBSERVED", fact["status"])
+        self.assertEqual("Forensic video analysis", fact["source"])
+        self.assertNotIn("provenance_status", fact)
+
 
 class ResearchPromptSchemaTests(unittest.TestCase):
     def test_research_prompt_kaynak_izi_talimatini_icerir(self):
@@ -256,3 +378,7 @@ class ResearchPromptSchemaTests(unittest.TestCase):
         evidence_items = fact_props["evidence"]["items"]["properties"]
         for alan in ("source", "url", "supports", "note"):
             self.assertIn(alan, evidence_items)
+
+
+if __name__ == "__main__":
+    unittest.main()

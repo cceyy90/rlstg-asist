@@ -343,7 +343,14 @@ _BOS_KAYNAK_DEGERLERI = {"", "unknown", "unkown", "bilinmiyor", "bilinmeyen", "b
 
 
 def _kaynak_metni_var_mi(value) -> bool:
-    return str(value or "").strip().casefold() not in _BOS_KAYNAK_DEGERLERI
+    return _text(value).casefold() not in _BOS_KAYNAK_DEGERLERI
+
+
+def _izlenebilir_url_mi(value) -> bool:
+    url = _text(value)
+    if url.casefold() in _BOS_KAYNAK_DEGERLERI:
+        return False
+    return url.startswith(("https://", "http://"))
 
 
 def _fact_evidence_listesi(raw):
@@ -373,13 +380,49 @@ def _fact_provenance_var_mi(fact: dict) -> bool:
     return bool(_fact_evidence_listesi(fact.get("evidence") or fact.get("sources")))
 
 
+def _fact_izlenebilir_url_var_mi(fact: dict) -> bool:
+    if _izlenebilir_url_mi(fact.get("source_url")) or _izlenebilir_url_mi(fact.get("source")):
+        return True
+    for item in _fact_evidence_listesi(fact.get("evidence") or fact.get("sources")):
+        if _izlenebilir_url_mi(item.get("url")) or _izlenebilir_url_mi(item.get("source")):
+            return True
+    return False
+
+
+def _contradicted_kanit_yeterli_mi(fact: dict) -> bool:
+    """CONTRADICTED için izlenebilir kaynak kanıtı gerekir.
+
+    Çelişki iki kaynağa dayanıyorsa iki tarafın URL ve destek/çürütme ilişkisi
+    ayrı ayrı korunmalı; bu durumda iki tarafın da izlenebilir URL'si olmalı.
+    """
+    evidence = _fact_evidence_listesi(fact.get("evidence") or fact.get("sources"))
+    taraflar = [
+        item for item in evidence
+        if str(item.get("supports") or "").strip().lower() in {"supports", "contradicts"}
+    ]
+    if taraflar:
+        yanlar = {str(item.get("supports") or "").strip().lower() for item in taraflar}
+        if "supports" in yanlar and "contradicts" in yanlar:
+            return all(
+                _izlenebilir_url_mi(item.get("url")) or _izlenebilir_url_mi(item.get("source"))
+                for item in taraflar
+            )
+        # Tek taraf etiketli ama karşı taraf etiketsiz olabilir; yine de URL şart.
+        return any(_izlenebilir_url_mi(item.get("url")) or _izlenebilir_url_mi(item.get("source")) for item in taraflar)
+
+    if evidence:
+        return any(_izlenebilir_url_mi(item.get("url")) or _izlenebilir_url_mi(item.get("source")) for item in evidence)
+
+    return _izlenebilir_url_mi(fact.get("source_url")) or _izlenebilir_url_mi(fact.get("source"))
+
+
 def _kaynak_ozetini_yaz(fact: dict, evidence: list) -> None:
     if not evidence:
         return
     ilk = evidence[0]
     if not _kaynak_metni_var_mi(fact.get("source")):
         fact["source"] = ilk.get("source") or ilk.get("url") or ""
-    if not _kaynak_metni_var_mi(fact.get("source_url")) and _kaynak_metni_var_mi(ilk.get("url")):
+    if not _izlenebilir_url_mi(fact.get("source_url")) and _izlenebilir_url_mi(ilk.get("url")):
         fact["source_url"] = _text(ilk.get("url"))
     if not _text(fact.get("source_type")) and ilk.get("source_type"):
         fact["source_type"] = ilk["source_type"]
@@ -429,7 +472,9 @@ def _normalize_fact_lock(fact_state, log=None) -> dict:
             _kaynak_ozetini_yaz(fact, evidence)
 
         source_val = _text(fact.get("source")) if _kaynak_metni_var_mi(fact.get("source")) else ""
-        source_url = _text(fact.get("source_url")) if _kaynak_metni_var_mi(fact.get("source_url")) else ""
+        source_url = _text(fact.get("source_url")) if _izlenebilir_url_mi(fact.get("source_url")) else ""
+        if not source_url and _izlenebilir_url_mi(source_val):
+            source_url = source_val
         if source_val:
             fact["source"] = source_val
         elif source_url:
@@ -446,16 +491,16 @@ def _normalize_fact_lock(fact_state, log=None) -> dict:
             fact["source_type"] = _text(fact.get("source_type")) or "video"
             fact["confidence"] = _text(fact.get("confidence")) or "high"
 
-        if fact["status"] == "VERIFIED" and not _fact_provenance_var_mi(fact):
+        if fact["status"] == "VERIFIED" and not _fact_izlenebilir_url_var_mi(fact):
             fact["status"] = "INFERENCE"
             fact["confidence"] = "low"
-            fact["provenance_status"] = "missing_source"
+            fact["provenance_status"] = "missing_source" if not _fact_provenance_var_mi(fact) else "missing_traceable_url"
             downgraded.append(text[:80])
 
-        if fact["status"] == "CONTRADICTED" and not _fact_provenance_var_mi(fact):
-            # Çelişki statüsünü gizleme; sadece kaynağı eksik işaretle.
+        if fact["status"] == "CONTRADICTED" and not _contradicted_kanit_yeterli_mi(fact):
+            # Çelişki statüsünü gizleme; sadece izlenebilir kaynak eksikliğini işaretle.
             fact["confidence"] = _text(fact.get("confidence")) or "low"
-            fact["provenance_status"] = "missing_source"
+            fact["provenance_status"] = "missing_source" if not _fact_provenance_var_mi(fact) else "missing_traceable_url"
 
         normalized.append(fact)
 
