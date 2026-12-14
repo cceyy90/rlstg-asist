@@ -827,28 +827,175 @@ def _threads_calistir(router, video_state, fact_state, editorial_state, log, ton
     return {"threads_aciklamasi": text_value}, "local-fallback"
 
 
-def _kapak_basligini_sec_ve_uygula(router, reels_state, video_state, fact_state, editorial_state, ton, kullanici_notu, log):
-    """5 kapak adayından 'Reels uzmanı' ajanıyla 1'ini seçer ve 1. sıraya alır.
+def _kapak_aday_anahtari(aday):
+    return tuple(str(aday.get(k) or "").strip() for k in ("ust", "alt", "vurgu"))
 
-    Ajan düşerse/aday yetersizse reels_state aynen döner (üretim bloke olmaz).
-    """
+
+def _kapak_adaylari(reels_state):
+    reels = _object_state_or_empty(reels_state)
+    ham = reels.get("kapak_basliklari")
+    return [dict(x) for x in ham if isinstance(x, dict) and str(x.get("ust") or "").strip()] if isinstance(ham, list) else []
+
+
+def _kapak_secim_uygula(reels_state, basliklar, rapor, index=0):
     reels = dict(_object_state_or_empty(reels_state))
-    basliklar = [dict(x) for x in (reels.get("kapak_basliklari") or []) if isinstance(x, dict)]
-    if len(basliklar) < 2:
+    rapor = dict(rapor)
+    guvenilir = (rapor.get("kaynak") in {"model", "skor", "tek_aday"}
+                 and isinstance(index, int) and 0 <= index < len(basliklar))
+    if guvenilir:
+        basliklar = basliklari_sirala(basliklar, index)
+        secili = basliklar[0]
+        reels["secilen_kapak"] = {k: secili.get(k, "") for k in ("ust", "alt", "vurgu")}
+    else:
+        basliklar = [dict(x) for x in basliklar]
+        for item in basliklar:
+            item.pop("secilen", None)
+        secili = None
+        reels["secilen_kapak"] = None
+        rapor["secilen_index"] = None
+        rapor["reason"] = ("expert_unavailable" if rapor.get("model") == "hata" else
+                            "accuracy_below_threshold" if rapor.get("degerlendirmeler") else "selection_unverified")
+    rapor["status"] = "PENDING" if guvenilir else "UNVERIFIED"
+    reels["kapak_basliklari"] = basliklar
+    reels["kapak_secim"] = rapor
+    families = reels.get("hook_families")
+    ilk = (families[0] or {}).get("ilk_uc_saniye", "") if isinstance(families, list) and families and isinstance(families[0], dict) else ""
+    reels["hook_families"] = [{"kapak_ana": secili.get("ust", "") if secili else "",
+                               "kapak_alt": secili.get("alt", "") if secili else "", "ilk_uc_saniye": ilk}]
+    return reels
+
+
+def _kapak_basligini_sec_ve_uygula(router, reels_state, video_state, fact_state, editorial_state, ton, kullanici_notu, log):
+    """Uzmanın doğruluk eşiğini geçen adayı QA'ya sunar; varsayılanı seçilmiş saymaz."""
+    reels = _object_state_or_empty(reels_state)
+    basliklar = _kapak_adaylari(reels)
+    if not basliklar:
         return reels_state
+    if len(basliklar) == 1:
+        return _kapak_secim_uygula(reels, basliklar, {"kaynak": "tek_aday", "secilen_index": 0,
+                                                       "degerlendirmeler": []})
     index, rapor = kapak_basligini_sec(
         router, basliklar, video_state, fact_state, editorial_state,
         reels.get("seslendirme_metni", ""), log, ton=ton, kullanici_notu=kullanici_notu,
         turkiye_kancasi=reels.get("turkiye_ilgi_kancasi", ""),
     )
-    reels["kapak_basliklari"] = basliklari_sirala(basliklar, index)
-    reels["kapak_secim"] = rapor
-    secili = reels["kapak_basliklari"][0]
-    ilk = ((reels.get("hook_families") or [{}])[0] or {}).get("ilk_uc_saniye", "")
-    reels["hook_families"] = [{"kapak_ana": secili.get("ust", ""), "kapak_alt": secili.get("alt", ""), "ilk_uc_saniye": ilk}]
-    secili_skor = next((d.get("skor") for d in rapor.get("degerlendirmeler", []) if d.get("index") == index), None)
-    log(f"🏆 Seçilen kapak ({rapor.get('kaynak')}): {secili.get('ust', '')} | {secili.get('alt', '')} | skor={secili_skor}")
+    reels = _kapak_secim_uygula(reels, basliklar, rapor, index)
+    if reels.get("secilen_kapak"):
+        secili = reels["secilen_kapak"]
+        secili_skor = next((d.get("skor") for d in rapor.get("degerlendirmeler", []) if d.get("index") == index), None)
+        log(f"🏆 Seçilen kapak ({rapor.get('kaynak')}; QA bekliyor): {secili.get('ust', '')} | {secili.get('alt', '')} | skor={secili_skor}")
+    else:
+        log("⚠️ Kapak uzmanı doğruluk eşiğini geçen aday seçemedi; kapak doğrulanmadı, video devam edebilir.")
     return reels
+
+
+def _kapak_qa_icin_sec(router, reels_state, video_state, fact_state, editorial_state, ton, kullanici_notu, log, baglam):
+    """Aynı aday setinde uzmanı tekrarlama; yeni seti her QA turundan önce seç."""
+    basliklar = _kapak_adaylari(reels_state)
+    if not basliklar:
+        baglam.pop("kapak_qa_secimi", None)
+        reels = dict(_object_state_or_empty(reels_state))
+        reels.pop("secilen_kapak", None)
+        return reels if reels else reels_state
+    anahtar = tuple(sorted(_kapak_aday_anahtari(x) for x in basliklar))
+    cache = baglam.get("kapak_qa_secimi")
+    if isinstance(cache, dict) and cache.get("anahtar") == anahtar:
+        kalan, sirali = list(basliklar), []
+        for key in cache["sira"]:
+            for i, aday in enumerate(kalan):
+                if _kapak_aday_anahtari(aday) == key:
+                    sirali.append(kalan.pop(i))
+                    break
+        sirali.extend(kalan)
+        return _kapak_secim_uygula(reels_state, sirali, cache["rapor"])
+    try:
+        reels = _kapak_basligini_sec_ve_uygula(
+            router, reels_state, video_state, fact_state, editorial_state, ton, kullanici_notu, log,
+        )
+    except Exception as exc:
+        log(f"⚠️ Kapak başlığı seçimi atlandı; kapak doğrulanmadı: {type(exc).__name__}: {str(exc)[:160]}")
+        reels = _kapak_secim_uygula(reels_state, basliklar, {"kaynak": "varsayilan", "model": "hata", "degerlendirmeler": []})
+    rapor = reels.get("kapak_secim") or {}
+    baglam["kapak_qa_secimi"] = {"anahtar": anahtar, "sira": [_kapak_aday_anahtari(x) for x in reels["kapak_basliklari"]],
+                                   "rapor": dict(rapor)}
+    return reels
+
+
+def _kapak_qa_adayi(reels_state):
+    reels = _object_state_or_empty(reels_state)
+    rapor = reels.get("kapak_secim")
+    if isinstance(rapor, dict) and rapor.get("status") == "UNVERIFIED":
+        return None
+    adaylar = _kapak_adaylari(reels)
+    if not adaylar:
+        return None
+    aday = reels.get("secilen_kapak")
+    if (isinstance(aday, dict) and str(aday.get("ust") or "").strip()
+            and any(_kapak_aday_anahtari(aday) == _kapak_aday_anahtari(x) for x in adaylar)):
+        return {k: aday.get(k, "") for k in ("ust", "alt", "vurgu")}
+    for item in adaylar:
+        if item.get("secilen"):
+            return {k: item.get(k, "") for k in ("ust", "alt", "vurgu")}
+    if not isinstance(rapor, dict) and len(adaylar) == 1:
+        return {k: adaylar[0].get(k, "") for k in ("ust", "alt", "vurgu")}
+    return None
+
+
+def _kapak_qa_durumunu_uygula(reels_state, qa_state, reels_guncelle=True):
+    """Kapak başlığı QA kanıtını çekirdekten ayrı tut; kare/render bu kararı doğrulamaz."""
+    reels = _object_state_or_empty(reels_state)
+    qa = dict(_object_state_or_empty(qa_state))
+    rapor = reels.get("kapak_secim")
+    if not _kapak_adaylari(reels):
+        reason, checks = "missing_title", []
+    elif not _kapak_qa_adayi(reels):
+        reason = rapor.get("reason", "selection_unverified") if isinstance(rapor, dict) else "selection_unverified"
+        checks = []
+    elif qa.get("qa_unavailable"):
+        reason, checks = "qa_unavailable", []
+    else:
+        failed = [c for c in sorted(QA_WARN_ONLY_CHECKS) if _kapak_kontrol_durumu(qa.get(c)) == "FAIL"]
+        missing = [c for c in sorted(QA_WARN_ONLY_CHECKS) if _kapak_kontrol_durumu(qa.get(c)) in QA_DOGRULANAMAYAN_DURUMLAR]
+        fact_cover = [c for c in QA_FACT_CHECKS if _qa_check_fail_mi(qa.get(c))
+                      and "COVER_FAIL" in _fact_kapsami([qa[c]], qa.get("regeneration_targets") or [])]
+        targets = qa.get("regeneration_targets") or []
+        targets = targets if isinstance(targets, list) else re.split(r"[,;\s]+", str(targets))
+        nonblocking = qa.get("nonblocking_targets") or []
+        nonblocking = nonblocking if isinstance(nonblocking, list) else re.split(r"[,;\s]+", str(nonblocking))
+        targets = list(targets) + nonblocking
+        cover_target = any(str(t).strip().upper().replace(" ", "_") in
+                           {"COVER_FAIL", "COVER_CHECK", "VISUAL_MATCH_FAIL", "VISUAL_MATCH_CHECK"} for t in targets)
+        if failed or fact_cover:
+            reason, checks = "qa_failed", sorted(set(failed + fact_cover))
+        elif missing:
+            reason, checks = "qa_unverified", missing
+        elif cover_target:
+            reason, checks = "qa_target", []
+        else:
+            reason, checks = "", []
+    status = "UNVERIFIED" if reason else "VERIFIED"
+    qa["cover_asset_status"] = {"scope": "title", "status": status, "reason": reason, "checks": checks}
+    if reels_guncelle:
+        if isinstance(rapor, dict):
+            rapor = dict(rapor)
+            rapor["status"] = status
+            if reason:
+                rapor["reason"] = reason
+            else:
+                rapor.pop("reason", None)
+            reels = dict(reels)
+            reels["kapak_secim"] = rapor
+        if status == "UNVERIFIED" and reels:
+            reels = dict(reels)
+            reels["secilen_kapak"] = None
+            if "kapak_basliklari" in reels:
+                reels["kapak_basliklari"] = [dict(x) for x in _kapak_adaylari(reels)]
+                for item in reels["kapak_basliklari"]:
+                    item.pop("secilen", None)
+            families = reels.get("hook_families")
+            if isinstance(families, list) and families and isinstance(families[0], dict):
+                reels["hook_families"] = [{**families[0], "kapak_ana": "", "kapak_alt": ""}]
+    return reels, qa
 
 
 # --- Ses modu katmanı ------------------------------------------------------------
@@ -1109,6 +1256,20 @@ def _qa_kontrol_durumu_eksik_mi(value):
     return _qa_kontrol_durumu(value) in QA_DOGRULANAMAYAN_DURUMLAR
 
 
+def _kapak_kontrol_durumu(value):
+    durum = _qa_kontrol_durumu(value)
+    if durum == "PASS":
+        text = str(value).casefold()
+        if re.search(
+            r"(?:kapak|başlık|baslik|timeline|zaman çizelgesi|zaman cizelgesi|görsel akış|gorsel akis)"
+            r"(?:\s+\w+){0,2}\s+(?:yok|eksik|belirsiz|bulunmuyor|mevcut değil|mevcut degil|sağlanmadı|saglanmadi)\b|"
+            r"(?:değerlendirilemedi|degerlendirilemedi|uygulanamaz|cannot (?:verify|assess)|not available|missing|unknown)",
+            text,
+        ) and not re.search(r"(?:uyumsuzluk|sorun|hata|çelişki|celiski|eksiklik)\s+yok", text):
+            return "UNKNOWN"
+    return durum
+
+
 def _qa_check_fail_mi(value):
     return bool(re.match(r"\s*(FAIL|BAŞARISIZ|❌)", str(value or ""), re.IGNORECASE))
 
@@ -1131,17 +1292,46 @@ def _fact_kapsami(gerekceler, hedef_ipuclari=()):
     'caption metni' gibi genel metin sözcükleri seslendirme kanıtı değildir.
     """
     metin = " ".join(str(x or "") for x in gerekceler).casefold()
+    if isinstance(hedef_ipuclari, str):
+        hedef_ipuclari = re.split(r"[,;\s]+", hedef_ipuclari)
     hedefler = set()
     if re.search(r"caption|açıklama|aciklama|hashtag", metin):
         hedefler.add("CAPTION_FAIL")
     if "threads" in metin:
         hedefler.add("THREADS_FAIL")
-    if re.search(r"seslendirme|senaryo|script|replik|diyalog|duo|hook|kanca|kapak|voiceover|(?:anlatım|anlatim)\s+metn|ana metin|ana içerik|ana icerik|\bses\b", metin):
+    if re.search(r"kapak|\bcover\b|visual\s+match|görsel\s+eşleş|gorsel\s+esles", metin):
+        hedefler.add("COVER_FAIL")
+    if re.search(r"seslendirme|senaryo|script|replik|diyalog|duo|hook|kanca|voiceover|(?:anlatım|anlatim)\s+metn|ana metin|ana içerik|ana icerik|\bses\b", metin):
         hedefler.add("VOICEOVER_FAIL")
     if not hedefler:
         ipuclari = set(hedef_ipuclari) & {"CAPTION_FAIL", "THREADS_FAIL", "VOICEOVER_FAIL", "DUO_SCRIPT_FAIL"}
         hedefler.update(ipuclari or {"VOICEOVER_FAIL"})
     return hedefler
+
+
+def _kapak_tek_ret_mi(failing, targets):
+    """Kapak kontrolü/kapak-only Fact Lock retini, yanlış VOICEOVER ipucundan ayır."""
+    cover_checks = set(failing) & QA_WARN_ONLY_CHECKS
+    facts = [key for key in QA_FACT_CHECKS if key in failing]
+    if not cover_checks and not facts:
+        return False
+    if facts:
+        scopes = [_fact_kapsami([failing[k]], targets) for k in facts]
+        if not any(re.search(r"kapak|\bcover\b|visual\s+match|görsel\s+eşleş|gorsel\s+esles", str(failing[k]).casefold()) for k in facts):
+            return False
+        if any("VOICEOVER_FAIL" in scope or "DUO_SCRIPT_FAIL" in scope for scope in scopes):
+            return False
+    if any(key not in QA_WARN_ONLY_CHECKS | set(QA_FACT_CHECKS) | {"caption_check", "hashtag_check", "threads_check"} for key in failing):
+        return False
+    # Bir kapak kontrolü açıkça seslendirmedeki ayrı bir hatayı da söylüyorsa
+    # çekirdek kanıtını bastırma; yalnız karşılaştırma/ilk cümle ifadesi yeterli değil.
+    if cover_checks and any(re.search(
+        r"(?:seslendirme|senaryo|script|voiceover|anlatım|anlatim)\s*(?:de|da|ki|nin|nın|nin|deki|daki)?\s+"
+        r"(?:yanlış|yanlis|hatalı|hatali|uydur|doğrulanmamış|dogrulanmamis|kanıtsız|kanitsiz)",
+        str(failing[k]).casefold(),
+    ) for k in cover_checks):
+        return False
+    return bool(cover_checks or facts)
 
 
 # Sosyal kontrolün kendisi de (fact_check yerine) olgusal bir hata bildirebilir.
@@ -1551,9 +1741,14 @@ def _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi=None, 
             # kontrol-hedef birleştirmesi DUO hedefini geri eklememeli.
             eslesen = {"VOICEOVER_FAIL"}
         if check not in QA_FACT_CHECKS and _SOSYAL_OLGUSAL.search(failing[check]):
-            ipuclari = hedef_ipuclari | (eslesen & {"CAPTION_FAIL", "THREADS_FAIL"})
+            ipuclari = hedef_ipuclari | (eslesen & {"CAPTION_FAIL", "THREADS_FAIL", "COVER_FAIL"})
             eslesen |= _fact_kapsami([failing[check]], ipuclari)
         hedefler |= eslesen
+
+    if "COVER_FAIL" in hedefler and _kapak_tek_ret_mi(failing, hedef_ipuclari):
+        # Eski prompt cover_check için VOICEOVER_FAIL de öneriyordu. Yalnız
+        # kapak ret kanıtı varsa yanlış hedef Script/TTS'yi yeniden üretmesin.
+        hedefler.discard("VOICEOVER_FAIL")
 
     # Yalnız length_check yüzünden işaretlenmiş VOICEOVER_FAIL (ve length yok
     # sayıldıysa) düşürülür.
@@ -1566,6 +1761,23 @@ def _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi=None, 
             overall = "PASS"
 
     sirali = [h for h in ("VOICEOVER_FAIL", "DUO_SCRIPT_FAIL", "COVER_FAIL", "CAPTION_FAIL", "THREADS_FAIL") if h in hedefler]
+    cover_unknown = [c for c in QA_WARN_ONLY_CHECKS if _kapak_kontrol_durumu(qa_state.get(c)) in QA_DOGRULANAMAYAN_DURUMLAR]
+    unverified = qa_state.get("unverified_checks") or []
+    unverified = unverified if isinstance(unverified, (list, set, tuple)) else [unverified]
+    cover_evidence = bool(set(unverified) & QA_WARN_ONLY_CHECKS) or any(
+        qa_state.get(c) not in (None, "") and c in cover_unknown for c in QA_WARN_ONLY_CHECKS
+    )
+    explicit_cover_fail = any(c in failing for c in QA_WARN_ONLY_CHECKS) or any(
+        c in failing and "COVER_FAIL" in _fact_kapsami([failing[c]], hedef_ipuclari) for c in QA_FACT_CHECKS
+    )
+    if cover_evidence and not explicit_cover_fail and "COVER_FAIL" in sirali:
+        sirali.remove("COVER_FAIL")
+        nonblocking = qa_state.get("nonblocking_targets") or []
+        nonblocking = nonblocking if isinstance(nonblocking, list) else re.split(r"[,;\s]+", str(nonblocking))
+        qa_state["nonblocking_targets"] = sorted(set(nonblocking) | {"COVER_FAIL"})
+    if cover_evidence and overall == "FAIL" and not sirali and not failing and not qa_state.get("qa_unavailable"):
+        qa_state["overall_model"] = qa_state.get("overall")
+        qa_state["overall"] = overall = "PASS"
     if overall != "PASS" or sirali:
         # Gizlilik kuralı (§10): Actions loguna model METNİ yazılmaz; yalnız FAIL
         # veren kontrol adları. Gerekçeler Telegram raporunda (özel sohbet) ve
@@ -1624,18 +1836,33 @@ def _otv_qa_zorla(qa_state, reels_state, caption_state, threads_state, fact_stat
         log("⚠️ ÖTV tutarlılık kilidi: " + "; ".join(sorunlar)[:280])
     qa_state = dict(qa_state or {})
     qa_state["overall"] = "FAIL"
-    qa_state["fact_check"] = ("FAIL: " + "; ".join(sorunlar))[:500]
-    hedefler = [str(x) for x in (qa_state.get("regeneration_targets") or []) if str(x).strip()]
-    metin = " ".join(sorunlar)
-    if "seslendirme" in metin or "kanallar" in metin:
-        hedefler.append("VOICEOVER_FAIL")
-    if "aciklama" in metin or "kapak" in metin or "kanallar" in metin:
-        hedefler.append("CAPTION_FAIL")
-    if "threads" in metin or "kanallar" in metin:
-        hedefler.append("THREADS_FAIL")
-    if not any(h in {"VOICEOVER_FAIL", "CAPTION_FAIL", "THREADS_FAIL"} for h in hedefler):
-        hedefler.extend(["VOICEOVER_FAIL", "CAPTION_FAIL"])
-    qa_state["regeneration_targets"] = hedefler
+    ham = qa_state.get("regeneration_targets") or []
+    if isinstance(ham, str):
+        ham = re.split(r"[,\s]+", ham)
+    hedefler = [str(x) for x in ham if str(x).strip()]
+    kanal_hedef = {"seslendirme": "VOICEOVER_FAIL", "aciklama": "CAPTION_FAIL",
+                   "threads": "THREADS_FAIL", "kapak": "COVER_FAIL"}
+    # Kilit dışı kanallar açıkça verildiyse çapraz-kanal özeti doğru kanalları
+    # da hedeflememeli (ör. doğru ses + yanlış kapak yalnız COVER_FAIL).
+    acik = [s for s in sorunlar if not s.startswith("kanallar")]
+    kanallar = {ad for ad in kanal_hedef if any(s.startswith(ad + " ") for s in acik)}
+    if not kanallar:
+        for sorun in sorunlar:
+            if sorun.startswith("kanallar"):
+                kanallar.update(re.findall(r"\b(seslendirme|aciklama|threads|kapak)=", sorun))
+    gerekceler = list(acik or sorunlar)
+    eski_fact = str(qa_state.get("fact_check") or "")
+    if _qa_check_fail_mi(eski_fact):
+        eski_fact = re.sub(r"^\s*(?:FAIL|BAŞARISIZ|❌)\s*[:\-–—]?\s*", "", eski_fact, flags=re.I).strip()
+        if eski_fact and eski_fact not in gerekceler:
+            gerekceler.insert(0, eski_fact)
+    qa_state["fact_check"] = ("FAIL: " + "; ".join(gerekceler))[:500]
+    for ad, hedef in kanal_hedef.items():
+        if ad in kanallar:
+            hedefler.append(hedef)
+    if not kanallar:
+        hedefler.extend(["VOICEOVER_FAIL", "CAPTION_FAIL", "THREADS_FAIL"])
+    qa_state["regeneration_targets"] = list(dict.fromkeys(hedefler))
     return qa_state
 
 
@@ -1730,7 +1957,21 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
         qa_script["selection"] = {k: selection[k] for k in ("status", "winner_id") if k in selection}
         if selection.get("status") == "fallback_selected":
             qa_script["selection"]["quality_warning"] = "Kalite eşiği geçilmedi; bağımsız kurtarma seçildi."
-    content = girdi_birlestir(durumu_metne_donustur('VIDEO', video_state), durumu_metne_donustur('FACT LOCK', fact_state), durumu_metne_donustur('EDITORIAL', editorial_state), durumu_metne_donustur('REELS', reels_state), durumu_metne_donustur('DUO PLAN', duo_plan or {}), durumu_metne_donustur('DUO SCRIPT', qa_script), durumu_metne_donustur('CAPTION', caption_state), durumu_metne_donustur('THREADS', threads_state), kullanici_notu_icerik(kullanici_notu), f'VIDEO SÜRESİ: {sure_saniye}', f'SEÇİLEN İÇERİK TÜRÜ: {ton or "dengeli"}', vergi_kilidi_talimati(fact_state), gozlem_ayrim_bloku(video_state, fact_state), anlati_ekseni_talimati(video_state, fact_state, mod=_beklenen_gercek_mod(duo_plan, duo_script)))
+    qa_reels = dict(_object_state_or_empty(reels_state))
+    secili = _kapak_qa_adayi(qa_reels)
+    # QA yalnız gerçekten seçilen başlığı denetler; liste sırası/ilk aday
+    # kanıt değildir. Hook açılışı aynı kalır; kapak alanı yalnız seçiliye bağlanır.
+    qa_reels["kapak_basliklari"] = [secili] if secili else []
+    qa_reels.pop("kapak_secim", None)
+    qa_reels.pop("secilen_kapak", None)
+    if not secili and isinstance(qa_reels.get("hook_families"), list):
+        qa_reels["hook_families"] = [
+            {**h, "kapak_ana": "", "kapak_alt": ""} if isinstance(h, dict) else h
+            for h in qa_reels["hook_families"]
+        ]
+    secili_blok = (f"ÜST: {secili.get('ust', '')}\nALT: {secili.get('alt', '')}\nVURGU: {secili.get('vurgu', '')}"
+                   if secili else "YOK — doğrulanmış bir kapak başlığı seçilemedi; ilk adayı seçilmiş sayma.")
+    content = girdi_birlestir(durumu_metne_donustur('VIDEO', video_state), durumu_metne_donustur('FACT LOCK', fact_state), durumu_metne_donustur('EDITORIAL', editorial_state), durumu_metne_donustur('REELS', qa_reels), durumu_metne_donustur('SEÇİLEN KAPAK', secili_blok), durumu_metne_donustur('DUO PLAN', duo_plan or {}), durumu_metne_donustur('DUO SCRIPT', qa_script), durumu_metne_donustur('CAPTION', caption_state), durumu_metne_donustur('THREADS', threads_state), kullanici_notu_icerik(kullanici_notu), f'VIDEO SÜRESİ: {sure_saniye}', f'SEÇİLEN İÇERİK TÜRÜ: {ton or "dengeli"}', vergi_kilidi_talimati(fact_state), gozlem_ayrim_bloku(video_state, fact_state), anlati_ekseni_talimati(video_state, fact_state, mod=_beklenen_gercek_mod(duo_plan, duo_script)))
     try:
         with _istek_profili(router, "uzun_metin"):
             result, model = _run_timed(
@@ -1863,7 +2104,7 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
         if eksik:
             eksik_sosyal[asset] = eksik
     eksik_kapak = [
-        c for c in sorted(QA_WARN_ONLY_CHECKS) if _qa_kontrol_durumu_eksik_mi(result.get(c))
+        c for c in sorted(QA_WARN_ONLY_CHECKS) if _kapak_kontrol_durumu(result.get(c)) in QA_DOGRULANAMAYAN_DURUMLAR
     ]
     if eksik_sosyal or eksik_kapak:
         result = dict(result)
@@ -2056,6 +2297,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             break
 
         caption_state, threads_state = _otv_sosyal_kilitle(reels_state, caption_state, threads_state, fact_state, log)
+        reels_state = _kapak_qa_icin_sec(router, reels_state, video_state, fact_state, editorial_state, ton, kullanici_notu, log, baglam)
         qa_state, _ = _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, caption_state, threads_state, sure_saniye, log, duo_plan, duo_script, ton, kullanici_notu=kullanici_notu)
         qa_state = _otv_qa_zorla(qa_state, reels_state, caption_state, threads_state, fact_state, log)
         if not isinstance(qa_state, dict):
@@ -2066,6 +2308,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             qa_state["quality_warning"] = "Normal Critic kalite eşiği geçilmedi; bağımsız kurtarma ile güvenli fallback seçildi."
         if qa_state.get("qa_unavailable"):
             qa_state["overall"] = "FAIL"
+            reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
             # Önceki QA sadece sosyal varlığı reddetti ve yalnız o varlıklar
             # yenilendiyse, değişmeyen çekirdeği yeniden bloke etme. Yeni sosyal
             # metinlerin hiçbirini QA görmediğinden karantinada tut.
@@ -2096,6 +2339,17 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             qa_state, reels_state, sure_saniye, log, ses_dosyasi, expected_mode=expected_mode,
         )
         qa_state["regeneration_targets"] = list(supported_targets)
+        if "COVER_FAIL" in supported_targets and not _kapak_qa_adayi(reels_state):
+            # Uzman/QA aday seçemediyse aynı kapak için Hook/Script/TTS çağırma.
+            supported_targets.remove("COVER_FAIL")
+            qa_state["regeneration_targets"] = list(supported_targets)
+            nonblocking = qa_state.get("nonblocking_targets") or []
+            nonblocking = nonblocking if isinstance(nonblocking, list) else re.split(r"[,;\s]+", str(nonblocking))
+            qa_state["nonblocking_targets"] = sorted(set(nonblocking) | {"COVER_FAIL"})
+            if not supported_targets and overall == "FAIL":
+                qa_state["overall_model"] = qa_state.get("overall")
+                qa_state["overall"] = overall = "PASS"
+        reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state, reels_guncelle=False)
 
         if overall == 'PASS' and not supported_targets:
             if expected_mode == "DUO" and ses_modu != "DUO":
@@ -2124,6 +2378,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                 qa_state, caption_state, threads_state = _qa_sosyal_karantinayi_uygula(
                     qa_state, sosyal_retler, caption_state, threads_state,
                 )
+                reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
                 return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, True
 
         if not supported_targets:
@@ -2201,9 +2456,20 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                 log(f"⚠️ QA yenilemesi üretilemedi; önceki agentic çıktı korunuyor: {type(exc).__name__}: {str(exc)[:160]}")
                 reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, model_caption = onceki
         elif cover_needed:
-            # Kapak başlıkları sese gömülü değil: Script + TTS yeniden üretilmez.
+            # Kapak başlıkları sese gömülü değil: yalnız kapak alanı değişir;
+            # Script/TTS ve mevcut seslendirme metni yeniden üretilmez/ezilmez.
             try:
-                reels_state = kapaklari_yeniden_uret(router, reels_state, baglam, fact_state, editorial_state, log, qa_geri_bildirimi=geri_bildirim)
+                yeni = kapaklari_yeniden_uret(router, reels_state, baglam, fact_state, editorial_state, log, qa_geri_bildirimi=geri_bildirim)
+                if isinstance(yeni, dict) and "kapak_basliklari" in yeni:
+                    reels_state = dict(_object_state_or_empty(reels_state))
+                    reels_state["kapak_basliklari"] = yeni["kapak_basliklari"]
+                    reels_state.pop("kapak_secim", None)
+                    reels_state.pop("secilen_kapak", None)
+                    eski_hook = reels_state.get("hook_families")
+                    if not eski_hook and yeni.get("hook_families"):
+                        reels_state["hook_families"] = yeni["hook_families"]
+                else:
+                    log("⚠️ Kapak yenilemesi geçerli başlık seti döndürmedi; önceki kapak seti korunuyor.")
             except Exception as exc:
                 log(f"⚠️ Kapak yenilemesi üretilemedi; önceki kapak seti korunuyor: {type(exc).__name__}: {str(exc)[:160]}")
 
@@ -2276,11 +2542,13 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             else:
                 qa_state.pop("nonblocking_targets", None)
                 qa_state.pop("social_nonblocking_fallback", None)
+        reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
         return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, True
 
     qa_state, caption_state, threads_state = _qa_sosyal_karantinayi_uygula(
         qa_state, sosyal_retler, caption_state, threads_state,
     )
+    reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
     return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, False
 
 
@@ -2342,11 +2610,6 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
             "reason": (secim.get("decision") or {}).get("reason", ""),
             "status": secim.get("status"),
         }
-    if qa_pass:
-        try:
-            reels_state = _kapak_basligini_sec_ve_uygula(router, reels_state, video_state, fact_state, editorial_state, icerik_tonu, kullanici_notu, log_ekle)
-        except Exception as exc:
-            log_ekle(f"⚠️ Kapak başlığı seçimi atlandı: {type(exc).__name__}: {str(exc)[:160]}")
     state['editorial_state'] = editorial_state; state['anlatim_modu_karari'] = _mod_karari_al(editorial_state)
     state['reels_state'] = reels_state; state['duo_plan'] = duo_plan; state['duo_script'] = duo_script; state['ses_modu'] = ses_modu; state['qa_regeneration_rounds'] = qa_rounds; state['qa_pass'] = qa_pass
     if ses_basarili and ses_dosyasi and os.path.exists(ses_dosyasi):
@@ -2387,7 +2650,13 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     if dikey_filtre:
         log_ekle(f"📐 Dikey kompozisyon ({HEDEF_W}x{HEDEF_H}, blurlu arka plan) orijinal videodan render sırasında uygulanacak.")
     kapak, kapak_klasoru = None, None
-    if KAPAK_AKTIF:
+    kapak_durumu = qa_state.get("cover_asset_status") if isinstance(qa_state, dict) else None
+    kapak_durumu = kapak_durumu if isinstance(kapak_durumu, dict) else {}
+    kapak_secimi = _object_state_or_empty(reels_state).get("kapak_secim")
+    kapak_dogrulanmadi = kapak_durumu.get("status") == "UNVERIFIED" or (isinstance(kapak_secimi, dict) and kapak_secimi.get("status") == "UNVERIFIED")
+    if KAPAK_AKTIF and kapak_dogrulanmadi:
+        log_ekle("⚠️ Kapak başlığı doğrulanmadı; kare çıkarımı ve kapak sekansı atlandı, video kapaksız devam ediyor.")
+    if KAPAK_AKTIF and not kapak_dogrulanmadi:
         kapak_klasoru = tempfile.mkdtemp(prefix='kapak_')
         try:
             kapak = _run_timed(
@@ -2492,11 +2761,6 @@ def metin_pipeline_calistir(router, metin, icerik_tonu, secilen_ses_ingilizce, l
         editorial_hazirlayici=mod_future.result,
     )
     editorial_state = mod_future.result()
-    if qa_pass:
-        try:
-            reels_state = _kapak_basligini_sec_ve_uygula(router, reels_state, video_state, fact_state, editorial_state, icerik_tonu, metin, log_ekle)
-        except Exception as exc:
-            log_ekle(f"⚠️ Kapak başlığı seçimi atlandı: {type(exc).__name__}: {str(exc)[:160]}")
     state['editorial_state'] = editorial_state; state['anlatim_modu_karari'] = _mod_karari_al(editorial_state)
     state['reels_state'] = reels_state; state['duo_plan'] = duo_plan; state['duo_script'] = duo_script; state['ses_modu'] = ses_modu; state['qa_regeneration_rounds'] = qa_rounds; state['qa_pass'] = qa_pass
     state['caption_state'] = _caption_state_normalize(caption_state, log_ekle); state['threads_state'] = _threads_state_normalize(threads_state); state['qa_state_final'] = qa_state
