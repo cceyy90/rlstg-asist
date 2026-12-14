@@ -111,11 +111,11 @@ QA_SCHEMA = {
     "type": "object",
     "properties": {
         "fact_check": {"type": "string"}, "model_check": {"type": "string"}, "video_check": {"type": "string"},
-        "current_data_check": {"type": "string"}, "cover_check": {"type": "string"},
+        "current_data_check": {"type": "string"}, "cover_check": {"type": "string", "description": "Yalnız SEÇİLEN KAPAK başlığını açılışla karşılaştır; seçili başlık yoksa kapak doğrulanmamış kalır, çekirdeği bloklama."},
         "hook_check": {"type": "string", "description": "DUO'da Fact Lock destekli somut vaat ve cevabın hemen tüketilmemesi; SOLO'da mevcut genel hook ölçütü."},
         "curiosity_arc_check": {"type": "string", "description": "DUO-only: açılış vaadi orta bölümde aşamalı gelişiyor mu; SOLO'da uygulanmaz ve kararı etkilemez."},
         "payoff_check": {"type": "string", "description": "DUO-only: final açılış vaadini karşılıyor mu; SOLO'da uygulanmaz ve kararı etkilemez."},
-        "visual_match_check": {"type": "string"},
+        "visual_match_check": {"type": "string", "description": "Seçilen hook ve varsa SEÇİLEN KAPAK başlığının forensic timeline ile uyumu; kapak yoksa yalnız kapak doğrulanmamış kalır."},
         "repetition_check": {"type": "string", "description": "Çıktı katmanlarında gereksiz tekrarı değerlendir; DUO'da callback'i yanlışlıkla tekrar sayma, SOLO'da mevcut ölçütü koru."},
         "tts_check": {"type": "string", "description": "DUO'da temiz TTS transkriptinde söz alma ritmi ve aynı-speaker düşünce bloklarını değerlendir; SOLO'da mevcut genel TTS/doğallık ölçütünü uygula."},
         "length_check": {"type": "string"}, "caption_check": {"type": "string"}, "hashtag_check": {"type": "string"},

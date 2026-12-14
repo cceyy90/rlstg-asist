@@ -17,11 +17,21 @@ def kapak_hazirla(router, video_yolu, sure, reels_state, video_state, fact_state
     kapak, teslim edilecek videonun kadrajıyla (ör. dikey kompozisyon) aynı olur.
     """
     reels = reels_state if isinstance(reels_state, dict) else {}
-    basliklar = [b for b in (reels.get("kapak_basliklari") or []) if isinstance(b, dict)]
-    if not basliklar or not str(basliklar[0].get("ust") or "").strip():
-        log("⚠️ Kapak başlığı yok; kapak sekansı atlandı.")
+    rapor = reels.get("kapak_secim")
+    rapor = rapor if isinstance(rapor, dict) else {}
+    if rapor.get("status") in {"UNVERIFIED", "PENDING"}:
+        log("⚠️ Kapak başlığı doğrulanmadı; kare çıkarımı ve kapak sekansı atlandı.")
         return None
-    secili = basliklar[0]  # Reels uzmanının seçtiği (veya ajan düşmüşse 1.) başlık
+    ham = reels.get("kapak_basliklari")
+    basliklar = [b for b in ham if isinstance(b, dict)] if isinstance(ham, list) else []
+    secili = reels.get("secilen_kapak")
+    if (not isinstance(secili, dict) or not str(secili.get("ust") or "").strip()
+            or not any(all(str(secili.get(k) or "").strip() == str(b.get(k) or "").strip()
+                           for k in ("ust", "alt", "vurgu")) for b in basliklar)):
+        secili = next((b for b in basliklar if b.get("secilen") and str(b.get("ust") or "").strip()), None)
+    if not secili:
+        log("⚠️ Doğrulanmış kapak başlığı yok; kapak sekansı atlandı.")
+        return None
     klasor = Path(klasor)
     kare = kapak_karesi_sec(
         router, video_yolu, sure, secili, video_state, fact_state, editorial_state, log,

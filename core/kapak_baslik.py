@@ -4,9 +4,11 @@ ajanı seçer.
 Hook ajanı 5 alternatif üretir (core.agentic). Eskiden videoya yazılan hep
 1. sıradaki idi; kimse "hangisi patlatır" diye değerlendirmiyordu. Burada ayrı
 bir ajan adayları durdurma gücü, merak, netlik, doğruluk ve video uyumuna göre
-puanlar ve 1 tanesini seçer. Ajan düşerse sıra değişmez (1. başlık), üretim
-asla bloke olmaz.
+puanlar ve 1 tanesini seçer. Ajan düşerse aday sırası değişmez; ilk başlık
+seçilmiş/doğrulanmış sayılmaz, üretim bloke olmaz.
 """
+import math
+
 from core.agentic import _istek_profili, _object_state_or_empty, _run_timed
 from core.config import KAPAK_MODELLERI
 from core.fiyat_kilidi import fiyat_talimati
@@ -86,7 +88,8 @@ def agirlikli_skor(degerlendirme):
     toplam = 0.0
     for alan, agirlik in AGIRLIKLAR.items():
         try:
-            puan = max(0.0, min(10.0, float(degerlendirme.get(alan))))
+            puan = float(degerlendirme.get(alan))
+            puan = max(0.0, min(10.0, puan)) if math.isfinite(puan) else 0.0
         except (TypeError, ValueError):
             puan = 0.0
         toplam += puan * agirlik
@@ -97,11 +100,13 @@ def secimi_coz(uzman_state, aday_sayisi):
     """Uzman çıktısından (secilen_index, puanlı liste, kaynak) üretir.
 
     Modelin seçimi geçerliyse ve doğruluğu eşikteyse korunur; aksi halde
-    doğruluk eşiğini geçen en yüksek ağırlıklı skor seçilir; hiçbiri yoksa 0.
+    doğruluk eşiğini geçen en yüksek ağırlıklı skor seçilir; hiçbiri yoksa 0
+    yalnız geriye uyumlu aday sırasıdır, `varsayilan` seçilmiş sayılmaz.
     """
     state = _object_state_or_empty(uzman_state)
     puanlar = {}
-    for ham in state.get("degerlendirmeler") or []:
+    ham_liste = state.get("degerlendirmeler")
+    for ham in ham_liste if isinstance(ham_liste, list) else []:
         if not isinstance(ham, dict):
             continue
         try:
@@ -118,7 +123,8 @@ def secimi_coz(uzman_state, aday_sayisi):
 
     def _dogru(idx):
         try:
-            return float(puanlar[idx].get("dogruluk")) >= DOGRULUK_ESIGI
+            puan = float(puanlar[idx].get("dogruluk"))
+            return math.isfinite(puan) and DOGRULUK_ESIGI <= puan <= 10
         except (TypeError, ValueError, KeyError):
             return False
 
@@ -137,7 +143,13 @@ def secimi_coz(uzman_state, aday_sayisi):
 def basliklari_sirala(basliklar, secilen_index):
     """Seçilen başlığı 1. sıraya alır (diğerlerinin sırası korunur) ve işaretler."""
     kopyalar = [dict(b) for b in basliklar]
-    if not 0 <= secilen_index < len(kopyalar):
+    if not kopyalar:
+        return []
+    for item in kopyalar:
+        item.pop("secilen", None)
+    if secilen_index is None:
+        return kopyalar
+    if not isinstance(secilen_index, int) or not 0 <= secilen_index < len(kopyalar):
         secilen_index = 0
     secilen = kopyalar.pop(secilen_index)
     secilen["secilen"] = True
@@ -180,13 +192,13 @@ def kapak_basligini_sec(router, basliklar, video_state, fact_state, editorial_st
                 ),
             )
     except Exception as exc:
-        log(f"⚠️ Kapak Uzmanı kullanılamadı; 1. başlık korunuyor: {type(exc).__name__}: {str(exc)[:160]}")
-        return 0, {"kaynak": "varsayilan", "degerlendirmeler": [], "secim_gerekcesi": "", "model": "hata"}
+        log(f"⚠️ Kapak Uzmanı kullanılamadı; ilk başlık yalnız aday olarak korunuyor, seçilmiş sayılmıyor: {type(exc).__name__}: {str(exc)[:160]}")
+        return 0, {"kaynak": "varsayilan", "secilen_index": None, "degerlendirmeler": [], "secim_gerekcesi": "", "model": "hata"}
     index, liste, kaynak = secimi_coz(sonuc, len(basliklar))
     rapor = {
         "kaynak": kaynak,
         "model": model,
-        "secilen_index": index,
+        "secilen_index": index if kaynak != "varsayilan" else None,
         "degerlendirmeler": liste,
         "secim_gerekcesi": str(_object_state_or_empty(sonuc).get("secim_gerekcesi") or "")[:400],
     }

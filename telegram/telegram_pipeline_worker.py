@@ -490,8 +490,17 @@ def _kullanici_notu_etiketi(kullanici_notu="", limit=300):
     return f"📝 Kullanıcı notu: {not_metni}"
 
 
+def _kapak_dogrulanmadi(result):
+    result = result if isinstance(result, dict) else {}
+    qa = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
+    cover = qa.get("cover_asset_status") if isinstance(qa.get("cover_asset_status"), dict) else {}
+    return cover.get("status") == "UNVERIFIED"
+
+
 def _secilen_kapak_etiketi(result):
-    """Raporda Reels uzmanının seçtiği kapak başlığını gösterir (1. sıra)."""
+    """Yalnız QA doğrulamasını aşan veya eski uyumlu seçilmiş başlığı gösterir."""
+    if _kapak_dogrulanmadi(result):
+        return "🏆 Seçilen kapak: (doğrulanmadı; kapak uygulanmadı)"
     basliklar = (result or {}).get("kapak_basliklari") or []
     if not basliklar or not isinstance(basliklar[0], dict) or not basliklar[0].get("secilen"):
         return "🏆 Seçilen kapak: (uzman seçimi yapılmadı)"
@@ -502,7 +511,7 @@ def _secilen_kapak_etiketi(result):
 def _kapak_karesi_etiketi(result):
     """Raporda kapak karesinin videodaki anını ve seçim kaynağını gösterir."""
     kapak = (result or {}).get("kapak")
-    if not isinstance(kapak, dict) or kapak.get("saniye") is None:
+    if _kapak_dogrulanmadi(result) or not isinstance(kapak, dict) or kapak.get("saniye") is None:
         return "🖼️ Kapak karesi: (kapak sekansı uygulanmadı)"
     kaynak = {"model": "AI seçimi", "skor": "AI skoru", "yerel": "yerel kalite skoru"}.get(kapak.get("kare_kaynagi"), kapak.get("kare_kaynagi") or "?")
     return f"🖼️ Kapak karesi: videonun {float(kapak['saniye']):.1f}. saniyesi ({kaynak})"
@@ -749,6 +758,7 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
         f"🗣️ Gerçek voice mode: {result.get('ses_modu') or 'Bilinmiyor'}",
         f"🎙️ Gerçek TTS sesi: {result.get('ses_modu_sesi') or result.get('kullanilan_ses_modeli') or result.get('secilen_ses_ingilizce') or 'Bilinmiyor'}",
         f"✅ QA final: {_qa_final_label(result)}",
+        _secilen_kapak_etiketi(result),
         f"🎧 WAV hazır: {'Evet' if delivery_status.get('tts_wave') != 'not_available' and result.get('ses_basarili') else 'Hayır'}",
         "",
         "📦 TELEGRAM TESLİMAT DURUMU",
@@ -1276,6 +1286,8 @@ def process_text(text):
         delivery_status["caption"] = "quarantined" if _social_quarantined(result, "caption") else "not_available"
 
     title_message = _format_title_options(result.get("kapak_basliklari") or [])
+    if _kapak_dogrulanmadi(result):
+        title_message += "\n\n⚠️ Kapak başlığı doğrulanmadı; bunlar yalnızca alternatiflerdir."
     _deliver_text_asset(
         "title_options", "kapak başlığı alternatifleri",
         lambda: _timed_action(log, "Telegram kapak başlığı alternatifleri", lambda: _send_telegram_text(title_message)),
