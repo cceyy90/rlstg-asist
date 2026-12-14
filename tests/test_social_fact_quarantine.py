@@ -83,7 +83,8 @@ def test_persistent_factual_rejection_quarantines_only_asset(tmp_path, check, al
     assert result[10]["quarantined_targets"] == [f"{asset.upper()}_FAIL"]
     assert not result[10].get("social_nonblocking_fallback")
     assert set(_quarantines(result)) == {asset}
-    assert _quarantines(result)[asset] == {"status": "QUARANTINE_ASSET", "checks": [check]}
+    assert _quarantines(result)[asset]["status"] == "QUARANTINE_ASSET"
+    assert _quarantines(result)[asset]["checks"] == [check]
     assert result[8]["reels_aciklamasi"] == ("" if asset == "caption" else "Reddedilebilen caption")
     assert result[9]["threads_aciklamasi"] == ("" if asset == "threads" else "Güvenli Threads")
     assert len(calls) == 1  # no extra TTS/agentic production
@@ -377,3 +378,149 @@ def test_core_anlatim_metni_scope_does_not_escape_through_social_target(tmp_path
     result, _, _ = _run_loop(tmp_path, [qa, qa])
     assert not result[14]
     assert set(_quarantines(result)) == {"caption"}
+
+
+@pytest.mark.parametrize("check,asset,reason", [
+    ("tone_check", "threads", "Threads metnindeki fiyat iddiası kaynakla desteklenmiyor."),
+    ("tone_check", "caption", "Caption'daki iddia için kanıt bulunamadı."),
+    ("viral_priority_check", "threads", "Threads içindeki bu bilgi kaynakta gösterilmemiş."),
+    ("tone_check", "threads", "Threads içindeki bu rakam doğrulanamıyor."),
+    ("threads_check", "threads", "Bu bilgi kaynakta gösterilmemiş."),
+    ("caption_check", "caption", "Bu rakam doğrulanamıyor."),
+])
+def test_unsupported_social_claim_is_quarantined_with_real_source(tmp_path, check, asset, reason):
+    qa = _failure(check, reason, [f"{asset.upper()}_FAIL"])
+    result, calls, _ = _run_loop(tmp_path, [qa] * 3)
+    assert result[14] and result[10]["overall"] == "FAIL"
+    assert set(_quarantines(result)) == {asset}
+    state = _quarantines(result)[asset]
+    assert state["checks"] == [check]
+    assert state["rejections"] == [{"check": check, "asset": asset, "type": "factual"}]
+    assert result[8]["reels_aciklamasi"] == ("" if asset == "caption" else "Reddedilebilen caption")
+    assert result[9]["threads_aciklamasi"] == ("" if asset == "threads" else "Güvenli Threads")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("check,asset,reason", [
+    ("caption_check", "caption", "Caption iddiası için kanıt bulunamadı"),
+    ("threads_check", "threads", "Threads içindeki rakam doğrulanamıyor"),
+    ("tone_check", "caption", "Caption iddiası kaynakla desteklenmiyor"),
+    ("tone_check", "threads", "Threads iddiası kaynakla desteklenmiyor"),
+])
+def test_original_check_pass_with_scope_clears_its_own_rejection(tmp_path, check, asset, reason):
+    fail = _failure(check, reason, [f"{asset.upper()}_FAIL"])
+    good = {"overall": "PASS", "regeneration_targets": [], check: f"PASS: {asset} iddiası kaynakla destekleniyor"}
+    result, calls, _ = _run_loop(tmp_path, [fail, good])
+    assert result[14] and result[10]["overall"] == "PASS"
+    assert not _quarantines(result)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("later", [
+    {"overall": "PASS", "regeneration_targets": [], "fact_check": "PASS: caption bilgisi doğrulandı"},
+    {"overall": "PASS", "regeneration_targets": []},
+    {"overall": "PASS", "regeneration_targets": [], "tone_check": "PASS: threads bilgisi doğrulandı"},
+    {"overall": "PASS", "regeneration_targets": [], "tone_check": "PASS: tüm ifadeler uygun"},
+])
+def test_tone_rejection_not_cleared_by_other_or_unscoped_pass(tmp_path, later):
+    fail = _failure("tone_check", "Caption iddiası için kanıt bulunamadı", ["CAPTION_FAIL"])
+    result, calls, _ = _run_loop(tmp_path, [fail, later])
+    assert result[14] and result[10]["overall"] == "FAIL"
+    assert set(_quarantines(result)) == {"caption"}
+    assert _quarantines(result)["caption"]["checks"] == ["tone_check"]
+    assert result[9]["threads_aciklamasi"] == "Güvenli Threads"
+    assert len(calls) == 1
+
+
+def test_social_check_pass_about_other_asset_cannot_clear_rejection(tmp_path):
+    fail = _failure("caption_check", "Caption iddiası için kanıt bulunamadı", ["CAPTION_FAIL"])
+    later = {"overall": "PASS", "regeneration_targets": [], "caption_check": "PASS: Threads bilgisi doğru"}
+    result, _, _ = _run_loop(tmp_path, [fail, later])
+    assert result[14] and set(_quarantines(result)) == {"caption"}
+
+
+def test_fact_alias_does_not_erase_concrete_social_check_source(tmp_path):
+    fail = _failure("caption_check", "Caption iddiası için kanıt bulunamadı", ["FACT_FAIL", "CAPTION_FAIL"])
+    later = {"overall": "PASS", "regeneration_targets": [], "caption_check": "PASS: caption bilgisi doğrulandı"}
+    result, calls, _ = _run_loop(tmp_path, [fail, later])
+    assert result[14] and result[10]["overall"] == "PASS"
+    assert not _quarantines(result)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("asset", ["caption", "threads"])
+def test_ambiguous_tone_rejection_is_unverified_for_only_one_asset(tmp_path, asset):
+    fail = _failure("tone_check", f"{asset} düzeltilmeli", [f"{asset.upper()}_FAIL"])
+    result, _, _ = _run_loop(tmp_path, [fail] * 3)
+    assert result[14] and set(_quarantines(result)) == {asset}
+    assert _quarantines(result)[asset]["rejections"] == [
+        {"check": "tone_check", "asset": asset, "type": "unverified"}
+    ]
+
+
+def test_different_rejection_sources_on_same_asset_clear_independently(tmp_path):
+    fail = _failure("tone_check", "caption iddiası kaynakla desteklenmiyor", ["CAPTION_FAIL", "FACT_FAIL"])
+    fail["fact_check"] = "FAIL: caption içinde yanlış fiyat var"
+    later = {"overall": "PASS", "regeneration_targets": [], "tone_check": "PASS: caption iddiası doğrulandı"}
+    result, _, _ = _run_loop(tmp_path, [fail, later])
+    assert _quarantines(result)["caption"]["checks"] == ["fact_check"]
+    assert result[9]["threads_aciklamasi"] == "Güvenli Threads"
+
+
+def test_specific_fact_alias_not_suppressed_by_other_social_fact(tmp_path):
+    fail = _failure("caption_check", "caption iddiası kaynakla desteklenmiyor", ["MODEL_FAIL", "CAPTION_FAIL"])
+    later = {"overall": "PASS", "regeneration_targets": [], "caption_check": "PASS: caption iddiası doğrulandı"}
+    result, _, _ = _run_loop(tmp_path, [fail, later])
+    assert _quarantines(result)["caption"]["checks"] == ["model_check"]
+
+
+@pytest.mark.parametrize("asset", ["caption", "threads"])
+def test_new_tone_fact_quarantine_reaches_real_worker_and_suppresses_fallback(tmp_path, asset):
+    reason = f"{asset} fiyat iddiası kaynakla desteklenmiyor"
+    qa = _failure("tone_check", reason, [f"{asset.upper()}_FAIL"])
+    loop_result, _, _ = _run_loop(tmp_path, [qa] * 3)
+    result = _delivery_result(asset)
+    result["qa_result"] = loop_result[10]
+    if asset == "threads":
+        result["reels_aciklamasi"] = "Güvenli caption"
+    sent, reports = [], []
+    def send(text):
+        if "text-only pipeline" in str(text):
+            return {"result": {"message_id": 1}}
+        sent.append(str(text))
+        return {"ok": True}
+    with patch.object(worker, "send_message", side_effect=send), \
+         patch.object(worker, "edit_message", side_effect=lambda _id, text: reports.append(text)), \
+         patch.object(worker, "SmartRouter", return_value=object()), \
+         patch.object(worker, "_setup_env", return_value=({}, [], [], "dengeli", "dengeli", _Log(), lambda *a, **k: None)), \
+         patch.object(worker, "metin_pipeline_calistir", return_value=result), \
+         patch.object(worker, "caption_fallback", side_effect=AssertionError("fallback forbidden")), \
+         patch.object(worker, "threads_fallback", side_effect=AssertionError("fallback forbidden")), \
+         patch.object(worker, "_write_pipeline_result"):
+        worker.process_text("örnek")
+    assert not any("YASAK" in message for message in sent)
+    assert any(("Güvenli Threads" if asset == "caption" else "Güvenli caption") in message for message in sent)
+    assert "Karantinada; gönderilmedi" in reports[0]
+
+
+def test_unscoped_tone_reason_with_social_target_keeps_real_source(tmp_path):
+    qa = _failure("tone_check", "yeniden yazılmalı", ["CAPTION_FAIL"])
+    result, _, _ = _run_loop(tmp_path, [qa] * 3)
+    assert result[14] and _quarantines(result)["caption"]["checks"] == ["tone_check"]
+    assert result[9]["threads_aciklamasi"] == "Güvenli Threads"
+
+
+def test_fact_alias_and_unscoped_social_check_reason_use_check_scope(tmp_path):
+    qa = _failure("caption_check", "Bu bilgi kaynakta gösterilmemiş", ["FACT_FAIL"])
+    result, calls, _ = _run_loop(tmp_path, [qa] * 3)
+    assert result[14] and _quarantines(result)["caption"]["checks"] == ["caption_check"]
+    assert len(calls) == 1
+
+
+def test_unscoped_viral_fact_uses_explicit_social_target_not_core(tmp_path):
+    qa = _failure("viral_priority_check", "Bu bilgi kaynakta gösterilmemiş", ["THREADS_FAIL"])
+    result, calls, _ = _run_loop(tmp_path, [qa] * 3)
+    assert result[14] and set(_quarantines(result)) == {"threads"}
+    assert _quarantines(result)["threads"]["checks"] == ["viral_priority_check"]
+    assert result[8]["reels_aciklamasi"] == "Reddedilebilen caption"
+    assert len(calls) == 1

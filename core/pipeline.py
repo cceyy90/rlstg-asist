@@ -876,7 +876,8 @@ _SOSYAL_OLGUSAL = re.compile(
     r"uydur|(?:yanlış|yanlis|hatalı|hatali|başka|baska|farklı|farkli) (?:bilgi|fiyat|model|variant|kimlik|rakam|iddia)|"
     r"(?:fiyat|model|variant|kimlik|rakam|iddia).{0,40}(?:yanlış|yanlis|hatalı|hatali|uyumsuz)|"
     r"kaynak.{0,30}(?:eksik|yok|belirsiz|bulunamadı|bulunamadi)|"
-    r"doğrulanma|dogrulanma|kanıtsız|kanitsiz|desteksiz|gerçek dışı|gercek disi|çeliş|celis|"
+    r"doğrulanma|dogrulanma|doğrulanam|dogrulanam|kanıtsız|kanitsiz|desteksiz|gerçek dışı|gercek disi|çeliş|celis|"
+    r"(?:kaynak|kanıt|kanit|delil).{0,45}(?:desteklenmi?yor|desteklenmemiş|desteklenmemis|gösterilmemiş|gosterilmemis|bulunamadı|bulunamadi|bulunmuyor)|"
     r"tutarsız|tutarsiz|olgusal|doğruluk|dogruluk|fact\s*lock.{0,30}(?:ihlal|dışı|disi|aykırı|aykiri|uyumsuz)|gerçeklik|gerceklik|"
     r"yanıltıcı|yaniltici|teyitsiz|asılsız|asilsiz", re.I,
 )
@@ -892,12 +893,13 @@ def _qa_sosyal_pass_kapsiyor_mu(check, value, asset):
     """Önceki sosyal ret, ilgisiz veya kapsamı belirsiz PASS ile silinmez."""
     if not (_qa_acik_karar_mi(value) and _qa_check_pass_mi(value)):
         return False
-    if check == f"{asset}_check":
-        return True
     text = str(value).casefold()
+    other = r"threads" if asset == "caption" else r"caption|açıklama|aciklama"
     name = r"caption|açıklama|aciklama" if asset == "caption" else r"threads"
     if re.search(rf"(?:{name})\s*(?:hariç|haric|dışında|disinda)", text):
         return False
+    if check == f"{asset}_check" and not re.search(other, text):
+        return True
     return bool(re.search(name, text) or re.search(
         r"\b(?:tüm|tum|bütün|butun)\s+(?:çıktı|cikti|kanal|metin|içerik|icerik)", text,
     ))
@@ -907,7 +909,7 @@ def _qa_sosyal_retleri_guncelle(bekleyen, qa_state, targets_raw):
     """Olgusal/belirsiz retleri kapsamlı, gerekçeli PASS gelene dek varlıkta tut."""
     for asset, checks in bekleyen.items():
         checks.difference_update(
-            check for check in tuple(checks)
+            (check, kind) for check, kind in tuple(checks)
             if _qa_sosyal_pass_kapsiyor_mu(check, qa_state.get(check), asset)
         )
     hints = set(targets_raw)
@@ -916,7 +918,7 @@ def _qa_sosyal_retleri_guncelle(bekleyen, qa_state, targets_raw):
         scope = _fact_kapsami([qa_state[check]], hints)
         for asset, target in (("caption", "CAPTION_FAIL"), ("threads", "THREADS_FAIL")):
             if target in scope:
-                bekleyen[asset].add(check)
+                bekleyen[asset].add((check, "factual"))
         # Doğruluk reddinin kapsamı tamamen belirsizse mevcut core kilidine ek
         # olarak sosyal çıktılar da doğrulanmamış sayılır.
         if not (scope & {"CAPTION_FAIL", "THREADS_FAIL"}) and not re.search(
@@ -924,21 +926,36 @@ def _qa_sosyal_retleri_guncelle(bekleyen, qa_state, targets_raw):
             str(qa_state[check]).casefold(),
         ):
             for checks in bekleyen.values():
-                checks.add(check)
+                checks.add((check, "factual"))
 
     fact_aliases = {"FACT_FAIL": "fact_check", "MODEL_FAIL": "model_check",
                     "VIDEO_FAIL": "video_check", "CURRENT_DATA_FAIL": "current_data_check"}
     # Model yalnız kodu döndürüp gerekçe vermemiş olabilir; sosyal hedef varsa
     # o varlık(lar) ilgili açık PASS gelene kadar karantinada kalır.
     for alias, check in fact_aliases.items():
-        if alias in hints and not _qa_check_fail_mi(qa_state.get(check)):
-            scope = _fact_kapsami([], hints)
-            for asset, target in (("caption", "CAPTION_FAIL"), ("threads", "THREADS_FAIL")):
-                if target in scope:
-                    bekleyen[asset].add(check)
-            if not (scope & {"CAPTION_FAIL", "THREADS_FAIL"}):
-                for checks in bekleyen.values():
-                    checks.add(check)
+        if alias not in hints or _qa_check_fail_mi(qa_state.get(check)):
+            continue
+        social_hints = hints & {"CAPTION_FAIL", "THREADS_FAIL"}
+        scope = set(social_hints)
+        if alias == "FACT_FAIL":
+            # Genel FACT hedefi somut sosyal olgusal kontrolün yeniden
+            # adlandırılması olabilir; kaynak kontrolle aynı kapsamı iki kez
+            # kaydetme. Başka varlık hedefleri ve özel MODEL/VIDEO kodları korunur.
+            concrete_scope = set()
+            for other in QA_CHECK_TARGETS:
+                value = str(qa_state.get(other) or "")
+                if other not in QA_FACT_CHECKS and _qa_check_fail_mi(value) and _SOSYAL_OLGUSAL.search(value):
+                    own_hint = {"CAPTION_FAIL"} if other == "caption_check" else {"THREADS_FAIL"} if other == "threads_check" else set()
+                    concrete_scope |= _fact_kapsami([value], own_hint | social_hints)
+            if concrete_scope & {"CAPTION_FAIL", "THREADS_FAIL"}:
+                scope -= concrete_scope
+                if not social_hints:
+                    continue
+        if not social_hints:
+            scope = {"CAPTION_FAIL", "THREADS_FAIL"}
+        for asset, target in (("caption", "CAPTION_FAIL"), ("threads", "THREADS_FAIL")):
+            if target in scope:
+                bekleyen[asset].add((check, "factual"))
 
     for check in QA_CHECK_TARGETS:
         if check in QA_FACT_CHECKS:
@@ -961,9 +978,15 @@ def _qa_sosyal_retleri_guncelle(bekleyen, qa_state, targets_raw):
                 scope.add("THREADS_FAIL")
             for asset, target in (("caption", "CAPTION_FAIL"), ("threads", "THREADS_FAIL")):
                 if target in scope:
-                    bekleyen[asset].add("fact_check")
-        elif check in {"caption_check", "threads_check"} and not _SOSYAL_KALITE.search(value):
-            bekleyen[check.removesuffix("_check")].add(check)
+                    bekleyen[asset].add((check, "factual"))
+        elif not _SOSYAL_KALITE.search(value):
+            if check in {"caption_check", "threads_check"}:
+                bekleyen[check.removesuffix("_check")].add((check, "unverified"))
+            elif check in {"tone_check", "viral_priority_check", "repetition_check"}:
+                scope = _fact_kapsami([value], hints if check == "tone_check" else ())
+                for asset, target in (("caption", "CAPTION_FAIL"), ("threads", "THREADS_FAIL")):
+                    if target in scope:
+                        bekleyen[asset].add((check, "unverified"))
 
     # Yalnız hedef adı, reddin kalite mi doğruluk mu olduğunu kanıtlamaz.
     # İlgili varlık için hiçbir FAIL gerekçesi yoksa onu doğrulanmamış tut.
@@ -979,10 +1002,10 @@ def _qa_sosyal_retleri_guncelle(bekleyen, qa_state, targets_raw):
         for other in ("tone_check", "viral_priority_check", "repetition_check"):
             value = str(qa_state.get(other) or "")
             if _qa_check_fail_mi(value):
-                explicit_scope = _fact_kapsami([value])
+                explicit_scope = _fact_kapsami([value], hints if other == "tone_check" else ())
                 has_reason |= target in explicit_scope
         if not has_reason and not bekleyen[asset]:
-            bekleyen[asset].add(check)
+            bekleyen[asset].add((check, "unverified"))
 
 
 def _qa_sosyal_karantinayi_uygula(qa_state, bekleyen, caption_state, threads_state):
@@ -994,7 +1017,8 @@ def _qa_sosyal_karantinayi_uygula(qa_state, bekleyen, caption_state, threads_sta
     qa_state.setdefault("overall_model", qa_state.get("overall"))
     qa_state["overall"] = "FAIL"
     qa_state["social_asset_status"] = {
-        asset: {"status": "QUARANTINE_ASSET", "checks": checks}
+        asset: {"status": "QUARANTINE_ASSET", "checks": sorted({check for check, _ in checks}),
+                "rejections": [{"check": check, "asset": asset, "type": kind} for check, kind in checks]}
         for asset, checks in quarantined.items()
     }
     if "caption" in quarantined:
@@ -1190,9 +1214,15 @@ def _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi=None, 
         hedef = str(hedef or "").strip().upper().replace(" ", "_")
         if hedef in QA_EMPTY_TARGETS or (solo_mode and hedef in QA_DUO_ONLY_TARGETS):
             return set()
-        if hedef in {"TONE_FAIL", "TONE_CHECK"} and "tone_check" in failing:
-            # Ton hatası açıkça yalnız sosyal varlıktaysa TTS yeniden üretilmez.
-            return _fact_kapsami([failing["tone_check"]], hedef_ipuclari)
+        social_checks = {"TONE_FAIL": "tone_check", "TONE_CHECK": "tone_check",
+                         "VIRAL_PRIORITY_FAIL": "viral_priority_check", "VIRAL_PRIORITY_CHECK": "viral_priority_check",
+                         "REPETITION_FAIL": "repetition_check", "REPETITION_CHECK": "repetition_check"}
+        social_check = social_checks.get(hedef)
+        if social_check in failing:
+            # Açık sosyal kapsam varsa yalnız ilgili çıktılar yenilenir;
+            # kapsam belirsiz veya çekirdeği de içeriyorsa çekirdek korunur.
+            use_hints = social_check == "tone_check" or _SOSYAL_OLGUSAL.search(failing[social_check])
+            return _fact_kapsami([failing[social_check]], hedef_ipuclari if use_hints else ())
         if hedef in QA_REGEN_TARGETS:
             return {hedef}
         if hedef.lower() in QA_CHECK_TARGETS:
@@ -1201,6 +1231,11 @@ def _qa_sonucunu_coz(qa_state, reels_state, sure_saniye, log, ses_dosyasi=None, 
             hedef = QA_TARGET_ALIASES.get(hedef, hedef)
         if hedef == "FACT":
             scopes = [_fact_kapsami([reason], hedef_ipuclari) for reason in fact_gerekceleri]
+            if not scopes:
+                for check, value in failing.items():
+                    if check not in QA_FACT_CHECKS and _SOSYAL_OLGUSAL.search(value):
+                        own_hint = {"CAPTION_FAIL"} if check == "caption_check" else {"THREADS_FAIL"} if check == "threads_check" else set()
+                        scopes.append(_fact_kapsami([value], hedef_ipuclari | own_hint))
             return set().union(*scopes) if scopes else _fact_kapsami([], hedef_ipuclari)
         if hedef == "NARRATIVE_AXIS":
             # Eksen ihlali senaryonun kendisinde: DUO'da DUO_SCRIPT_FAIL,
@@ -1692,7 +1727,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                     and _nonblocking_qa_mi({"CAPTION_FAIL"}, ses_basarili, ses_modu,
                                           ses_dosyasi, duo_plan, duo_script, log)):
                 for asset in son_sosyal_yenileme:
-                    sosyal_retler[asset].add("qa_unavailable")
+                    sosyal_retler[asset].add(("qa_unavailable", "unverified"))
                 qa_state["core_qa_from_previous_round"] = True
                 qa_state, caption_state, threads_state = _qa_sosyal_karantinayi_uygula(
                     qa_state, sosyal_retler, caption_state, threads_state,
