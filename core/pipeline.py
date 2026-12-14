@@ -833,6 +833,73 @@ QA_EMPTY_TARGETS = {"", "NONE", "YOK", "-", "N/A", "NA", "NULL", "PASS", "[]"}
 # hâlâ işaretliyse render durdurulmaz, raporda uyarı olarak kalır.
 QA_SOCIAL_NONBLOCKING_TARGETS = {"CAPTION_FAIL", "THREADS_FAIL", "COVER_FAIL"}
 
+# --- PR-B (Issue #21/B2): zorunlu kontrol sözleşmesi ---------------------------
+# QA promptu her turda aşağıdaki kontrolleri ayrı ayrı ister; `QA_SCHEMA` ise
+# yalnız tone/viral/axis/overall/targets alanlarını required yapar. Eksik ya da
+# yorumlanamayan bir kontrol FAIL sayılmadığı için tek başına `overall=PASS`
+# yeterli olabiliyordu (B2 bulgusu). Sözleşme, kontrolün FAIL durumunda zaten
+# uyguladığı karar seviyesine göre kurulur — yeni seviye icat edilmez:
+#   * çekirdek hedefi (VOICEOVER/DUO/FACT)  → eksik/UNKNOWN: BLOCK_CORE,
+#   * sosyal varlık hedefi (CAPTION/THREADS) → eksik/UNKNOWN: QUARANTINE_ASSET,
+#   * nonblocking kapak hedefi (COVER)       → eksik/UNKNOWN: WARN_CONTINUE.
+# Mod dışı kontroller zorunlu değildir ve bulunmamaları hata sayılmaz:
+#   * SOLO'da duo/tts/repetition üçlüsü + curiosity_arc/payoff (DUO-özgü
+#     ölçütler; SOLO'da uygulanmaz — mevcut PR kazanımı korunur),
+#   * SOLO'da duo_check FAIL'i yalnız gerçek tek-speaker ihlali sayılır.
+QA_CORE_REQUIRED_CHECKS = frozenset({
+    "fact_check", "model_check", "video_check", "current_data_check",
+    "narrative_axis_check", "tone_check", "viral_priority_check",
+    "length_check", "brand_check", "hook_check",
+})
+# DUO modunda çekirdeğe ek zorunlu script kontrolleri (mevcut DUO fail-closed
+# sözleşmesi): SOLO'da bunlar zorunlu değildir.
+QA_DUO_SCRIPT_REQUIRED_CHECKS = frozenset({"duo_check", "tts_check", "repetition_check"})
+# Sosyal varlık başına zorunlu kontroller: eksik/belirsiz sonucu yalnız o
+# varlığın teslimatını durdurur (çekirdek ve diğer varlık devam eder).
+QA_ASSET_REQUIRED_CHECKS = {
+    "caption": ("caption_check", "hashtag_check"),
+    "threads": ("threads_check",),
+}
+# Kapak kontrolünün FAIL'i zaten COVER_FAIL = nonblocking olduğundan eksikliği
+# de yalnız uyarı üretir; çekirdeği durdurmaz.
+QA_WARN_ONLY_CHECKS = frozenset({"cover_check", "visual_match_check"})
+QA_DOGRULANAMAYAN_DURUMLAR = frozenset({"MISSING", "UNKNOWN"})
+
+
+def _zorunlu_cekirdek_kontrolleri(expected_mode):
+    """Mod için gerçekten gerekli çekirdek kontrolleri döndürür."""
+    kontroller = set(QA_CORE_REQUIRED_CHECKS)
+    if str(expected_mode or "").strip().upper() == "DUO":
+        kontroller |= QA_DUO_SCRIPT_REQUIRED_CHECKS | QA_DUO_ONLY_CHECKS
+    return kontroller
+
+
+def _qa_kontrol_durumu(value):
+    """Kontrol sonucunu PASS / FAIL / UNKNOWN / MISSING olarak ayırır.
+
+    * FAIL: kontrol çalıştı ve başarısız oldu (açık başarısızlık sinyali).
+    * PASS: kontrol çalıştı ve gerekçeli tek açık PASS hükmüyle başarılı oldu.
+    * UNKNOWN: alan var ama hükmü yorumlanamıyor (çıplak "PASS", "ok",
+      "belirsiz", ikinci hüküm taşıyan metin ...).
+    * MISSING: alan hiç yok/boş — kontrol çalıştırılmamış sayılır.
+    UNKNOWN ve MISSING hiçbir koşulda PASS kabul edilmez.
+    """
+    if value is None:
+        return "MISSING"
+    if not isinstance(value, str):
+        return "UNKNOWN"
+    if not value.strip():
+        return "MISSING"
+    if _qa_check_fail_mi(value):
+        return "FAIL"
+    if _qa_check_pass_mi(value) and _qa_acik_karar_mi(value):
+        return "PASS"
+    return "UNKNOWN"
+
+
+def _qa_kontrol_durumu_eksik_mi(value):
+    return _qa_kontrol_durumu(value) in QA_DOGRULANAMAYAN_DURUMLAR
+
 
 def _qa_check_fail_mi(value):
     return bool(re.match(r"\s*(FAIL|BAŞARISIZ|❌)", str(value or ""), re.IGNORECASE))
@@ -912,6 +979,17 @@ def _qa_sosyal_retleri_guncelle(bekleyen, qa_state, targets_raw):
             (check, kind) for check, kind in tuple(checks)
             if _qa_sosyal_pass_kapsiyor_mu(check, qa_state.get(check), asset)
         )
+    # PR-B: Zorunlu sosyal kontrolü eksik/belirsiz (MISSING/UNKNOWN) gelen varlık
+    # otomatik PASS sayılmaz; aynı kontrolün gerekçeli PASS'i gelene dek gerçek
+    # durumuyla (missing/unknown) ret olarak karantinada kalır. Çekirdek ve
+    # diğer varlık etkilenmez.
+    for asset, kontroller in (qa_state.get("missing_required_checks") or {}).items():
+        mevcut = bekleyen.get(asset)
+        if mevcut is None:
+            continue
+        for check in kontroller:
+            if not any(k == check for k, _ in mevcut):
+                mevcut.add((check, _qa_kontrol_durumu(qa_state.get(check)).lower()))
     hints = set(targets_raw)
     fact_checks = [check for check in QA_FACT_CHECKS if _qa_check_fail_mi(qa_state.get(check))]
     for check in fact_checks:
@@ -1360,12 +1438,14 @@ def _qa_dogrulanamadi(error_type, reason, log):
         "empty_response": "boş yanıt döndü",
         "parse_error": "JSON yanıtı parse edilemedi",
         "schema_error": "yanıt QA şemasına uymuyor",
+        "missing_check": "zorunlu kontrol eksik/belirsiz",
     }
     models = {
         "api_error": "qa-unavailable",
         "empty_response": "qa-empty-response",
         "parse_error": "qa-parse-error",
         "schema_error": "qa-schema-error",
+        "missing_check": "qa-missing-check",
     }
     log(f"❌ Final QA {labels[error_type]} ({reason}); QA PASS verilmedi, kalite kontrolü doğrulanamadı.")
     return {
@@ -1479,6 +1559,36 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
             "narrative_axis_check tek bir PASS/FAIL hükmü ve metne bağlı kısa gerekçe içermiyor",
             log,
         )
+    # PR-B (Issue #21/B2): ZORUNLU ÇEKİRDEK KONTROLLERİ eksik/çalıştırılmamış/
+    # yorumlanamamışken üretim PASS alamaz. Şema doğrulamasından ÖNCE yapılır
+    # (eksen deseni) ki eksik alan adıyla raporlansın. DUO'nun altı script
+    # kontrolü (hook/duo/tts/repetition/arc/payoff) kendi fail-closed döngüsüyle
+    # korunduğu için bu blokta atlanır; SOLO'da o altı kontrol zorunlu değildir.
+    # Bu bir "yenileme hedefi" değildir: içerik yenilenerek kapatılamaz,
+    # fail-closed duruş gerekir (BLOCK_CORE).
+    expected_mode = _beklenen_gercek_mod(duo_plan, duo_script) if (duo_plan or duo_script) else "DUO"
+    # DUO'nun altı script kontrolü yalnız aşağıdaki fail-closed döngü gerçekten
+    # çalışacaksa (duo argümanları varken) buradan atlanır; aksi hâlde bu blok
+    # onları da kapatır ki hiçbir zorunlu kontrol doğrulanmadan PASS kalmasın.
+    duo_kendi_kontrolleri = (
+        {"hook_check", "curiosity_arc_check", "payoff_check",
+         "duo_check", "tts_check", "repetition_check"}
+        if expected_mode == "DUO" and (duo_plan or duo_script) else set()
+    )
+    eksik_cekirdek = [
+        check for check in sorted(_zorunlu_cekirdek_kontrolleri(expected_mode))
+        if check not in duo_kendi_kontrolleri
+        and _qa_kontrol_durumu_eksik_mi(result.get(check))
+    ]
+    if eksik_cekirdek:
+        ilk = eksik_cekirdek[0]
+        ek = f"; ayrıca eksik/belirsiz: {', '.join(eksik_cekirdek[1:])}" if len(eksik_cekirdek) > 1 else ""
+        return _qa_dogrulanamadi(
+            "missing_check",
+            f"zorunlu çekirdek kontrolü {ilk} ({_qa_kontrol_durumu(result.get(ilk))}) "
+            "tek açık PASS/FAIL hükmü taşımıyor" + ek,
+            log,
+        )
     try:
         validate_structured_output(result, QA_SCHEMA, "Final QA")
     except StructuredOutputValidationError as exc:
@@ -1490,7 +1600,6 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
     if not _qa_overall_acik_karar_mi(overall_raw):
         return _qa_dogrulanamadi("schema_error", "overall alanı tek açık PASS/FAIL kararı değil", log)
     overall = _qa_overall_coz(result)
-    expected_mode = _beklenen_gercek_mod(duo_plan, duo_script) if (duo_plan or duo_script) else "DUO"
     if expected_mode == "DUO" and (duo_plan or duo_script):
         for check in (
             "hook_check", "curiosity_arc_check", "payoff_check",
@@ -1535,6 +1644,35 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
                 log(
                     "⚠️ QA overall PASS dedi ama narrative_axis_check açık PASS hükmü taşımıyor "
                     f"({str(axis_karari)[:80]}); eksen denetimi değerlendirilmemiş sayılıyor, üretim geçmiyor."
+                )
+    # PR-B: ZORUNLU SOSYAL KONTROLLERİ eksik/belirsizse yalnız o varlık
+    # doğrulanmamış sayılır (`missing_required_checks`); `_qa_sosyal_retleri_
+    # guncelle` bunu karantina olarak kaydeder. Çekirdek ve diğer varlık bu
+    # durumda durmaz. Kapak kontrolleri nonblocking olduğundan yalnız uyarılır.
+    eksik_sosyal = {}
+    for asset, kontroller in QA_ASSET_REQUIRED_CHECKS.items():
+        eksik = [c for c in kontroller if _qa_kontrol_durumu_eksik_mi(result.get(c))]
+        if eksik:
+            eksik_sosyal[asset] = eksik
+    eksik_kapak = [
+        c for c in sorted(QA_WARN_ONLY_CHECKS) if _qa_kontrol_durumu_eksik_mi(result.get(c))
+    ]
+    if eksik_sosyal or eksik_kapak:
+        result = dict(result)
+        if eksik_sosyal:
+            result["missing_required_checks"] = eksik_sosyal
+            if callable(log):
+                log(
+                    "⚠️ Zorunlu sosyal kontrol sonucu eksik/belirsiz: "
+                    + "; ".join(f"{asset}: {', '.join(kontroller)}" for asset, kontroller in sorted(eksik_sosyal.items()))
+                    + " — ilgili çıktı doğrulanmamış sayılacak (karantina)."
+                )
+        if eksik_kapak:
+            result["unverified_checks"] = sorted(set(result.get("unverified_checks") or []) | set(eksik_kapak))
+            if callable(log):
+                log(
+                    f"⚠️ Kapak kontrolü eksik/belirsiz ({', '.join(eksik_kapak)}); "
+                    "kapak katmanı nonblocking olduğu için üretim uyarıyla devam ediyor."
                 )
     return result, model
 

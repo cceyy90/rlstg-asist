@@ -360,9 +360,21 @@ def test_target_only_social_rejection_has_unknown_class_and_is_quarantined(tmp_p
 
 
 def test_real_qa_validation_and_decision_with_fake_router(tmp_path):
+    # PR-B (Issue #21/B2) sonrası fixture: zorunlu çekirdek/sosyal kontroller
+    # açık gerekçeli PASS taşır; testin özü (olgusal FACT_FAIL → yalnız caption
+    # karantinada, çekirdek devam) değişmez.
     qa = {
         "overall": "FAIL", "regeneration_targets": ["FACT_FAIL"],
         "fact_check": "FAIL: caption içinde doğrulanmamış fiyat var",
+        "model_check": "PASS: başka model verisi karışmadı",
+        "video_check": "PASS: videoda görülmeyen olay anlatılmıyor",
+        "current_data_check": "PASS: zamanla duyarlı bilgiler tutarlı",
+        "hook_check": "PASS: açılış vaadi somut",
+        "length_check": "PASS: kelime sayısı hedef aralıkta",
+        "brand_check": "PASS: samimi ton korunuyor",
+        "caption_check": "PASS: caption kurallara uygun",
+        "hashtag_check": "PASS: tam 5 hashtag",
+        "threads_check": "PASS: 500 karakter altında",
         "tone_check": "PASS: ton seçilen stile uyuyor",
         "viral_priority_check": "PASS: hikâye seçilen açıya uyuyor",
         "narrative_axis_check": "PASS: anlatı ekseni verilen kanıta uyuyor",

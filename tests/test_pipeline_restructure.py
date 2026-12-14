@@ -138,6 +138,13 @@ def _agentic_result(wav, mode="DUO"):
 
 def _qa_pass():
     return {
+        # PR-B (Issue #21/B2) sözleşmesi: zorunlu çekirdek (olgusal aile,
+        # eksen, ton/viral, uzunluk, marka, kanca) + zorunlu sosyal (caption/
+        # hashtag/threads) kontrolleri açık gerekçeli PASS hükmü taşır.
+        "fact_check": "PASS: içerikteki iddialar Fact Lock ile uyumlu",
+        "model_check": "PASS: başka model verisi karışmadı, kullanıcı notu korunuyor",
+        "video_check": "PASS: videoda görülmeyen olay anlatılmıyor",
+        "current_data_check": "PASS: zamanla duyarlı bilgiler Fact Lock ile tutarlı",
         "tone_check": "PASS: seçilen ton korunuyor",
         "viral_priority_check": "PASS: ana açı merkezde",
         "hook_check": "PASS: somut vaat var ve cevap hemen verilmiyor",
@@ -146,6 +153,13 @@ def _qa_pass():
         "duo_check": "PASS: diyalog karşılıklı ve doğal",
         "tts_check": "PASS: söz alma ritmi doğal, TTS transkripti korunuyor",
         "repetition_check": "PASS: gereksiz tekrar yok",
+        "length_check": "PASS: kelime sayısı hedef aralıkta",
+        "brand_check": "PASS: samimi halk ağzı tonu korunuyor",
+        "cover_check": "PASS: kapak başlığı ilk cümleyi tekrar etmiyor",
+        "visual_match_check": "PASS: seçilen hook görsel akışla uyumlu",
+        "caption_check": "PASS: caption katman ve karakter kurallarına uygun",
+        "hashtag_check": "PASS: tam 5 hashtag, yasaklı etiket yok",
+        "threads_check": "PASS: 500 karakter altında, tartışma başlatan metin",
         # Ocak 2026: narrative_axis_check final QA şemasında ZORUNLU; eksik
         # fixture gerçek QA akışında doğrulanamaz sayılır (fail-closed).
         "narrative_axis_check": "PASS: eksen kilidiyle uyumlu, kanıtsız teknik iddia yok",
@@ -685,9 +699,23 @@ class FinalQaFailureTests(unittest.TestCase):
                 self.assertTrue(any("QA PASS verilmedi" in line for line in logs))
 
     def test_solo_qa_does_not_require_duo_trio_or_explicit_duo_verdict(self):
+        # PR-B (Issue #21/B2) sonrası fixture: zorunlu çekirdek (olgusal aile,
+        # eksen, ton/viral, uzunluk, marka, kanca) ve sosyal kontroller açık
+        # gerekçeli PASS taşır; testin özü değişmez — SOLO'da duo/tts/repetition
+        # üçlüsü zorunlu değildir (eksik/ambiguöz/yorumlanamayan hâli PASS'i engellemez).
         base = {
-            "tone_check": "PASS",
-            "viral_priority_check": "PASS",
+            "fact_check": "PASS: içerikteki iddialar Fact Lock ile uyumlu",
+            "model_check": "PASS: başka model verisi karışmadı",
+            "video_check": "PASS: videoda görülmeyen olay anlatılmıyor",
+            "current_data_check": "PASS: zamanla duyarlı bilgiler tutarlı",
+            "tone_check": "PASS: seçilen ton korunuyor",
+            "viral_priority_check": "PASS: ana açı merkezde",
+            "hook_check": "PASS: açılış üç saniyesi merak uyandırıyor",
+            "length_check": "PASS: kelime sayısı hedef aralıkta",
+            "brand_check": "PASS: samimi ton korunuyor",
+            "caption_check": "PASS: caption kurallara uygun",
+            "hashtag_check": "PASS: tam 5 hashtag",
+            "threads_check": "PASS: 500 karakter altında",
             "narrative_axis_check": "PASS: eksen kilidiyle uyumlu, kanıtsız teknik iddia yok",
             "overall": "PASS",
             "regeneration_targets": [],
