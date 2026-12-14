@@ -338,6 +338,151 @@ def _forensic_analiz_calistir(router, video_bytes, mime_type, analiz_notlari, su
     )
 
 
+_KANONIK_FACT_DURUMLARI = {"OBSERVED", "VERIFIED", "INFERENCE", "UNKNOWN", "CONTRADICTED"}
+_BOS_KAYNAK_DEGERLERI = {"", "unknown", "unkown", "bilinmiyor", "bilinmeyen", "belirsiz", "n/a", "na", "none", "null", "-", "yok"}
+
+
+def _kaynak_metni_var_mi(value) -> bool:
+    return str(value or "").strip().casefold() not in _BOS_KAYNAK_DEGERLERI
+
+
+def _fact_evidence_listesi(raw):
+    items = raw if isinstance(raw, list) else [raw] if isinstance(raw, dict) else []
+    evidence = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kaynak = _text(item.get("source")) or _text(item.get("source_name")) or _text(item.get("title"))
+        url = _text(item.get("url")) or _text(item.get("source_url")) or _text(item.get("href"))
+        if not (kaynak or url):
+            continue
+        temiz = {
+            "source": kaynak or url,
+            "url": url,
+            "source_type": _text(item.get("source_type")),
+            "note": _text(item.get("note")) or _text(item.get("excerpt")) or _text(item.get("summary")),
+            "supports": _text(item.get("supports")) or _text(item.get("stance")),
+        }
+        evidence.append({k: v for k, v in temiz.items() if v})
+    return evidence
+
+
+def _fact_provenance_var_mi(fact: dict) -> bool:
+    if _kaynak_metni_var_mi(fact.get("source")) or _kaynak_metni_var_mi(fact.get("source_url")):
+        return True
+    return bool(_fact_evidence_listesi(fact.get("evidence") or fact.get("sources")))
+
+
+def _kaynak_ozetini_yaz(fact: dict, evidence: list) -> None:
+    if not evidence:
+        return
+    ilk = evidence[0]
+    if not _kaynak_metni_var_mi(fact.get("source")):
+        fact["source"] = ilk.get("source") or ilk.get("url") or ""
+    if not _kaynak_metni_var_mi(fact.get("source_url")) and _kaynak_metni_var_mi(ilk.get("url")):
+        fact["source_url"] = _text(ilk.get("url"))
+    if not _text(fact.get("source_type")) and ilk.get("source_type"):
+        fact["source_type"] = ilk["source_type"]
+    if len(evidence) > 1:
+        ozet = []
+        for item in evidence[:4]:
+            parca = item.get("source") or item.get("url") or "kaynak"
+            destek = item.get("supports")
+            if destek:
+                parca = f"{parca} ({destek})"
+            ozet.append(parca)
+        fact["source_summary"] = "; ".join(ozet)
+
+
+def _normalize_fact_lock(fact_state, log=None) -> dict:
+    """Fact Lock'ta kaynak izini korur; kaynağı olmayan iddiayı VERIFIED bırakmaz.
+
+    Amaç sıfır belirsizlik değil: belirsizliğin yalnızca etkilenen iddiayı
+    etkilemesi ve sonraki aşamalarda kaybolmamasıdır.
+    """
+    state = dict(_object_state_or_empty(fact_state))
+    raw_facts = state.get("facts")
+    if isinstance(raw_facts, dict):
+        raw_facts = [raw_facts]
+    elif not isinstance(raw_facts, list):
+        raw_facts = []
+
+    downgraded = []
+    normalized = []
+    for item in raw_facts:
+        if not isinstance(item, dict):
+            continue
+        fact = dict(item)
+        text = _text(fact.get("fact"))
+        if not text:
+            continue
+        fact["fact"] = text
+
+        status = _text(fact.get("status")).upper() or "UNKNOWN"
+        if status not in _KANONIK_FACT_DURUMLARI:
+            status = "UNKNOWN"
+        fact["status"] = status
+
+        evidence = _fact_evidence_listesi(fact.get("evidence") or fact.get("sources"))
+        if evidence:
+            fact["evidence"] = evidence
+            _kaynak_ozetini_yaz(fact, evidence)
+
+        source_val = _text(fact.get("source")) if _kaynak_metni_var_mi(fact.get("source")) else ""
+        source_url = _text(fact.get("source_url")) if _kaynak_metni_var_mi(fact.get("source_url")) else ""
+        if source_val:
+            fact["source"] = source_val
+        elif source_url:
+            fact["source"] = source_url
+        else:
+            fact.pop("source", None)
+        if source_url:
+            fact["source_url"] = source_url
+        else:
+            fact.pop("source_url", None)
+
+        if fact["status"] == "OBSERVED" and not _fact_provenance_var_mi(fact):
+            fact["source"] = "Forensic video analysis"
+            fact["source_type"] = _text(fact.get("source_type")) or "video"
+            fact["confidence"] = _text(fact.get("confidence")) or "high"
+
+        if fact["status"] == "VERIFIED" and not _fact_provenance_var_mi(fact):
+            fact["status"] = "INFERENCE"
+            fact["confidence"] = "low"
+            fact["provenance_status"] = "missing_source"
+            downgraded.append(text[:80])
+
+        if fact["status"] == "CONTRADICTED" and not _fact_provenance_var_mi(fact):
+            # Çelişki statüsünü gizleme; sadece kaynağı eksik işaretle.
+            fact["confidence"] = _text(fact.get("confidence")) or "low"
+            fact["provenance_status"] = "missing_source"
+
+        normalized.append(fact)
+
+    state["facts"] = normalized
+    if downgraded and callable(log):
+        log(
+            "⚠️ Kaynak izi eksik VERIFIED iddia(lar) INFERENCE'a indirildi "
+            f"({len(downgraded)}): {' | '.join(downgraded[:3])}"
+        )
+
+    # Sinyaller fact'leri taşır; fact metni yoksa boş bırakmayalım ama
+    # var olan yapıyı da bozmayalım.
+    sinyaller = state.get("turkiye_ilgi_sinyalleri")
+    if isinstance(sinyaller, list):
+        temiz_sinyaller = []
+        for item in sinyaller:
+            if not isinstance(item, dict):
+                continue
+            kopya = dict(item)
+            bulgu = _text(kopya.get("bulgu"))
+            if bulgu:
+                kopya["bulgu"] = bulgu
+            temiz_sinyaller.append(kopya)
+        state["turkiye_ilgi_sinyalleri"] = temiz_sinyaller
+    return state
+
+
 def _research_observed_fallback(video_state, exc, log):
     """Dış doğrulama tamamen başarısızsa yeni iddia üretmeden, yalnızca videoda
     gözlenen gerçeklerle güvenli Fact Lock."""
@@ -402,6 +547,7 @@ def _research_calistir(router, video_state, log, kullanici_notu=""):
             )
     except Exception as exc:
         result, model = _research_observed_fallback(video_state, exc, log), "forensic-fallback"
+        result = _normalize_fact_lock(result, log)
         return vergi_kilidini_uygula(result, otv_kilidi_hesapla(result, web_sonuclari, video_state), log), model
 
     result = _object_state_or_empty(result)
@@ -411,6 +557,7 @@ def _research_calistir(router, video_state, log, kullanici_notu=""):
         # boş-state korumasının üretim başındaki eşleniği).
         result = _research_observed_fallback(video_state, ValueError("Fact Lock modeli boş state döndürdü"), log)
         model = "forensic-fallback"
+    result = _normalize_fact_lock(result, log)
     kilit = otv_kilidi_hesapla(result, web_sonuclari, video_state)
     if kilit.get("durum") != "KESIN":
         ek = otv_ek_arastirma(video_state, log)
