@@ -20,6 +20,7 @@ import shutil
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
 from core.agentic import (
     _asiri_yukte_atla_mi, _istek_profili, _beklenen_gercek_mod, _coerce_positive_float,
@@ -348,9 +349,24 @@ def _kaynak_metni_var_mi(value) -> bool:
 
 def _izlenebilir_url_mi(value) -> bool:
     url = _text(value)
-    if url.casefold() in _BOS_KAYNAK_DEGERLERI:
+    if not url or url.casefold() in _BOS_KAYNAK_DEGERLERI:
         return False
-    return url.startswith(("https://", "http://"))
+    if any(ch.isspace() for ch in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    hostname = parsed.hostname
+    if not parsed.netloc or not hostname:
+        return False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
+    return True
 
 
 def _fact_evidence_listesi(raw):

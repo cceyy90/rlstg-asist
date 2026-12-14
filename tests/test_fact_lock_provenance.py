@@ -361,6 +361,47 @@ class TraceableUrlProvenanceTests(unittest.TestCase):
         self.assertNotIn("provenance_status", fact)
 
 
+class TraceableUrlValidationTests(unittest.TestCase):
+    def test_rejects_missing_host_and_whitespace_urls(self):
+        from core.pipeline import _izlenebilir_url_mi
+
+        for value in ("https://", "http://", "https:///path", "   ", "\nhttps://\t"):
+            with self.subTest(value=value):
+                self.assertFalse(_izlenebilir_url_mi(value))
+
+    def test_rejects_malformed_or_non_http_urls(self):
+        from core.pipeline import _izlenebilir_url_mi
+
+        for value in ("not-a-url", "ftp://example.com/spec", "http:///only-path", "https://exa mple.com"):
+            with self.subTest(value=value):
+                self.assertFalse(_izlenebilir_url_mi(value))
+
+    def test_invalid_port_or_parse_error_returns_false(self):
+        from core.pipeline import _izlenebilir_url_mi
+
+        # Port parse hatası (ValueError) güvenli biçimde False dönmeli.
+        self.assertFalse(_izlenebilir_url_mi("https://example.com:99999/path"))
+        self.assertFalse(_izlenebilir_url_mi("http://["))
+
+    def test_valid_http_https_urls_are_accepted(self):
+        from core.pipeline import _izlenebilir_url_mi
+
+        for value in ("https://oem.test/spec", "http://example.com", "https://example.com:8080/path?q=1"):
+            with self.subTest(value=value):
+                self.assertTrue(_izlenebilir_url_mi(value))
+
+    def test_invalid_scheme_source_url_does_not_verify_fact(self):
+        state = {
+            "facts": [
+                {"fact": "Menzil 500 km.", "status": "VERIFIED", "source": "Resmi site", "source_url": "ftp://oem.test/spec"},
+            ]
+        }
+        out = _normalize_fact_lock(state, lambda m: None)
+        fact = out["facts"][0]
+        self.assertEqual("INFERENCE", fact["status"])
+        self.assertEqual("missing_traceable_url", fact["provenance_status"])
+
+
 class ResearchPromptSchemaTests(unittest.TestCase):
     def test_research_prompt_kaynak_izi_talimatini_icerir(self):
         from core.prompts import research_promptunu_olustur
