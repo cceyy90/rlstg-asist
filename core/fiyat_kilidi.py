@@ -12,6 +12,7 @@ seslendirme/kapak/caption metinlerine ZORUNLU kılar; fiyat yoksa sessiz kalır.
 Vergi/ÖTV oranı işine karışmaz (o iş core.otv_kilidi'dedir).
 """
 import re
+from urllib.parse import urlsplit
 
 # "1.325.000 TL", "1.325.000TL", "850 bin TL", "1.3 milyon TL", "1325000 TL",
 # "1.325.000 ₺", "950.000 lira"
@@ -76,25 +77,75 @@ def metindeki_tl_tutarlar(metin) -> list:
     return tutarlar
 
 
-def turkiye_fiyati_metni(fact_state) -> str:
-    """Fact Lock'ta doğrulanmış, TL cinsinden somut fiyat metnini döner.
+def _izlenebilir_url_mi(value) -> bool:
+    url = str(value or "").strip()
+    if not url or any(ch.isspace() for ch in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+            return False
+        _ = parsed.port
+    except ValueError:
+        return False
+    return True
 
-    Yalnızca `turkiye_fiyati` ve OBSERVED/VERIFIED fact'ler taranır; yurt dışı
-    fiyatı / kur karşılığı (USD, EUR) asla Türkiye fiyatı olarak döndürülmez.
+
+def _factin_izlenebilir_kaynagi_var_mi(fact) -> bool:
+    """Fiyat dayanağının kendisinde HTTP(S) izlenebilir kaynak bulunmalı."""
+    for key in ("source_url", "source"):
+        if _izlenebilir_url_mi(fact.get(key)):
+            return True
+    raw = fact.get("evidence") or fact.get("sources")
+    items = raw if isinstance(raw, list) else [raw] if isinstance(raw, dict) else []
+    return any(
+        _izlenebilir_url_mi(item.get(key))
+        for item in items if isinstance(item, dict)
+        for key in ("url", "source_url", "href", "source", "source_name", "title")
+    )
+
+
+def turkiye_fiyati_metni(fact_state) -> str:
+    """Yalnız Türkiye satışı VAR iken kanıtlanmış TL fiyat metnini döner.
+
+    `turkiye_fiyati` üst alanı Research modelinin özeti, kanıt değildir. Sayısal
+    özet yalnız aynı TL tutarını taşıyan, HTTP(S) kaynak izi olan VERIFIED bir
+    Fact Lock girdisiyle desteklenirse kabul edilir; dönüşte özeti değil dayanak
+    fact'in metni kullanılır. Özet boşsa da yalnız böyle bir VERIFIED fact yedeği
+    kullanılabilir. OBSERVED fiyatlar ve kaynaksız VERIFIED iddialar fiyat kanıtı
+    sayılmaz.
     """
     if not isinstance(fact_state, dict):
         return ""
+    if str(fact_state.get("turkiye_satis_durumu") or "").strip().upper() != "VAR":
+        return ""
+
     alan = str(fact_state.get("turkiye_fiyati") or "").strip()
-    if alan and metindeki_tl_tutarlar(alan) and not _yurt_disi_fiyati_mi(alan):
-        return alan
-    for fact in fact_state.get("facts") or []:
+    alan_tutarlari = set(metindeki_tl_tutarlar(alan))
+    if alan and (not alan_tutarlari or _yurt_disi_fiyati_mi(alan)):
+        # Bilinmiyor/negatif/yurt dışı özeti, facts[] yedeğiyle sessizce
+        # çelişkiye düşürülmesin.
+        return ""
+
+    facts = fact_state.get("facts") or []
+    if isinstance(facts, dict):
+        facts = [facts]
+    if not isinstance(facts, list):
+        return ""
+    for fact in facts:
         if not isinstance(fact, dict):
             continue
-        if str(fact.get("status") or "").strip().upper() not in ("VERIFIED", "OBSERVED"):
+        if str(fact.get("status") or "").strip().upper() != "VERIFIED":
+            continue
+        if not _factin_izlenebilir_kaynagi_var_mi(fact):
             continue
         metin = str(fact.get("fact") or "").strip()
-        if metin and metindeki_tl_tutarlar(metin) and not _yurt_disi_fiyati_mi(metin):
-            return metin
+        fact_tutarlari = set(metindeki_tl_tutarlar(metin))
+        if not metin or not fact_tutarlari or _yurt_disi_fiyati_mi(metin):
+            continue
+        if alan_tutarlari and not alan_tutarlari.issubset(fact_tutarlari):
+            continue
+        return metin
     return ""
 
 

@@ -1242,19 +1242,52 @@ def _critic_calistir(router, script_state, hook_state, log, qa_geri_bildirimi=""
     )
 
 
-def _metadata_gen_calistir(router, script_state, hook_state, fact_state, log, ton=None, production_notes=""):
+def _metadata_editorial_ozeti(editorial_state):
+    """Metadata'ya yalnız seçilmiş ana açı için gereken kısa editorial bağlamı ver."""
+    editorial = _object_state_or_empty(editorial_state)
+    if not editorial:
+        return {}
+    summary = {
+        key: editorial[key]
+        for key in (
+            "selected_story_category", "core_story", "selection_rationale",
+            "why_it_matters", "primary_facts", "audience_trigger",
+        )
+        if editorial.get(key) not in (None, "", [])
+    }
+    options = editorial.get("story_options")
+    try:
+        index = int(editorial.get("selected_story_index"))
+    except (TypeError, ValueError):
+        index = -1
+    if isinstance(options, list) and 0 <= index < len(options) and isinstance(options[index], dict):
+        selected = options[index]
+        summary["selected_story"] = {
+            key: selected[key]
+            for key in ("isim", "kategori", "dayanak")
+            if selected.get(key) not in (None, "")
+        }
+    return summary
+
+
+def _metadata_gen_calistir(
+    router, script_state, hook_state, fact_state, log, ton=None,
+    production_notes="", editorial_state=None,
+):
     kullanici_notu = kullanici_notu_temizle(production_notes)
     # Caption + hashtag kuralları caption_prompt.txt'teki TEK KAYNAK prompttan
     # gelir (700-850 karakter, TAM 5 hashtag, Fact Lock sınırları, artifact yasağı)
-    # + reels_baslik talimatı. Eski 2 satırlık prompt kuralsız çıktı ürettiği
-    # için kaldırıldı (Eylül 2026: kısa caption + 7 hashtag).
+    # + reels_baslik talimatı. Asıl Metadata ajanı da artık seçilmiş editorial
+    # açıyı görür; model/API çağrısı veya seri bağımlılık eklenmez.
     prompt = (
         metadata_promptunu_olustur(ton) + vergi_kilidi_talimati(fact_state) + fiyat_talimati(fact_state)
         + kullanici_notu_kurallari(kullanici_notu)
     )
+    editorial_summary = _metadata_editorial_ozeti(editorial_state)
     content = girdi_birlestir(
         durumu_metne_donustur('HOOK', hook_state),
         durumu_metne_donustur('SCRIPT', script_state),
+        durumu_metne_donustur('EDITORIAL BRIEF (seçilmiş ana açı)', editorial_summary),
         durumu_metne_donustur('FACT LOCK', fact_state),
         kullanici_notu_icerik(kullanici_notu)
     )
@@ -1565,11 +1598,17 @@ def _arka_plan_baslat(fn, ad):
     return future
 
 
-def _metadata_arka_planda_baslat(router, script_state, hook_state, fact_state, log, ton=None, production_notes=""):
+def _metadata_arka_planda_baslat(
+    router, script_state, hook_state, fact_state, log, ton=None,
+    production_notes="", editorial_state=None,
+):
     def _calistir():
         return _istege_bagli_ajan(
             log, "🏷️ Metadata Generator Ajan",
-            lambda: _metadata_gen_calistir(router, script_state, hook_state, fact_state, log, ton=ton, production_notes=production_notes),
+            lambda: _metadata_gen_calistir(
+                router, script_state, hook_state, fact_state, log, ton=ton,
+                production_notes=production_notes, editorial_state=editorial_state,
+            ),
             {},
             router=router,
             atlanabilir=True,
@@ -2555,7 +2594,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
 
         # Metadata yalnız senaryoya bağlıdır (TTS'e değil): TTS (~45 sn) ile
         # EŞZAMANLI başlatılır; seri çalıştırmada ~15 sn ek bekleme yaratıyordu.
-        metadata_future = _metadata_arka_planda_baslat(router, script_state, hook_state, fact_state, log, ton=ton, production_notes=kullanici_notu)
+        metadata_future = _metadata_arka_planda_baslat(
+            router, script_state, hook_state, fact_state, log, ton=ton,
+            production_notes=kullanici_notu, editorial_state=editorial_state,
+        )
 
         # TTS Üretimi
         ses_dosyasi = gecici_ses_yolu()

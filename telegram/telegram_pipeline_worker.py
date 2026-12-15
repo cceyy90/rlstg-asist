@@ -15,12 +15,12 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import requests
 
 from core.config import SES_HIZ_CARPANI, TON_DENGELI, TON_EGLENCE, TON_BILGI, TON_TEKNIK, TELEGRAM_VIDEO_MAX_MB, TELEGRAM_INPUT_WARN_MB
-from core.pipeline import MAX_QA_REGEN, SOCIAL_QA_EXTRA_REGEN, pipeline_calistir, metin_pipeline_calistir
+from core.pipeline import CAPTION_AZAM_KARAKTER, MAX_QA_REGEN, SOCIAL_QA_EXTRA_REGEN, pipeline_calistir, metin_pipeline_calistir
 from core.router import INLINE_VIDEO_MAKS_MB, SmartRouter
 from core.media import video_suresini_al, dosya_boyutu_mb, telegram_limitine_sigdir
 from core.prompts import kullanici_notu_temizle
 from core.dikey import analiz_kopyasi_olustur
-from core.social_fallbacks import caption_fallback, limit_threads_text, threads_fallback, text as _text
+from core.social_fallbacks import looks_like_artifact, text as _text
 
 
 def _token():
@@ -109,6 +109,7 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
     editorial = result.get("editorial_brief") if isinstance(result.get("editorial_brief"), dict) else {}
     pipeline_state = result.get("pipeline_state") if isinstance(result.get("pipeline_state"), dict) else {}
     reels_state = pipeline_state.get("reels_state") if isinstance(pipeline_state.get("reels_state"), dict) else {}
+    qa_result = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
     document = {
         "source": source,
         "content_tone": tone_key,
@@ -116,8 +117,11 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
         "selected_story_category": editorial.get("selected_story_category"),
         "priority_audit": editorial.get("_runtime_priority_audit"),
         "turkiye_ilgi_kancasi": reels_state.get("turkiye_ilgi_kancasi"),
-        "qa": result.get("qa_result", {}),
+        "qa": qa_result,
         "qa_pass": result.get("qa_pass"),
+        "reels_title": result.get("reels_baslik", ""),
+        "social_asset_provenance": result.get("social_asset_provenance") or qa_result.get("social_asset_provenance", {}),
+        "social_output_diagnostics": result.get("social_output_diagnostics") or qa_result.get("social_output_diagnostics", {}),
         "warnings": [_scrub(x) for x in (warnings or [])],
         "errors": [_scrub(x) for x in (errors or [])],
     }
@@ -225,8 +229,11 @@ def edit_message(message_id, text):
 
 
 def send_video(path, caption):
+    caption = str(caption or "")
+    if len(caption) > TELEGRAM_VIDEO_CAPTION_LIMIT:
+        raise ValueError("Video caption exceeds Telegram's limit; refusing to truncate QA-approved text.")
     with open(path, "rb") as fh:
-        r = requests.post(f"{_base()}/sendVideo", data={"chat_id": _chat_id(), "caption": caption[:TELEGRAM_VIDEO_CAPTION_LIMIT]}, files={"video": (Path(path).name, fh, "video/mp4")}, timeout=300)
+        r = requests.post(f"{_base()}/sendVideo", data={"chat_id": _chat_id(), "caption": caption}, files={"video": (Path(path).name, fh, "video/mp4")}, timeout=300)
     if not r.ok:
         raise _telegram_api_hatasi(r, "sendVideo")
 
@@ -436,6 +443,43 @@ def _qa_final_label(result):
     if nonblocking:
         return f"PASS (uyarılı: {', '.join(str(x) for x in nonblocking)})"
     return "PASS"
+
+
+def _social_provenance_lines(result):
+    """Readable report lines for local fallbacks and lossy normalization."""
+    result = result if isinstance(result, dict) else {}
+    qa = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
+    provenance = result.get("social_asset_provenance") or qa.get("social_asset_provenance") or {}
+    diagnostics = result.get("social_output_diagnostics") or qa.get("social_output_diagnostics") or {}
+    if not isinstance(provenance, dict):
+        provenance = {}
+    if not isinstance(diagnostics, dict):
+        diagnostics = {}
+    source_names = {"caption": "caption", "threads": "Threads"}
+    sources = []
+    truncations = []
+    for asset, label in source_names.items():
+        info = provenance.get(asset)
+        if isinstance(info, dict) and info.get("source"):
+            model = str(info.get("model") or "").strip()
+            suffix = f" ({_scrub(model)[:80]})" if model else ""
+            sources.append(f"{label}={_scrub(info['source'])}{suffix}")
+        detail = diagnostics.get(asset)
+        if not isinstance(detail, dict):
+            continue
+        flags = []
+        if detail.get("truncated"):
+            flags.append("kesildi")
+        if detail.get("incomplete"):
+            flags.append("cümle tamamlanmadı")
+        if flags:
+            truncations.append(f"{label}: {', '.join(flags)}")
+    lines = []
+    if sources:
+        lines.append("🧩 Sosyal üretim kaynağı: " + "; ".join(sources))
+    if truncations:
+        lines.append("✂️ Sosyal metin kesim durumu: " + "; ".join(truncations))
+    return lines
 
 
 def _qa_issue_lines(qa, limit=6):
@@ -650,6 +694,7 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     lines += [
         "",
         f"🎯 İçerik tonu: {TON_LABELS.get(tone_key, tone_key)}",
+        f"📝 Reels metadata başlığı: {str(result.get('reels_baslik') or 'Üretilmedi')[:120]}",
         _kullanici_notu_etiketi(kullanici_notu),
         _secilen_kapak_etiketi(result),
         _kapak_karesi_etiketi(result),
@@ -662,6 +707,7 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
         f"🔁 QA regeneration: {result.get('qa_regeneration_rounds', 0)} / {MAX_QA_REGEN}"
         + (f" (+{SOCIAL_QA_EXTRA_REGEN} sosyal, ayrı sayaç)" if SOCIAL_QA_EXTRA_REGEN else ""),
         f"✅ QA final: {_qa_final_label(result)}",
+        *_social_provenance_lines(result),
         *([_duo_aday_satiri(result)] if _duo_aday_satiri(result) else []),
         f"🎚️ Senkron: {result.get('sync_note') or _senkron_varsayilani(result)}",
     ]
@@ -755,9 +801,11 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
     lines += [
         "",
         f"🎯 İçerik tonu: {TON_LABELS.get(tone_key, tone_key)}",
+        f"📝 Reels metadata başlığı: {str(result.get('reels_baslik') or 'Üretilmedi')[:120]}",
         f"🗣️ Gerçek voice mode: {result.get('ses_modu') or 'Bilinmiyor'}",
         f"🎙️ Gerçek TTS sesi: {result.get('ses_modu_sesi') or result.get('kullanilan_ses_modeli') or result.get('secilen_ses_ingilizce') or 'Bilinmiyor'}",
         f"✅ QA final: {_qa_final_label(result)}",
+        *_social_provenance_lines(result),
         _secilen_kapak_etiketi(result),
         f"🎧 WAV hazır: {'Evet' if delivery_status.get('tts_wave') != 'not_available' and result.get('ses_basarili') else 'Hayır'}",
         "",
@@ -812,28 +860,6 @@ def _qa_text(qa_result):
         return json.dumps(qa_result, ensure_ascii=False, indent=2)
     except Exception:
         return str(qa_result)
-
-
-def _social_states(result):
-    """result dict'inden core.social_fallbacks'un istediği state'leri çıkarır."""
-    result = result if isinstance(result, dict) else {}
-    fact_state = result.get("fact_lock") if isinstance(result.get("fact_lock"), dict) else {}
-    editorial = result.get("editorial_brief") if isinstance(result.get("editorial_brief"), dict) else {}
-    video_state = (result.get("pipeline_state") or {}).get("video_state", {}) if isinstance(result.get("pipeline_state"), dict) else {}
-    return fact_state, editorial, video_state
-
-
-def _caption_with_hashtags(description, hashtags):
-    desc = str(description or "").strip()
-    tags = " ".join("#" + str(x).lstrip("#").strip() for x in (hashtags or []) if str(x).strip())
-    if not tags:
-        return desc[:TELEGRAM_VIDEO_CAPTION_LIMIT], bool(desc) and len(desc) > TELEGRAM_VIDEO_CAPTION_LIMIT
-    suffix = "\n\n" + tags
-    if len(suffix) >= TELEGRAM_VIDEO_CAPTION_LIMIT:
-        return suffix[-TELEGRAM_VIDEO_CAPTION_LIMIT:], bool(desc)
-    available = TELEGRAM_VIDEO_CAPTION_LIMIT - len(suffix)
-    truncated = len(desc) > available
-    return desc[:available].rstrip() + suffix, truncated
 
 
 def _threads_message(threads):
@@ -974,38 +1000,55 @@ def _setup_env(steps, loading_id):
 
 
 def _ensure_social_outputs(result, warnings):
-    """Caption/hashtags/threads boş ise core.social_fallbacks'un Fact Lock tabanlı
-    güvenli metinleriyle tamamlar (artifact kontrolü pipeline'da yapılır)."""
-    fact_state, editorial, video_state = _social_states(result)
+    """Teslimat için yalnız QA'nın gördüğü social text'i geçir; sonradan içerik üretme.
+
+    Pipeline içindeki fallback'ler QA'dan ÖNCE çalışır ve kaynakları QA'ya
+    bildirilir. Worker'da boş alanı doldurmak, QA'dan sonra yeni/denetlenmemiş
+    içerik eklemek olur; bu sınırda eksik, artifact veya karantinadaki varlık
+    gönderilmez. Diğer bağımsız varlıklar ve video etkilenmez.
+    """
+    result = result if isinstance(result, dict) else {}
     caption_quarantined = _social_quarantined(result, "caption")
     threads_quarantined = _social_quarantined(result, "threads")
+    diagnostics = result.get("social_output_diagnostics")
+    diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
+    caption_diagnostics = diagnostics.get("caption") if isinstance(diagnostics.get("caption"), dict) else {}
+    threads_diagnostics = diagnostics.get("threads") if isinstance(diagnostics.get("threads"), dict) else {}
     caption = _text(result.get("reels_aciklamasi"))
-    hashtags = result.get("reels_hashtagleri") or []
-    if caption_quarantined:
-        caption, hashtags = "", []
-        result["reels_aciklamasi"], result["reels_hashtagleri"] = "", []
-        warnings.append("⚠️ Caption doğruluk açısından reddedildi veya doğrulanamadı; karantinada, gönderilmedi.")
-    elif not caption or not hashtags:
-        fallback_caption, fallback_hashtags = caption_fallback(fact_state, editorial, video_state)
-        if not caption:
-            caption = fallback_caption
-            result["reels_aciklamasi"] = caption
-            warnings.append("⚠️ Caption modeli boş döndü; Fact Lock tabanlı güvenli sosyal fallback kullanıldı.")
-        if not hashtags:
-            hashtags = fallback_hashtags
-            result["reels_hashtagleri"] = hashtags
-            warnings.append("⚠️ Hashtag modeli boş döndü; güvenli varsayılan hashtag seti kullanıldı.")
-    original_threads = _text(result.get("threads_aciklamasi"))
-    if threads_quarantined:
-        threads = ""
-        warnings.append("⚠️ Threads doğruluk açısından reddedildi veya doğrulanamadı; karantinada, gönderilmedi.")
+    hashtags = result.get("reels_hashtagleri")
+    hashtags = hashtags if isinstance(hashtags, list) else []
+    threads = _text(result.get("threads_aciklamasi"))
+
+    if result.get("qa_pass") is not True:
+        caption, hashtags, threads = "", [], ""
+        warnings.append("⚠️ Final QA PASS yok; QA tarafından onaylanmış sosyal metin teslim edilmedi.")
     else:
-        threads = limit_threads_text(original_threads)
-        if not threads:
-            threads = threads_fallback(fact_state, editorial, video_state)
-            warnings.append("⚠️ Threads modeli boş döndü; Fact Lock tabanlı güvenli sosyal fallback kullanıldı.")
-        if len(original_threads) > 500:
-            warnings.append("⚠️ Threads metni 500 karakter sınırına indirildi.")
+        if caption_quarantined:
+            caption, hashtags = "", []
+            warnings.append("⚠️ Caption reddedildi veya doğrulanamadı; karantinada, gönderilmedi.")
+        elif len(caption) > CAPTION_AZAM_KARAKTER:
+            caption, hashtags = "", []
+            warnings.append(
+                f"⚠️ QA sonrası caption {CAPTION_AZAM_KARAKTER} karakter sınırını aştı; kesilmeden teslim edilmedi."
+            )
+        elif caption_diagnostics.get("incomplete") or not caption or looks_like_artifact(caption):
+            caption, hashtags = "", []
+            warnings.append("⚠️ QA sonrası caption boş/eksik/artifact çıktı; yeni fallback üretilmedi ve teslim edilmedi.")
+        elif not hashtags:
+            caption = ""
+            warnings.append("⚠️ Hashtag QA girdisi yok; post-QA hashtag fallback'i eklenmedi, caption teslim edilmedi.")
+
+        if threads_quarantined:
+            threads = ""
+            warnings.append("⚠️ Threads reddedildi veya doğrulanamadı; karantinada, gönderilmedi.")
+        elif threads_diagnostics.get("incomplete") or not threads or looks_like_artifact(threads):
+            threads = ""
+            warnings.append("⚠️ QA sonrası Threads boş/eksik/artifact çıktı; yeni fallback üretilmedi ve teslim edilmedi.")
+        elif len(threads) > 500:
+            threads = ""
+            warnings.append("⚠️ QA'dan sonra Threads 500 karakter sınırını aştı; değiştirilmeyip teslim edilmedi.")
+
+    result["reels_aciklamasi"], result["reels_hashtagleri"] = caption, hashtags
     result["threads_aciklamasi"] = threads
     return caption, hashtags, threads
 

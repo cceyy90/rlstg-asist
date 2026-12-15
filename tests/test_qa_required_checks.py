@@ -266,6 +266,23 @@ def test_pipeline_calistir_eksik_cekirdek_kontrolde_render_yapmaz(tmp_path):
 
 # --- 7) Caption kontrolü eksikse video + güvenli Threads durmaz ---------------
 
+def test_final_qa_approved_social_text_is_not_relocked_after_qa(tmp_path):
+    calls = []
+
+    def lock_before_qa(_reels, caption, threads, _facts, _log):
+        calls.append((caption["reels_aciklamasi"], threads["threads_aciklamasi"]))
+        return caption, threads
+
+    with patch.object(pipeline, "_otv_sosyal_kilitle", side_effect=lock_before_qa):
+        result, _agentic_calls, _logs = _run_loop(
+            tmp_path, _full_qa("SOLO_FEMALE"), mode="SOLO_FEMALE",
+        )
+
+    assert len(calls) == 1, "social lock must run before QA, not mutate approved text after it"
+    assert result[8]["reels_aciklamasi"] == "Reddedilebilen caption"
+    assert result[9]["threads_aciklamasi"] == "Güvenli Threads"
+
+
 def test_eksik_caption_kontrolu_yalniz_captioni_karantinaya_alir(tmp_path):
     qa = _full_qa("SOLO_FEMALE")
     qa.pop("caption_check")
@@ -486,8 +503,8 @@ def test_eksik_kontrol_karantinasi_text_worker_teslimatinda_uygulanir(tmp_path, 
          patch.object(worker, "SmartRouter", return_value=object()), \
          patch.object(worker, "_setup_env", return_value=({}, [], [], "dengeli", "dengeli", _Log(), lambda *a, **k: None)), \
          patch.object(worker, "metin_pipeline_calistir", return_value=result), \
-         patch.object(worker, "caption_fallback", side_effect=AssertionError("fallback forbidden")), \
-         patch.object(worker, "threads_fallback", side_effect=AssertionError("fallback forbidden")), \
+         patch("core.social_fallbacks.caption_fallback", side_effect=AssertionError("fallback forbidden")), \
+         patch("core.social_fallbacks.threads_fallback", side_effect=AssertionError("fallback forbidden")), \
          patch.object(worker, "_write_pipeline_result",
                       side_effect=lambda doc, *a, **k: documents.append(doc)):
         worker.process_text("örnek")

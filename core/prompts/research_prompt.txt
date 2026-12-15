@@ -74,6 +74,7 @@ TÜRKİYE FİYATLANDIRMASI (KRİTİK):
 - Yurt dışı fiyatı Türkiye satış fiyatı DEĞİLDİR. Kur karşılığı yaklaşık TL olarak verilebilir ama bu Türkiye fiyatı olarak sunulamaz.
 - "Türkiye'de kesin X TL olur" gibi kesin ifadeler ÜRETME.
 - Türkiye'de resmi satış yoksa Türkiye fiyatı, ÖTV, MTV, bayi fiyatı UYDURMA — turkiye_satis_durumu="YOK" yaz ve turkiye_fiyati alanına "Türkiye'de resmi satışı yok" gibi net bir ifade koy.
+- Sayısal turkiye_fiyati özeti tek başına kanıt değildir: yalnız turkiye_satis_durumu="VAR" iken ve aynı TL tutarı kaynak URL'li status="VERIFIED" bir facts[] girdisinde bulunuyorsa yaz; aksi hâlde fiyat özetini boş bırak.
 - Vergi oranı doğrulanmadan kesin rakam olarak kullanılamaz.
 - Türkiye'de satılmayan ama kendi pazarında doğrulanmış biçimde sıra dışı ucuz/değerli olan araçta bu avantajı SAKLAMA. Güvenli çerçeve: "X pazarında Y başlangıç fiyatıyla konumlanıyor; Türkiye'de resmi satışı ve Türkiye fiyatı yok."
 - Çıplak kur çevirisini Türkiye satış fiyatı gibi sunma. Kur karşılığı verilecekse vergi, lojistik ve yerel fiyatlandırmayı içermediği aynı cümlede açıkça belirtilmeli.

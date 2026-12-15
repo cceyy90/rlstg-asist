@@ -21,6 +21,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("GEMINI_API_KEY", "test-only")
 
+from core import pipeline
 import core.web_search as web_search
 from core.fiyat_kilidi import fiyat_talimati, metindeki_tl_tutarlar, turkiye_fiyati_metni
 from core.otv_kilidi import metindeki_otv_oranlari, metni_otv_kilidine_cek, otv_kilidi_hesapla, senaryoyu_otv_kilidine_cek
@@ -56,8 +57,8 @@ class _ResearchRouter:
         fiyat = "1.325.000 TL'den başlıyor (1.6 MPI)" if "1.325.000 TL" in content else ""
         return {
             "facts": [
-                {"fact": "Kia Seltos 1.6 MPI benzinli, motor hacmi 1599 cc.", "status": "VERIFIED", "source": "teknik", "source_type": "industry"},
-                {"fact": f"Türkiye fiyatı: {fiyat}" if fiyat else "Türkiye fiyatı doğrulanamadı.", "status": "VERIFIED" if fiyat else "UNKNOWN"},
+                {"fact": "Kia Seltos 1.6 MPI benzinli, motor hacmi 1599 cc.", "status": "VERIFIED", "source": "teknik", "source_type": "industry", "source_url": "https://kia.example/technical"},
+                {"fact": f"Türkiye fiyatı: {fiyat}" if fiyat else "Türkiye fiyatı doğrulanamadı.", "status": "VERIFIED" if fiyat else "UNKNOWN", "source": "Kia Türkiye", "source_url": "https://kia.example/pricing"} if fiyat else {"fact": "Türkiye fiyatı doğrulanamadı.", "status": "UNKNOWN"},
             ],
             "turkiye_satis_durumu": "VAR",
             "turkiye_fiyati": fiyat,
@@ -77,44 +78,129 @@ class FiyatMetniTests(unittest.TestCase):
         self.assertEqual([], metindeki_tl_tutarlar("25.000 EUR"))
         self.assertEqual([], metindeki_tl_tutarlar(""))
 
-    def test_turkiye_fiyati_alanindan_okunur(self):
-        fact = {"turkiye_fiyati": "1.325.000 TL'den başlıyor"}
-        self.assertEqual("1.325.000 TL'den başlıyor", turkiye_fiyati_metni(fact))
+    def test_turkiye_fiyati_ozeti_yalnizca_kanitli_fact_ile_eslesirse_kullanilir(self):
+        summary_only = {
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL'den başlıyor",
+        }
+        self.assertEqual("", turkiye_fiyati_metni(summary_only))
+
+        fact_text = "Türkiye fiyatı: 1.325.000 TL'den başlıyor."
+        supported = {
+            **summary_only,
+            "facts": [{
+                "fact": fact_text, "status": "VERIFIED",
+                "source_url": "https://kia.example/pricing",
+            }],
+        }
+        self.assertEqual(fact_text, turkiye_fiyati_metni(supported))
+
+    def test_fiyat_yalniz_url_kaynakli_verified_fact_ile_kabul_edilir(self):
+        fact_text = "Türkiye fiyatı: 1.325.000 TL."
+        for source in ({}, {"source_url": "ftp://kia.example/pricing"}):
+            with self.subTest(source=source):
+                state = {
+                    "turkiye_satis_durumu": "VAR",
+                    "turkiye_fiyati": "1.325.000 TL",
+                    "facts": [{"fact": fact_text, "status": "VERIFIED", **source}],
+                }
+                self.assertEqual("", turkiye_fiyati_metni(state))
+                self.assertEqual("", fiyat_talimati(state))
+
+        observed = {
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL",
+            "facts": [{
+                "fact": fact_text, "status": "OBSERVED",
+                "source_url": "https://kia.example/pricing",
+            }],
+        }
+        self.assertEqual("", turkiye_fiyati_metni(observed))
+
+        evidence_backed = {
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL",
+            "facts": [{
+                "fact": fact_text, "status": "VERIFIED",
+                "evidence": [{"url": "https://kia.example/pricing", "supports": "supports"}],
+            }],
+        }
+        self.assertEqual(fact_text, turkiye_fiyati_metni(evidence_backed))
 
     def test_olumsuz_ve_yurt_disi_metin_fiyat_sayilmaz(self):
-        self.assertEqual("", turkiye_fiyati_metni({"turkiye_fiyati": "Türkiye'de resmi satışı yok"}))
-        self.assertEqual("", turkiye_fiyati_metni({"turkiye_fiyati": "Bilinmiyor"}))
+        self.assertEqual("", turkiye_fiyati_metni({
+            "turkiye_satis_durumu": "YOK",
+            "turkiye_fiyati": "Türkiye'de resmi satışı yok",
+        }))
+        self.assertEqual("", turkiye_fiyati_metni({
+            "turkiye_satis_durumu": "BILINMIYOR",
+            "turkiye_fiyati": "1.325.000 TL",
+            "facts": [{"fact": "Türkiye fiyatı 1.325.000 TL.", "status": "VERIFIED"}],
+        }))
+        self.assertEqual("", turkiye_fiyati_metni({
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "Bilinmiyor",
+        }))
         self.assertEqual("", turkiye_fiyati_metni({"global_fiyat_bilgisi": "25.000 USD"}))
         self.assertEqual("", turkiye_fiyati_metni({}))
 
     def test_verified_factteki_fiyat_yedek_kaynak(self):
-        fact = {"turkiye_fiyati": "", "facts": [
-            {"fact": "Türkiye fiyatı 1.550.000 TL.", "status": "VERIFIED"},
+        fact = {"turkiye_satis_durumu": "VAR", "turkiye_fiyati": "", "facts": [
+            {"fact": "Türkiye fiyatı 1.550.000 TL.", "status": "VERIFIED", "source_url": "https://kia.example/pricing"},
             {"fact": "Fiyat 2.000.000 TL olur mu?", "status": "INFERENCE"},
         ]}
         self.assertEqual("Türkiye fiyatı 1.550.000 TL.", turkiye_fiyati_metni(fact))
 
     def test_fiyat_yoksa_talimat_bos(self):
         self.assertEqual("", fiyat_talimati({"turkiye_fiyati": ""}))
+        self.assertEqual("", fiyat_talimati({
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL",
+        }))
         self.assertEqual("", fiyat_talimati({}))
 
     def test_yurt_disi_fiyat_ve_kur_cevirisi_fiyat_sayilmaz(self):
-        self.assertEqual("", turkiye_fiyati_metni({"turkiye_fiyati": "Yurt d\u0131\u015f\u0131nda 900.000 TL kar\u015f\u0131l\u0131\u011f\u0131"}))
-        self.assertEqual("", turkiye_fiyati_metni({"turkiye_fiyati": "Avrupa'da 25.000 EUR"}))
-        self.assertEqual("", turkiye_fiyati_metni({"facts": [
-            {"fact": "Almanya'da 40.000 EUR (yakla\u015f\u0131k 1.400.000 TL).", "status": "VERIFIED"},
-        ]}))
-        self.assertEqual("", fiyat_talimati({"turkiye_fiyati": "D\u0131\u015f pazarda 1.400.000 TL kar\u015f\u0131l\u0131\u011f\u0131"}))
-        # "Euro NCAP" ge\u00e7en me\u015fru T\u00fcrkiye fiyat\u0131 c\u00fcmlesi elenmemeli.
-        self.assertEqual(
-            "Euro NCAP 5 y\u0131ld\u0131z, fiyat 1.325.000 TL",
-            turkiye_fiyati_metni({"turkiye_fiyati": "Euro NCAP 5 y\u0131ld\u0131z, fiyat 1.325.000 TL"}),
-        )
+        self.assertEqual("", turkiye_fiyati_metni({
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "Yurt d\u0131\u015f\u0131nda 900.000 TL kar\u015f\u0131l\u0131\u011f\u0131",
+        }))
+        self.assertEqual("", turkiye_fiyati_metni({
+            "turkiye_satis_durumu": "VAR", "turkiye_fiyati": "Avrupa'da 25.000 EUR",
+        }))
+        self.assertEqual("", turkiye_fiyati_metni({
+            "turkiye_satis_durumu": "VAR",
+            "facts": [{
+                "fact": "Almanya'da 40.000 EUR (yakla\u015f\u0131k 1.400.000 TL).",
+                "status": "VERIFIED",
+            }],
+        }))
+        self.assertEqual("", fiyat_talimati({
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "D\u0131\u015f pazarda 1.400.000 TL kar\u015f\u0131l\u0131\u011f\u0131",
+        }))
+        # "Euro NCAP" geçen meşru Türkiye fiyatı, destekli Fact Lock ifadesiyle korunur.
+        euro_ncap_fact = "Euro NCAP 5 yıldız, fiyat 1.325.000 TL"
+        self.assertEqual(euro_ncap_fact, turkiye_fiyati_metni({
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": euro_ncap_fact,
+            "facts": [{
+                "fact": euro_ncap_fact, "status": "VERIFIED",
+                "source_url": "https://kia.example/pricing",
+            }],
+        }))
 
     def test_fiyat_varsa_talimat_somut_rakam_ister(self):
-        talimat = fiyat_talimati({"turkiye_fiyati": "1.325.000 TL'den başlıyor"})
+        fact_text = "Türkiye fiyatı: 1.325.000 TL'den başlıyor."
+        talimat = fiyat_talimati({
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL'den başlıyor",
+            "facts": [{
+                "fact": fact_text, "status": "VERIFIED",
+                "source_url": "https://kia.example/pricing",
+            }],
+        })
         self.assertIn("FİYAT KİLİDİ", talimat)
-        self.assertIn("1.325.000 TL'den başlıyor", talimat)
+        self.assertIn(fact_text, talimat)
         self.assertIn("SOMUT rakam", talimat)
 
 
@@ -218,7 +304,7 @@ class UctanUcaFiyatAkisiTests(unittest.TestCase):
         with patch.object(web_search, "duckduckgo_sorgu", side_effect=_fake_ddgs):
             state, _ = _research_calistir(_ResearchRouter(), _video_state(), logs.append)
         # 1) Fiyat Fact Lock'a girdi.
-        self.assertEqual("1.325.000 TL'den başlıyor (1.6 MPI)", state["turkiye_fiyati"])
+        self.assertEqual("Türkiye fiyatı: 1.325.000 TL'den başlıyor (1.6 MPI)", state["turkiye_fiyati"])
         # 2) Fiyat talimatı üretiliyor (içerik üretimi fiyatı somut rakamla verir).
         self.assertIn("1.325.000 TL", fiyat_talimati(state))
         # 3) Sorgularda UNKNOWN kalmadı.
@@ -233,6 +319,48 @@ class UctanUcaFiyatAkisiTests(unittest.TestCase):
         }
         yeni = senaryoyu_otv_kilidine_cek(script, state, logs.append)
         self.assertIn("1.325.000 TL", yeni["segments"][0]["text"])
+
+    def test_research_fallback_downgrades_video_observed_price(self):
+        class _FailedResearchRouter:
+            def metin_uret(self, *_args, **_kwargs):
+                raise RuntimeError("research unavailable")
+
+        video = _video_state()
+        video["observed_facts"].append("Ekranda Türkiye fiyatı 1.325.000 TL.")
+        with patch.object(pipeline, "web_arastirma_yap", return_value="Web araması başarısız."):
+            state, _ = _research_calistir(_FailedResearchRouter(), video, lambda _message: None)
+
+        price_fact = next(f for f in state["facts"] if "1.325.000 TL" in f["fact"])
+        self.assertEqual("INFERENCE", price_fact["status"])
+        self.assertEqual("price_requires_verified_source", price_fact["provenance_status"])
+        self.assertEqual("BILINMIYOR", state["turkiye_satis_durumu"])
+        self.assertEqual("", state["turkiye_fiyati"])
+        self.assertEqual("", turkiye_fiyati_metni(state))
+
+    def test_research_downgrades_observed_price_before_prompt_stages(self):
+        class _ObservedPriceRouter:
+            def metin_uret(self, *_args, **_kwargs):
+                return {
+                    "facts": [{
+                        "fact": "Türkiye fiyatı 1.325.000 TL.", "status": "OBSERVED",
+                    }],
+                    "turkiye_satis_durumu": "VAR",
+                    "turkiye_fiyati": "1.325.000 TL",
+                    "global_fiyat_bilgisi": "",
+                    "turkiye_ilgi_sinyalleri": [],
+                    "arastirma_notu": "",
+                }, "fake-research"
+
+        with patch.object(pipeline, "web_arastirma_yap", return_value="Web sonucu: fiyat yok."), \
+             patch.object(pipeline, "otv_ek_arastirma", return_value=""):
+            state, _ = _research_calistir(_ObservedPriceRouter(), _video_state(), lambda _message: None)
+
+        price_fact = next(f for f in state["facts"] if "1.325.000 TL" in f["fact"])
+        self.assertEqual("INFERENCE", price_fact["status"])
+        self.assertEqual("price_requires_verified_source", price_fact["provenance_status"])
+        self.assertEqual("", state["turkiye_fiyati"])
+        self.assertEqual("", turkiye_fiyati_metni(state))
+        self.assertEqual("", fiyat_talimati(state))
 
 
 class _PromptYakalayanRouter:
@@ -274,8 +402,8 @@ class IcerikUretimFiyatTests(unittest.TestCase):
     def _fact_state(self):
         return {
             "facts": [
-                {"fact": "Kia Seltos 1.6 MPI benzinli, motor hacmi 1599 cc.", "status": "VERIFIED"},
-                {"fact": "Türkiye fiyatı: 1.325.000 TL'den başlıyor (1.6 MPI)", "status": "VERIFIED"},
+                {"fact": "Kia Seltos 1.6 MPI benzinli, motor hacmi 1599 cc.", "status": "VERIFIED", "source_url": "https://kia.example/technical"},
+                {"fact": "Türkiye fiyatı: 1.325.000 TL'den başlıyor (1.6 MPI)", "status": "VERIFIED", "source_url": "https://kia.example/pricing"},
             ],
             "turkiye_satis_durumu": "VAR",
             "turkiye_fiyati": "1.325.000 TL'den başlıyor (1.6 MPI)",
@@ -301,6 +429,20 @@ class IcerikUretimFiyatTests(unittest.TestCase):
         prompt = next(p for p in router.promptlar.values() if "BAŞLIK (reels_baslik)" in p)
         self.assertIn("FİYAT KİLİDİ", prompt)
         self.assertIn("1.325.000 TL", prompt)
+
+    def test_metadata_promptu_unverified_observed_fiyati_kilitlemez(self):
+        from core.agentic import _metadata_gen_calistir
+        fact_state = pipeline._normalize_fact_lock({
+            "facts": [{"fact": "Türkiye fiyatı 1.325.000 TL.", "status": "OBSERVED"}],
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL",
+        })
+        router = _PromptYakalayanRouter()
+        _metadata_gen_calistir(router, {}, {}, fact_state, lambda _message: None, ton="dengeli")
+        prompt = next(p for p in router.promptlar.values() if "BAŞLIK (reels_baslik)" in p)
+        self.assertNotIn("FİYAT KİLİDİ", prompt)
+        self.assertEqual("INFERENCE", fact_state["facts"][0]["status"])
+        self.assertEqual("", fact_state["turkiye_fiyati"])
 
     def test_otv_aralik_talimati_kisa_formatta_sessizligi_ister(self):
         from core.otv_kilidi import vergi_kilidi_talimati
