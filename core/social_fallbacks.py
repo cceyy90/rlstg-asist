@@ -56,78 +56,88 @@ def first_fact(fact_state) -> str:
     return ""
 
 
-def model_identity(video_state) -> str:
-    """Video state içinden marka/model kimliğini çıkarır; yoksa 'bu araç' döner."""
-    if not isinstance(video_state, dict):
-        return ""
-    ident = video_state.get("video_identity") or {}
-    if not isinstance(ident, dict):
-        return ""
-    brand = text(ident.get("brand"))
-    model = text(ident.get("exact_model"))
-    if model and model.upper() != "UNKNOWN":
-        return model
-    if brand and brand.upper() != "UNKNOWN":
-        return brand
-    return ""
+def limit_social_text(value, max_characters, sentence_ratio=0.6) -> tuple:
+    """Metni sınıra indir ve kesimin yarım cümle bırakıp bırakmadığını bildir.
 
-
-def caption_fallback(fact_state, editorial_state, video_state) -> tuple:
-    """Caption modeli boş/artifact dönerse güvenli Fact Lock tabanlı caption üretir."""
-    identity = model_identity(video_state) or "bu araç"
-    editorial = editorial_state if isinstance(editorial_state, dict) else {}
-    core = text(editorial.get("core_story"))
-    why = text(editorial.get("why_it_matters"))
-    fact = first_fact(fact_state)
-    # Doğrulanmış Türkiye fiyatı varsa fallback caption da onu taşır: kullanıcı
-    # "açıklamada fiyatları verelim" notuyla üretim istediğinde fiyat bilgisi
-    # yalnızca model caption'ında değil, güvenli fallback'te de görünmeli.
-    fiyat = turkiye_fiyati_metni(fact_state)
-    parts = [
-        f"{identity}: videonun ötesinde asıl merak edilen taraf biraz da burada başlıyor.",
-    ]
-    if fiyat:
-        parts.append(f"Türkiye fiyatı: {fiyat}.")
-    parts.extend([
-        core or fact or "Videoda öne çıkan detayları Fact Lock sınırları içinde takip ediyoruz.",
-        why or fact,
-        "Rakamlar ve görünen detaylar bir yana, otomobilde asıl mesele bunların gerçek kullanımda ne ifade ettiği.",
-        "Siz olsanız bu noktada hangi detaya daha çok önem verirdiniz?",
-    ])
-    return "\n\n".join(p for p in parts if p)[:900].rstrip(), list(DEFAULT_HASHTAGS)
-
-
-def limit_threads_text(value, max_characters=500) -> str:
-    """Threads metnini karakter sınırına, mümkünse cümle/kelime sonunda indir."""
+    Dönüş: ``(text, truncated, incomplete)``. Cümle sınırında kesilemiyorsa
+    kelime sınırında kesip açık bir üç nokta ekler; böylece yarım metin sessizce
+    tamamlanmış içerik gibi görünmez.
+    """
     value = str(value or "").strip()
     max_characters = max(1, int(max_characters))
     if len(value) <= max_characters:
-        return value
+        return value, False, False
 
     prefix = value[:max_characters]
     sentence_ends = [
         match.end()
-        for match in re.finditer(r"[.!?](?=[\"’”']?(?:\s|$))", prefix)
+        for match in re.finditer(r"[.!?][\"’”']?(?=\s|$)", prefix)
     ]
-    if sentence_ends and sentence_ends[-1] >= max_characters * 0.6:
-        return prefix[:sentence_ends[-1]].rstrip()
+    if sentence_ends and sentence_ends[-1] >= max_characters * sentence_ratio:
+        return prefix[:sentence_ends[-1]].rstrip(), True, False
 
     boundary = prefix.rfind(" ")
     if boundary > 0:
         prefix = prefix[:boundary]
-    return prefix.rstrip(" ,;:-")
+    prefix = prefix.rstrip(" ,;:-")
+    prefix = prefix[:max_characters - 1].rstrip() + "…"
+    return prefix, True, True
 
 
-def threads_fallback(fact_state, editorial_state, video_state) -> str:
-    """Threads modeli boş/artifact dönerse güvenli Fact Lock tabanlı metin üretir."""
-    identity = model_identity(video_state) or "Bu araç"
-    editorial = editorial_state if isinstance(editorial_state, dict) else {}
-    discussion = text(editorial.get("discussion_territory"))
-    core = text(editorial.get("core_story"))
+def caption_fallback(fact_state, editorial_state, video_state, *, with_diagnostics=False) -> tuple:
+    """Model boş/artifact dönerse yalnız doğrulanmış dayanakla taslak caption üret.
+
+    Varsayılan dönüş eski uyumluluk için ``(text, hashtags)``; pipeline isterse
+    kesim teşhisini üçüncü değer olarak alır ve QA'ya kadar taşır.
+    """
+    fact = first_fact(fact_state)
+    # Editorial prose and visual identity may be model-generated rather than a
+    # Fact Lock assertion. Do not promote either into QA-unreviewed fallback.
+    fiyat = turkiye_fiyati_metni(fact_state)
+    parts = ["Bu taslakta yalnız Fact Lock'ta OBSERVED veya VERIFIED dayanak kullanılabilir."]
+    if fiyat:
+        parts.append(f"Doğrulanmış Türkiye fiyatı: {fiyat}.")
+    if fact:
+        parts.append(fact)
+    else:
+        parts.append("Şu an OBSERVED veya VERIFIED durumunda ek bir olgu bulunmuyor.")
+    parts.append("Doğrulanmayan fiyat ya da teknik ayrıntı bu taslağa eklenmedi.")
+    fallback, truncated, incomplete = limit_social_text("\n\n".join(parts), 900)
+    if with_diagnostics:
+        return fallback, list(DEFAULT_HASHTAGS), {
+            "truncated": truncated,
+            "incomplete": incomplete,
+        }
+    return fallback, list(DEFAULT_HASHTAGS)
+
+
+def limit_threads_text(value, max_characters=500) -> str:
+    """Threads metnini karakter sınırına indir; yarım kesim üç noktayla işaretlenir."""
+    return limit_social_text(value, max_characters)[0]
+
+
+def threads_fallback(fact_state, editorial_state, video_state, *, with_diagnostics=False):
+    """Threads için Fact Lock dayanağıyla kısa, açıkça taslak fallback.
+
+    Editorial prose ve görsel kimlik doğrulanmış Fact Lock iddiası değildir.
+    Kısa/genel fallback Threads sözleşmesini karşıladığı varsayılmaz; Final QA
+    gerçek metni denetler ve bu kaynak etiketi tek başına PASS sayılmaz. İsteğe
+    bağlı teşhis dönüşü, ön-kesim bilgisini QA'ya kadar korur.
+    """
     fact = first_fact(fact_state)
     fiyat = turkiye_fiyati_metni(fact_state)
-    govde = []
-    if fiyat:
-        govde.append(f"Türkiye fiyatı {fiyat}")
-    govde.append(discussion or core or fact or "Bu içerikte asıl mesele, videoda görünen detayın gerçek kullanımda ne ifade ettiği.")
-    return limit_threads_text(f"{identity} tarafında bence tartışma tam burada başlıyor: " + "; ".join(govde))
+    if fact:
+        claims = [f"Fact Lock'taki doğrulanmış dayanak şu: {fact}"]
+        if fiyat and fiyat not in fact:
+            claims.append(f"Doğrulanmış Türkiye fiyatı {fiyat} olarak kaydedilmiş")
+        claims.append("Bu veri tek başına bütün kullanım deneyimini açıklamaz; doğrulanmayan çıkarımı kesinleştirmiyorum.")
+    else:
+        claims = [
+            "Fact Lock'ta OBSERVED veya VERIFIED ek olgu yok.",
+            "Bu nedenle fiyat ya da teknik sonuç hakkında kesin hüküm kurmuyorum.",
+            "Belirsizliği korumak, kanıtsız bir hot take üretmekten daha doğru.",
+        ]
+    fallback, truncated, incomplete = limit_social_text("Fact Lock: " + " ".join(claims), 500)
+    if with_diagnostics:
+        return fallback, {"truncated": truncated, "incomplete": incomplete}
+    return fallback

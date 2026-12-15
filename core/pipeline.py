@@ -32,7 +32,7 @@ from core.agentic import (
 from core.anlati_ekseni import (
     GORSEL_OLAY, anlati_ekseni_talimati, bilgi_yogunlugunu_olc, gozlem_ayrim_bloku,
 )
-from core.fiyat_kilidi import fiyat_talimati
+from core.fiyat_kilidi import fiyat_talimati, metindeki_tl_tutarlar, turkiye_fiyati_metni
 from core.web_search import (
     kimlik_notla_celisiyor_mu, kullanici_notu_arastirmasi,
     otv_ek_arastirma, web_arastirma_yap,
@@ -67,7 +67,7 @@ from core.altyazi import altyazi_filtresi, altyazi_hazirla
 from core.kapak_baslik import basliklari_sirala, kapak_basligini_sec
 from core.narration_mode import anlatim_modu_karar_ver
 from core.social_fallbacks import (
-    caption_fallback, limit_threads_text as _limit_threads_text,
+    caption_fallback, limit_social_text as _limit_social_text,
     looks_like_artifact, sanitize_hashtags,
     text as _text, threads_fallback,
 )
@@ -122,19 +122,13 @@ def _json_object_or_none(value):
 
 def _caption_kurallari_uygula(deger, hashtags):
     """Deterministik sosyal kurallar — model sözünü tutmazsa KOD tutar:
-      * açıklama: CAPTION_AZAM_KARAKTER tavanı (kelime sınırında kesim, sarkık
-        noktalama temizliği) — Telegram 1024'lük video caption sınırına 5
-        hashtagle birlikte sığacak payı korur;
+      * açıklama: CAPTION_AZAM_KARAKTER tavanı; cümle sınırında kes, yoksa
+        kelime sınırında kesip yarım kesimi belirgin üç noktayla işaretle;
       * hashtag: tekrarsız, HASHTAG_AZAM_SAYI tavanı (sıra korunur).
     Prompt'taki '700-850 karakter, TAM 5 hashtag' kuralının kod tarafındaki
     güvencesidir; kısa metin burada UZATILMAZ (QA caption_check + kontrollü
     yenileme mekanizmasıyla işlenir)."""
-    deger = str(deger or "").strip()
-    if len(deger) > CAPTION_AZAM_KARAKTER:
-        kesim = deger[:CAPTION_AZAM_KARAKTER]
-        if " " in kesim:
-            kesim = kesim.rsplit(" ", 1)[0]
-        deger = kesim.rstrip(" ,;:.!?…-")
+    deger = _limit_social_text(str(deger or "").strip(), CAPTION_AZAM_KARAKTER)[0]
     etiketler, gorulen = [], set()
     for t in (hashtags or []):
         t = str(t or "").strip()
@@ -150,10 +144,18 @@ def _caption_kurallari_uygula(deger, hashtags):
     return deger, etiketler
 
 
-def _caption_state_normalize(value, log=None):
+def _social_text_diagnostics(previous, truncated, incomplete):
+    previous = previous if isinstance(previous, dict) else {}
+    return {
+        "truncated": bool(previous.get("truncated") or truncated),
+        "incomplete": bool(previous.get("incomplete") or incomplete),
+    }
+
+
+def _caption_state_normalize(value, log=None, *, preserve_diagnostics=True):
     """Metadata ajanı (`reels_aciklama`/`reels_hashtag`) ve Caption ajanı
     (`reels_aciklamasi`/`reels_hashtagleri`) çıktıları aynı forma indirgenir;
-    deterministic kurallar (900 karakter / 5 hashtag tavanı) uygulanır."""
+    title ve kesim teşhisi korunur, hashtagler deterministik biçimde sınırlandırılır."""
     parsed = _json_object_or_none(value)
     if parsed is not None:
         aciklama = parsed.get("reels_aciklamasi") or parsed.get("reels_aciklama") or ""
@@ -162,29 +164,51 @@ def _caption_state_normalize(value, log=None):
             hashtags = parsed.get("reels_hashtag")
         ham = hashtags if isinstance(hashtags, list) else []
         ham_deger = str(aciklama or "").strip()
-        deger, etiketler = _caption_kurallari_uygula(aciklama, ham)
+        deger, truncated, incomplete = _limit_social_text(ham_deger, CAPTION_AZAM_KARAKTER)
+        deger, etiketler = _caption_kurallari_uygula(deger, ham)
         ham_adet = len([x for x in ham if str(x or "").strip()])
         if callable(log) and (deger != ham_deger or len(etiketler) < ham_adet):
             log(f"✂️ Caption kuralları uygulandı: açıklama {len(ham_deger)}→{len(deger)} karakter | hashtag {ham_adet}→{len(etiketler)} (tavan {CAPTION_AZAM_KARAKTER} karakter / {HASHTAG_AZAM_SAYI} etiket).")
-        return {
-            "reels_aciklamasi": deger,
-            "reels_hashtagleri": etiketler,
-        }
+        normalized = {"reels_aciklamasi": deger, "reels_hashtagleri": etiketler}
+        title = str(parsed.get("reels_baslik") or "").strip()
+        if title:
+            normalized["reels_baslik"] = title
+        prior_map = parsed.get("_social_text_diagnostics") if preserve_diagnostics else None
+        previous = prior_map.get("reels_aciklamasi") if isinstance(prior_map, dict) else None
+        diagnostics = _social_text_diagnostics(previous, truncated, incomplete)
+        if diagnostics["truncated"] or diagnostics["incomplete"]:
+            normalized["_social_text_diagnostics"] = {"reels_aciklamasi": diagnostics}
+        return normalized
     if isinstance(value, str) and value.strip():
-        deger, _ = _caption_kurallari_uygula(value, [])
-        return {"reels_aciklamasi": deger, "reels_hashtagleri": []}
+        ham_deger = value.strip()
+        deger, truncated, incomplete = _limit_social_text(ham_deger, CAPTION_AZAM_KARAKTER)
+        deger, _ = _caption_kurallari_uygula(deger, [])
+        normalized = {"reels_aciklamasi": deger, "reels_hashtagleri": []}
+        diagnostics = _social_text_diagnostics({}, truncated, incomplete)
+        if diagnostics["truncated"] or diagnostics["incomplete"]:
+            normalized["_social_text_diagnostics"] = {"reels_aciklamasi": diagnostics}
+        return normalized
     return {"reels_aciklamasi": "", "reels_hashtagleri": []}
 
 
-def _threads_state_normalize(value):
+def _threads_state_normalize(value, *, preserve_diagnostics=True):
     parsed = _json_object_or_none(value)
     if parsed is not None:
-        text = parsed.get("threads_aciklamasi", "")
+        text_value = parsed.get("threads_aciklamasi", "")
+        prior_map = parsed.get("_social_text_diagnostics") if preserve_diagnostics else None
+        previous = prior_map.get("threads_aciklamasi") if isinstance(prior_map, dict) else None
     elif isinstance(value, str):
-        text = value
+        text_value = value
+        previous = None
     else:
-        text = ""
-    return {"threads_aciklamasi": _limit_threads_text(text)}
+        text_value = ""
+        previous = None
+    normalized, truncated, incomplete = _limit_social_text(text_value, 500)
+    diagnostics = _social_text_diagnostics(previous, truncated, incomplete)
+    return {
+        "threads_aciklamasi": normalized,
+        "_social_text_diagnostics": {"threads_aciklamasi": diagnostics},
+    }
 
 
 def _ilerleme(cb, n, msg=None):
@@ -194,15 +218,31 @@ def _ilerleme(cb, n, msg=None):
 
 def _payload(reels_state, caption_state, threads_state, ses_basarili, ses_dosyasi, legacy_voice, model_reels, kullanilan_ses_modeli, model_threads, ses_modu, qa_rounds, final_video, temp_input_video, fact_state, editorial_state, duo_plan, duo_script, qa_state, qa_pass, state, input_media=None, output_media=None, mode='video'):
     reels = _object_state_or_empty(reels_state)
-    cap = _caption_state_normalize(caption_state)
-    thr = _threads_state_normalize(threads_state)
+    qa = _object_state_or_empty(qa_state)
+    if qa_pass is True:
+        # Approved social text is immutable beyond the QA boundary. The loop
+        # already canonicalizes these dicts before QA; do not run a truncating
+        # normalizer again while building the payload.
+        cap = dict(caption_state) if isinstance(caption_state, dict) else {}
+        thr = dict(threads_state) if isinstance(threads_state, dict) else {}
+    else:
+        cap = _caption_state_normalize(caption_state)
+        thr = _threads_state_normalize(threads_state)
+    metadata = _object_state_or_empty(reels.get("metadata"))
+    reels_title = str(cap.get("reels_baslik") or metadata.get("reels_baslik") or "").strip()
     payload = {
         'mode': mode,
         'seslendirme_metni': reels.get('seslendirme_metni', ''),
+        'reels_baslik': reels_title,
         'reels_aciklamasi': cap.get('reels_aciklamasi', ''),
         'reels_hashtagleri': cap.get('reels_hashtagleri', []),
         'kapak_basliklari': reels.get('kapak_basliklari', []),
         'threads_aciklamasi': thr.get('threads_aciklamasi', ''),
+        'social_asset_provenance': qa.get('social_asset_provenance', {}),
+        'social_output_diagnostics': qa.get('social_output_diagnostics', {
+            'caption': (cap.get('_social_text_diagnostics') or {}).get('reels_aciklamasi', {}),
+            'threads': (thr.get('_social_text_diagnostics') or {}).get('threads_aciklamasi', {}),
+        }),
         'ses_basarili': ses_basarili,
         'ses_dosyasi': ses_dosyasi,
         # Yalnız gerçek WAV süresi ölçüldüyse dolu gelir; rapor katmanı
@@ -521,6 +561,28 @@ def _normalize_fact_lock(fact_state, log=None) -> dict:
         normalized.append(fact)
 
     state["facts"] = normalized
+
+    # `turkiye_fiyati` üst alanı bir model özeti; facts[] içindeki izlenebilir
+    # dayanakların yerine geçemez. Yalnız satış VAR ve özetin bütün TL tutarları
+    # normalize edilmiş OBSERVED/VERIFIED bir fact ile eşleşiyorsa o kanıt
+    # metniyle değiştir. Böylece desteklenmeyen/çelişkili üst alan sonraki
+    # promptlara, fiyat kilidine veya sosyal fallback'lere taşınmaz.
+    satis_durumu = _text(state.get("turkiye_satis_durumu")).upper()
+    if satis_durumu not in {"VAR", "YOK", "BILINMIYOR"}:
+        satis_durumu = "BILINMIYOR"
+    state["turkiye_satis_durumu"] = satis_durumu
+    fiyat_ozeti = _text(state.get("turkiye_fiyati"))
+    if metindeki_tl_tutarlar(fiyat_ozeti):
+        kanitli_fiyat = turkiye_fiyati_metni(state)
+        if kanitli_fiyat:
+            state["turkiye_fiyati"] = kanitli_fiyat
+        else:
+            state["turkiye_fiyati"] = ""
+            if callable(log):
+                log("⚠️ Türkiye fiyatı üst alanı satış durumu ve VERIFIED/OBSERVED Fact Lock dayanağıyla doğrulanmadı; özet kaldırıldı.")
+    elif "turkiye_fiyati" in state:
+        state["turkiye_fiyati"] = fiyat_ozeti
+
     if downgraded and callable(log):
         log(
             "⚠️ Kaynak izi eksik VERIFIED iddia(lar) INFERENCE'a indirildi "
@@ -764,7 +826,7 @@ def _caption_model(router, reels_state, fact_state, editorial_state, video_state
         log, "Caption + Hashtag (Gemini)",
         lambda: router.metin_uret(content, prompt, CAPTION_SCHEMA, log, arama_kullan=False),
     )
-    return _caption_state_normalize(result, log), model
+    return _caption_state_normalize(result, log, preserve_diagnostics=False), model
 
 
 def _caption_calistir(router, reels_state, fact_state, editorial_state, video_state, log, ton=None, qa_geri_bildirimi="", kullanici_notu=""):
@@ -779,13 +841,25 @@ def _caption_calistir(router, reels_state, fact_state, editorial_state, video_st
         description = _text((state or {}).get("reels_aciklamasi"))
         hashtags = sanitize_hashtags((state or {}).get("reels_hashtagleri"))
         if description and not looks_like_artifact(description) and hashtags:
-            return {"reels_aciklamasi": description, "reels_hashtagleri": hashtags}, model
+            normalized = dict(state or {})
+            normalized.update({"reels_aciklamasi": description, "reels_hashtagleri": hashtags})
+            return normalized, model
         if attempt < SOCIAL_REGEN_MAX:
             reason = "artifact/boş" if looks_like_artifact(description) else "eksik"
             log(f"⚠️ Caption {reason} döndü; tek kontrollü yeniden üretim ({attempt + 1}/{SOCIAL_REGEN_MAX}).")
-    description, hashtags = caption_fallback(fact_state, editorial_state, video_state)
+    description, hashtags, diagnostics = caption_fallback(
+        fact_state, editorial_state, video_state, with_diagnostics=True,
+    )
     log("⚠️ Caption modeli geçerli sosyal metin vermedi; Fact Lock tabanlı güvenli fallback kullanıldı.")
-    return {"reels_aciklamasi": description, "reels_hashtagleri": hashtags}, "local-fallback"
+    fallback = _caption_state_normalize(
+        {
+            "reels_aciklamasi": description,
+            "reels_hashtagleri": hashtags,
+            "_social_text_diagnostics": {"reels_aciklamasi": diagnostics},
+        },
+        log,
+    )
+    return fallback, "local-fallback"
 
 
 def _threads_model(router, video_state, fact_state, editorial_state, log, ton=None, qa_geri_bildirimi="", kullanici_notu=""):
@@ -804,7 +878,7 @@ def _threads_model(router, video_state, fact_state, editorial_state, log, ton=No
         log, "Threads (Gemini)",
         lambda: router.metin_uret(content, prompt, THREADS_SCHEMA, log, arama_kullan=False),
     )
-    return _threads_state_normalize(result), model
+    return _threads_state_normalize(result, preserve_diagnostics=False), model
 
 
 def _threads_calistir(router, video_state, fact_state, editorial_state, log, ton=None, qa_geri_bildirimi="", kullanici_notu=""):
@@ -818,13 +892,22 @@ def _threads_calistir(router, video_state, fact_state, editorial_state, log, ton
             state, model = {"threads_aciklamasi": ""}, "hata"
         text_value = _text((state or {}).get("threads_aciklamasi"))
         if text_value and not looks_like_artifact(text_value):
-            return {"threads_aciklamasi": text_value}, model
+            normalized = dict(_threads_state_normalize(state))
+            normalized["threads_aciklamasi"] = text_value
+            return normalized, model
         if attempt < SOCIAL_REGEN_MAX:
             reason = "artifact/boş" if looks_like_artifact(text_value) else "geçersiz"
             log(f"⚠️ Threads {reason} döndü; tek kontrollü yeniden üretim ({attempt + 1}/{SOCIAL_REGEN_MAX}).")
-    text_value = threads_fallback(fact_state, editorial_state, video_state)
+    text_value, diagnostics = threads_fallback(
+        fact_state, editorial_state, video_state, with_diagnostics=True,
+    )
     log("⚠️ Threads modeli geçerli sosyal metin vermedi; Fact Lock tabanlı güvenli fallback kullanıldı.")
-    return {"threads_aciklamasi": text_value}, "local-fallback"
+    return _threads_state_normalize(
+        {
+            "threads_aciklamasi": text_value,
+            "_social_text_diagnostics": {"threads_aciklamasi": diagnostics},
+        },
+    ), "local-fallback"
 
 
 def _kapak_aday_anahtari(aday):
@@ -1371,12 +1454,18 @@ def _qa_sosyal_pass_kapsiyor_mu(check, value, asset):
 
 
 def _qa_sosyal_retleri_guncelle(bekleyen, qa_state, targets_raw):
-    """Olgusal/belirsiz retleri kapsamlı, gerekçeli PASS gelene dek varlıkta tut."""
+    """Olgusal/belirsiz/eksik metin retlerini açık varlık PASS'ine dek tut."""
     for asset, checks in bekleyen.items():
         checks.difference_update(
             (check, kind) for check, kind in tuple(checks)
             if _qa_sosyal_pass_kapsiyor_mu(check, qa_state.get(check), asset)
         )
+    diagnostics = qa_state.get("social_output_diagnostics")
+    if isinstance(diagnostics, dict):
+        for asset, check in (("caption", "caption_check"), ("threads", "threads_check")):
+            detail = diagnostics.get(asset)
+            if isinstance(detail, dict) and detail.get("incomplete"):
+                bekleyen[asset].add((check, "incomplete"))
     # PR-B: Zorunlu sosyal kontrolü eksik/belirsiz (MISSING/UNKNOWN) gelen varlık
     # otomatik PASS sayılmaz; aynı kontrolün gerekçeli PASS'i gelene dek gerçek
     # durumuyla (missing/unknown) ret olarak karantinada kalır. Çekirdek ve
@@ -1943,11 +2032,44 @@ def _qa_overall_acik_karar_mi(value):
     return bool(ilk_hukum and not _qa_ikinci_hukum_var_mi(value[ilk_hukum.end():]))
 
 
-def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, caption_state, threads_state, sure_saniye, log, duo_plan=None, duo_script=None, ton=None, kullanici_notu=""):
+def _social_producer_info(asset, model, metadata_state=None):
+    """Kaynağı QA ve teslimat tanısına taşır; model ismini doğruluk kanıtı saymaz."""
+    raw = str(model or "").strip()
+    if raw == "local-fallback":
+        return {"source": "local-fallback"}
+    if raw == "agentic":
+        return {"source": "metadata-agent"}
+    if not raw or raw in {"hata", "atlandi", "unknown"}:
+        return {"source": "unavailable"}
+    return {
+        "source": "caption-model" if asset == "caption" else "threads-model",
+        "model": raw,
+    }
+
+
+def _qa_calistir(
+    router, video_state, fact_state, editorial_state, reels_state, caption_state,
+    threads_state, sure_saniye, log, duo_plan=None, duo_script=None, ton=None,
+    kullanici_notu="", social_provenance=None,
+):
     kullanici_notu = kullanici_notu_temizle(kullanici_notu)
-    # QA'nın denetlediği Threads metni, kullanıcıya teslim edilecek 500-char
-    # canonical sürümle aynı olmalı.
+    caption_state = _caption_state_normalize(caption_state)
+    # QA'nın denetlediği Threads metni, kullanıcıya teslim edilecek canonical
+    # 500-char sürümle aynı olmalı; kesim durumu ayrıca QA'ya görünür.
     threads_state = _threads_state_normalize(threads_state)
+    social_provenance = social_provenance if isinstance(social_provenance, dict) else {}
+    caption_diagnostics = (caption_state.get("_social_text_diagnostics") or {}).get("reels_aciklamasi", {})
+    threads_diagnostics = (threads_state.get("_social_text_diagnostics") or {}).get("threads_aciklamasi", {})
+    social_diagnostics = {
+        "caption": {
+            **(social_provenance.get("caption") if isinstance(social_provenance.get("caption"), dict) else {"source": "unknown"}),
+            **(caption_diagnostics if isinstance(caption_diagnostics, dict) else {}),
+        },
+        "threads": {
+            **(social_provenance.get("threads") if isinstance(social_provenance.get("threads"), dict) else {"source": "unknown"}),
+            **(threads_diagnostics if isinstance(threads_diagnostics, dict) else {}),
+        },
+    }
     qa_script = duo_script or {}
     if isinstance(qa_script, dict) and isinstance(qa_script.get("selection"), dict):
         selection = qa_script["selection"]
@@ -1971,7 +2093,32 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
         ]
     secili_blok = (f"ÜST: {secili.get('ust', '')}\nALT: {secili.get('alt', '')}\nVURGU: {secili.get('vurgu', '')}"
                    if secili else "YOK — doğrulanmış bir kapak başlığı seçilemedi; ilk adayı seçilmiş sayma.")
-    content = girdi_birlestir(durumu_metne_donustur('VIDEO', video_state), durumu_metne_donustur('FACT LOCK', fact_state), durumu_metne_donustur('EDITORIAL', editorial_state), durumu_metne_donustur('REELS', qa_reels), durumu_metne_donustur('SEÇİLEN KAPAK', secili_blok), durumu_metne_donustur('DUO PLAN', duo_plan or {}), durumu_metne_donustur('DUO SCRIPT', qa_script), durumu_metne_donustur('CAPTION', caption_state), durumu_metne_donustur('THREADS', threads_state), kullanici_notu_icerik(kullanici_notu), f'VIDEO SÜRESİ: {sure_saniye}', f'SEÇİLEN İÇERİK TÜRÜ: {ton or "dengeli"}', vergi_kilidi_talimati(fact_state), gozlem_ayrim_bloku(video_state, fact_state), anlati_ekseni_talimati(video_state, fact_state, mod=_beklenen_gercek_mod(duo_plan, duo_script)))
+    reels_metadata = _object_state_or_empty(qa_reels.get("metadata"))
+    reels_title = caption_state.get("reels_baslik") or reels_metadata.get("reels_baslik") or ""
+    # Metadata title and final social text each have one canonical QA block.
+    # The nested raw metadata is stale once Caption completion/regeneration runs.
+    qa_reels.pop("metadata", None)
+    qa_caption = dict(caption_state) if isinstance(caption_state, dict) else {}
+    qa_caption.pop("reels_baslik", None)
+    content = girdi_birlestir(
+        durumu_metne_donustur('VIDEO', video_state),
+        durumu_metne_donustur('FACT LOCK', fact_state),
+        durumu_metne_donustur('EDITORIAL', editorial_state),
+        durumu_metne_donustur('REELS', qa_reels),
+        durumu_metne_donustur('REELS METADATA BAŞLIĞI', {"reels_baslik": reels_title}),
+        durumu_metne_donustur('SEÇİLEN KAPAK', secili_blok),
+        durumu_metne_donustur('DUO PLAN', duo_plan or {}),
+        durumu_metne_donustur('DUO SCRIPT', qa_script),
+        durumu_metne_donustur('CAPTION', qa_caption),
+        durumu_metne_donustur('THREADS', threads_state),
+        durumu_metne_donustur('SOCIAL OUTPUT PROVENANCE / TRUNCATION', social_diagnostics),
+        kullanici_notu_icerik(kullanici_notu),
+        f'VIDEO SÜRESİ: {sure_saniye}',
+        f'SEÇİLEN İÇERİK TÜRÜ: {ton or "dengeli"}',
+        vergi_kilidi_talimati(fact_state),
+        gozlem_ayrim_bloku(video_state, fact_state),
+        anlati_ekseni_talimati(video_state, fact_state, mod=_beklenen_gercek_mod(duo_plan, duo_script)),
+    )
     try:
         with _istek_profili(router, "uzun_metin"):
             result, model = _run_timed(
@@ -2042,6 +2189,33 @@ def _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, 
         validate_structured_output(result, QA_SCHEMA, "Final QA")
     except StructuredOutputValidationError as exc:
         return _qa_dogrulanamadi("schema_error", str(exc), log)
+
+    # Normalizer yarım cümle bıraktıysa, bu deterministik kanıtı model PASS'iyle
+    # geçersiz kılma. İlgili sosyal hedefi yenile; ısrar eden/yeniden doğrulanmayan
+    # metin loop'ta yalnız kendi varlığı için karantinaya alınır.
+    result = dict(result)
+    result["social_asset_provenance"] = social_diagnostics
+    result["social_output_diagnostics"] = {
+        asset: {key: value for key, value in details.items() if key in {"truncated", "incomplete"}}
+        for asset, details in social_diagnostics.items()
+    }
+    overrides = {}
+    for asset, check, target in (
+        ("caption", "caption_check", "CAPTION_FAIL"),
+        ("threads", "threads_check", "THREADS_FAIL"),
+    ):
+        details = social_diagnostics.get(asset) if isinstance(social_diagnostics.get(asset), dict) else {}
+        if not details.get("incomplete"):
+            continue
+        result[check] = f"FAIL: {asset} metni cümle tamamlanmadan kesildi; eksik metin teslim edilemez."
+        targets = result.get("regeneration_targets")
+        targets = list(targets) if isinstance(targets, list) else []
+        if target not in targets:
+            targets.append(target)
+        result["regeneration_targets"] = targets
+        overrides[asset] = {"check": check, "decision": "QUARANTINE_ASSET", "reason": "incomplete_truncation"}
+    if overrides:
+        result["social_output_diagnostics"]["decision_overrides"] = overrides
 
     # QA_SCHEMA zorunlu `overall` alanını tanımlar; boş overall yerine şema dışı
     # bir `status` alanını karar saymak fail-open kapısı oluşturur.
@@ -2138,10 +2312,19 @@ def _caption_eksikse_tamamla(router, caption_state, model_caption, reels_state, 
         log(f"⚠️ Caption tamamlama başarısız; worker sosyal fallback'i devreye girecek: {str(exc)[:160]}")
         return caption_state, model_caption
     yeni = _caption_state_normalize(yeni, log)
-    return {
+    use_existing_description = bool(caption_state.get("reels_aciklamasi"))
+    merged = {
         "reels_aciklamasi": caption_state.get("reels_aciklamasi") or yeni.get("reels_aciklamasi", ""),
         "reels_hashtagleri": caption_state.get("reels_hashtagleri") or yeni.get("reels_hashtagleri", []),
-    }, model
+    }
+    title = caption_state.get("reels_baslik") or yeni.get("reels_baslik")
+    if title:
+        merged["reels_baslik"] = title
+    diagnostics_source = caption_state if use_existing_description else yeni
+    diagnostics = diagnostics_source.get("_social_text_diagnostics")
+    if isinstance(diagnostics, dict):
+        merged["_social_text_diagnostics"] = diagnostics
+    return merged, model
 
 
 def _arka_planda(fn, *args, **kwargs):
@@ -2235,7 +2418,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
     mod_karari = _mod_karari_al(editorial_state)
 
     # Metadata'dan Caption'ı al
-    caption_state = _caption_state_normalize(metadata_state, log)
+    caption_state = _caption_state_normalize(metadata_state, log, preserve_diagnostics=False)
     model_caption = "agentic"
     caption_state, model_caption = _caption_eksikse_tamamla(router, caption_state, model_caption, reels_state, fact_state, editorial_state, video_state, log, ton, kullanici_notu=kullanici_notu)
 
@@ -2298,11 +2481,20 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
 
         caption_state, threads_state = _otv_sosyal_kilitle(reels_state, caption_state, threads_state, fact_state, log)
         reels_state = _kapak_qa_icin_sec(router, reels_state, video_state, fact_state, editorial_state, ton, kullanici_notu, log, baglam)
-        qa_state, _ = _qa_calistir(router, video_state, fact_state, editorial_state, reels_state, caption_state, threads_state, sure_saniye, log, duo_plan, duo_script, ton, kullanici_notu=kullanici_notu)
+        social_provenance = {
+            "caption": _social_producer_info("caption", model_caption, metadata_state),
+            "threads": _social_producer_info("threads", model_threads),
+        }
+        qa_state, _ = _qa_calistir(
+            router, video_state, fact_state, editorial_state, reels_state,
+            caption_state, threads_state, sure_saniye, log, duo_plan, duo_script,
+            ton, kullanici_notu=kullanici_notu, social_provenance=social_provenance,
+        )
         qa_state = _otv_qa_zorla(qa_state, reels_state, caption_state, threads_state, fact_state, log)
         if not isinstance(qa_state, dict):
             qa_state = _object_state_or_empty(qa_state)
         qa_state = dict(qa_state)
+        qa_state.setdefault("social_asset_provenance", social_provenance)
         if fallback_valid:
             qa_state["narration_quality_status"] = "fallback_selected"
             qa_state["quality_warning"] = "Normal Critic kalite eşiği geçilmedi; bağımsız kurtarma ile güvenli fallback seçildi."
@@ -2442,7 +2634,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                     # Yeni adayın Critic hatasını/reddini eski TTS ve eski onayla gizleme.
                     log("❌ QA yenilemesinin Critic kontrolü başarısız; önceki TTS/onay bu kalite hatasını geçersiz kılmak için kullanılmıyor.")
                 elif not caption_needed:
-                    caption_state = _caption_state_normalize(metadata_state)
+                    caption_state = _caption_state_normalize(metadata_state, preserve_diagnostics=False)
                     model_caption = "agentic"
                     caption_state, model_caption = _caption_eksikse_tamamla(router, caption_state, model_caption, reels_state, fact_state, editorial_state, video_state, log, ton, kullanici_notu=kullanici_notu)
             except Exception as exc:
@@ -2475,11 +2667,23 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
 
         # Caption QA tarafından işaretlendiyse (seslendirme yenilense de) Caption
         # ajanı QA gerekçeleriyle ve GÜNCEL seslendirmeyle yeniden yazar; Metadata
-        # ajanının geri bildirimsiz caption'ı kullanılmaz.
+        # ajanının geri bildirimsiz caption'ı kullanılmaz. Ayrı metadata başlığı
+        # bu caption yenilemesinde kaybolmamalı; ses yenilendiyse güncel Metadata
+        # başlığı kullanılır.
+        if voice_needed:
+            latest_metadata = _object_state_or_empty(metadata_state)
+            latest_title = str(latest_metadata.get("reels_baslik") or "").strip()
+            if latest_title:
+                caption_state = dict(caption_state or {})
+                caption_state["reels_baslik"] = latest_title
         if caption_needed:
             onceki_caption = (caption_state, model_caption)
+            title_before_caption_regen = (caption_state or {}).get("reels_baslik")
             try:
                 caption_state, model_caption = _caption_calistir(router, reels_state, fact_state, editorial_state, video_state, log, ton, qa_geri_bildirimi=geri_bildirim, kullanici_notu=kullanici_notu)
+                if title_before_caption_regen:
+                    caption_state = dict(caption_state or {})
+                    caption_state["reels_baslik"] = title_before_caption_regen
             except Exception as exc:
                 log(f"⚠️ Caption yenilemesi üretilemedi; önceki caption korunuyor: {type(exc).__name__}: {str(exc)[:160]}")
                 caption_state, model_caption = onceki_caption
@@ -2509,12 +2713,8 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             if downstream_threads:
                 son_sosyal_yenileme.add("threads")
 
-    # Son turda yeniden üretilen sosyal metinler kilit geçişinden kaçmasın:
-    # döngü başında uygulanan kilit, sonrasında üretilen caption/threads için
-    # tekrarlanır (işlem idempotenttir).
-    caption_state, threads_state = _otv_sosyal_kilitle(
-        reels_state, caption_state, threads_state, fact_state, log,
-    )
+    # Her metin üretiminden sonra döngünün yeni turu, OTV kilidi → QA sırasını
+    # yeniden çalıştırır. Final QA'dan sonra sosyal metne tekrar dokunma.
 
     # Sosyal kalite uyarısı çekirdeği durdurmaz. Olgusal/belirsiz sosyal ret
     # ise PASS'e çevrilmez: yalnız ilgili varlık karantinaya alınır.
@@ -2763,7 +2963,11 @@ def metin_pipeline_calistir(router, metin, icerik_tonu, secilen_ses_ingilizce, l
     editorial_state = mod_future.result()
     state['editorial_state'] = editorial_state; state['anlatim_modu_karari'] = _mod_karari_al(editorial_state)
     state['reels_state'] = reels_state; state['duo_plan'] = duo_plan; state['duo_script'] = duo_script; state['ses_modu'] = ses_modu; state['qa_regeneration_rounds'] = qa_rounds; state['qa_pass'] = qa_pass
-    state['caption_state'] = _caption_state_normalize(caption_state, log_ekle); state['threads_state'] = _threads_state_normalize(threads_state); state['qa_state_final'] = qa_state
+    # These are the canonical states already shown to Final QA; do not rerun a
+    # truncating normalizer after approval just to populate diagnostic state.
+    state['caption_state'] = caption_state
+    state['threads_state'] = threads_state
+    state['qa_state_final'] = qa_state
     _ilerleme(ilerlemeyi_guncelle, 5, '📝 Caption + hashtag'); _ilerleme(ilerlemeyi_guncelle, 6, '🧵 Threads'); _ilerleme(ilerlemeyi_guncelle, 7, '🔍 QA')
     _ilerleme(ilerlemeyi_guncelle, 8, '🎧 Ses üretiliyor...')
     if not qa_pass:

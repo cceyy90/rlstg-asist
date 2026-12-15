@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("GEMINI_API_KEY", "test-only")
 
 from core import web_search
+from core.fiyat_kilidi import turkiye_fiyati_metni
 from core.pipeline import _normalize_fact_lock, _research_calistir
 
 
@@ -73,6 +74,53 @@ class FactLockProvenanceNormalizationTests(unittest.TestCase):
         self.assertEqual("OBSERVED", facts[1]["status"])
         self.assertEqual("Forensic video analysis", facts[1]["source"])
         self.assertTrue(any("INFERENCE" in line for line in logs))
+
+    def test_top_level_price_needs_var_and_matching_verified_fact(self):
+        for sale_status in ("VAR", "YOK", "BILINMIYOR"):
+            with self.subTest(sale_status=sale_status):
+                out = _normalize_fact_lock({
+                    "facts": [{
+                        "fact": "Modelin menzili 500 km.", "status": "VERIFIED",
+                        "source_url": "https://oem.example/spec",
+                    }],
+                    "turkiye_satis_durumu": sale_status,
+                    "turkiye_fiyati": "1.325.000 TL",
+                }, lambda _message: None)
+                self.assertEqual("", out["turkiye_fiyati"])
+                self.assertEqual("", turkiye_fiyati_metni(out))
+
+    def test_top_level_price_replaced_with_matching_verified_evidence(self):
+        evidence = "Kia Seltos Türkiye başlangıç fiyatı 1.325.000 TL."
+        out = _normalize_fact_lock({
+            "facts": [{
+                "fact": evidence, "status": "VERIFIED",
+                "source": "Kia Türkiye", "source_url": "https://kia.example/pricing",
+            }],
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL; 2026 model",
+        }, lambda _message: None)
+        self.assertEqual(evidence, out["turkiye_fiyati"])
+        self.assertEqual(evidence, turkiye_fiyati_metni(out))
+
+        unsupported_extra_price = _normalize_fact_lock({
+            "facts": [{
+                "fact": evidence, "status": "VERIFIED",
+                "source": "Kia Türkiye", "source_url": "https://kia.example/pricing",
+            }],
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL; hibrit donanım 1.550.000 TL",
+        }, lambda _message: None)
+        self.assertEqual("", unsupported_extra_price["turkiye_fiyati"])
+
+    def test_top_level_price_cannot_be_backed_by_untraceable_verified_fact(self):
+        out = _normalize_fact_lock({
+            "facts": [{"fact": "Türkiye fiyatı 1.325.000 TL.", "status": "VERIFIED"}],
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL",
+        }, lambda _message: None)
+        self.assertEqual("INFERENCE", out["facts"][0]["status"])
+        self.assertEqual("", out["turkiye_fiyati"])
+        self.assertEqual("", turkiye_fiyati_metni(out))
 
     def test_kaynakli_verified_korunur(self):
         state = {

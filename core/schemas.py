@@ -43,7 +43,10 @@ FACT_LOCK_SCHEMA = {
             }
         },
         "turkiye_satis_durumu": {"type": "string", "description": "VAR / YOK / BILINMIYOR"},
-        "turkiye_fiyati": {"type": "string"},
+        "turkiye_fiyati": {
+            "type": "string",
+            "description": "Yalnız özet alanı; sayısal Türkiye fiyatı turkiye_satis_durumu=VAR olmalı ve aynı tutar facts[] içinde kaynak URL'li VERIFIED dayanakla bulunmalı. Tek başına kanıt değildir.",
+        },
         "global_fiyat_bilgisi": {"type": "string"},
         "turkiye_ilgi_sinyalleri": {
             "type": "array",
@@ -106,7 +109,7 @@ EDITORIAL_SCHEMA = {
 }
 
 CAPTION_SCHEMA = {"type": "object", "properties": {"reels_aciklamasi": {"type": "string"}, "reels_hashtagleri": {"type": "array", "items": {"type": "string"}}}, "required": ["reels_aciklamasi", "reels_hashtagleri"]}
-THREADS_SCHEMA = {"type": "object", "properties": {"threads_aciklamasi": {"type": "string", "description": "Max 500 karakter. Soru cümlesi ve hashtag yok."}}, "required": ["threads_aciklamasi"]}
+THREADS_SCHEMA = {"type": "object", "properties": {"threads_aciklamasi": {"type": "string", "description": "280-500 karakter, 3-5 tamamlanmış cümle. Soru cümlesi ve hashtag yok; caption yeniden yazımı değil."}}, "required": ["threads_aciklamasi"]}
 QA_SCHEMA = {
     "type": "object",
     "properties": {

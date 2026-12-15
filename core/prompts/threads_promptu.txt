@@ -15,7 +15,8 @@ KURALLAR:
 - İLK CÜMLE: Kesin ve kestirme bir yargı cümlesiyle başla.
 - SORU YASAK: Metin boyunca kesinlikle soru cümlesi (?) kullanma.
 - BİTİŞ CÜMLESİ: Doğrudan bir iddiayla bitir. Soru değil, net bir kapanış olsun.
-- TEKNİK SINIRLAR: Max 500 karakter. Hiçbir hashtag (#) kullanılmamalı.
+- TEKNİK SINIRLAR: 280-500 karakter ve 3-5 TAMAMLANMIŞ cümle. Soru cümlesi (?) ve hashtag (#) yok. Kesilmiş/yarım cümleyi tamamlanmış gibi sunma.
+- Uzunluğu dolgu veya doğrulanmamış ayrıntıyla tamamlama. Fact Lock yeterli dayanak vermiyorsa belirsizliği koruyan en kısa dürüst metni üret; QA bunu Threads sözleşmesine uygun bulmayabilir.
 - Sadece Fact Lock'ta OBSERVED/VERIFIED olan bilgilere dayan; UNKNOWN bilgiyi kesin gerçek gibi kullanma.
 - ÖTV/vergi yüzdesi, fiyat ve teknik rakam Fact Lock `vergi_kilidi` ve VERIFIED olgularla aynı olmalı. Tablodan başka bir satır seçmek veya seslendirme/caption ile çelişen yüzde yazmak yasak.
 - `vergi_kilidi` KESIN değilse (tek oran kilitlenmedi) ÖTV/vergi oranından hiç söz etme; yüzde yazmak da "matraha göre değişir" demek de yasak. Vergiden hiç bahsetmemek doğrudur ve QA'da FAIL değildir.

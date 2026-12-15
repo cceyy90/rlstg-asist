@@ -82,7 +82,7 @@ KAPI_FACT = {
 # Kanıt yoğun karşı örnek: doğrulanmış fiyat + çelişki var.
 FIYAT_FACT = {
     "facts": [
-        {"fact": "Model Türkiye'de 1.325.000 TL başlangıç fiyatıyla satılıyor.", "status": "VERIFIED"},
+        {"fact": "Model Türkiye'de 1.325.000 TL başlangıç fiyatıyla satılıyor.", "status": "VERIFIED", "source_url": "https://oem.example/pricing"},
         {"fact": "Kullanıcılar kışın menzilin belirgin düştüğünü bildiriyor.", "status": "CONTRADICTED"},
     ],
     "turkiye_satis_durumu": "VAR",
@@ -124,9 +124,11 @@ class EksenOlcumTestleri(unittest.TestCase):
         self.assertEqual(2, olcum["dis_kanit"])
         self.assertTrue(olcum["dogrulanmis_fiyat"])
 
-    def test_turkiye_fiyati_tek_basina_da_kanittir(self):
+    def test_top_level_turkiye_fiyati_tek_basina_kanit_degildir(self):
         fact = {**FIYAT_FACT, "facts": [], "turkiye_ilgi_sinyalleri": []}
-        self.assertEqual(KANIT_YOGUN, bilgi_yogunlugunu_olc({}, fact)["eksen"])
+        olcum = bilgi_yogunlugunu_olc({}, fact)
+        self.assertEqual(GORSEL_OLAY, olcum["eksen"])
+        self.assertFalse(olcum["dogrulanmis_fiyat"])
 
     def test_olumsuz_fiyat_ifadesi_kanit_sayilmaz(self):
         fact = {"facts": [], "turkiye_ilgi_sinyalleri": [], "turkiye_fiyati": "Türkiye'de resmi satışı yok"}
@@ -175,7 +177,10 @@ class SinyalPuaniEksenBelirlemezTestleri(unittest.TestCase):
         self.assertEqual(3, olcum["guclu_turkiye_sinyali"])
 
     def test_verified_fact_varsa_sinyal_olmasa_da_kanit_yogun(self):
-        fact = self._fact(facts=[{"fact": "Model 1.325.000 TL fiyatla satılıyor.", "status": "VERIFIED"}])
+        fact = self._fact(
+            turkiye_satis_durumu="VAR",
+            facts=[{"fact": "Model 1.325.000 TL fiyatla satılıyor.", "status": "VERIFIED"}],
+        )
         olcum = bilgi_yogunlugunu_olc({}, fact)
         self.assertEqual(KANIT_YOGUN, olcum["eksen"])
         self.assertEqual(1, olcum["dis_kanit"])
@@ -191,11 +196,21 @@ class SinyalPuaniEksenBelirlemezTestleri(unittest.TestCase):
         self.assertEqual(0, olcum["dis_kanit"])
 
     def test_dogrulanmis_turkiye_fiyati_davranisi_korunur(self):
-        fact = self._fact(turkiye_fiyati="2.450.000 TL")
+        evidence = "Türkiye başlangıç fiyatı 2.450.000 TL."
+        fact = self._fact(
+            turkiye_satis_durumu="VAR",
+            turkiye_fiyati="2.450.000 TL",
+            facts=[{"fact": evidence, "status": "VERIFIED", "source_url": "https://oem.example/pricing"}],
+        )
         self.assertEqual(KANIT_YOGUN, bilgi_yogunlugunu_olc({}, fact)["eksen"])
+        self.assertEqual(evidence, bilgi_yogunlugunu_olc({}, fact)["dogrulanmis_fiyat_metni"])
         # Fiyat + sinyal birlikte de fiyat sayesinde kanıt yoğun kalır.
-        fact_sinyalli = self._fact(turkiye_fiyati="2.450.000 TL",
-                                   turkiye_ilgi_sinyalleri=[self._sinyal()])
+        fact_sinyalli = self._fact(
+            turkiye_satis_durumu="VAR",
+            turkiye_fiyati="2.450.000 TL",
+            facts=[{"fact": evidence, "status": "VERIFIED", "source_url": "https://oem.example/pricing"}],
+            turkiye_ilgi_sinyalleri=[self._sinyal()],
+        )
         self.assertEqual(KANIT_YOGUN, bilgi_yogunlugunu_olc({}, fact_sinyalli)["eksen"])
 
     def test_gerekce_sinyalin_kanit_sayilmadigini_soyler(self):
@@ -220,10 +235,15 @@ class SinyalPuaniEksenBelirlemezTestleri(unittest.TestCase):
     def test_tl_cinsinden_fiyat_kanit_yogun_kalir(self):
         for metin in ("2.450.000 TL", "850 bin TL", "1.3 milyon TL", "1.325.000 ₺"):
             with self.subTest(metin=metin):
-                olcum = bilgi_yogunlugunu_olc({}, self._fact(turkiye_fiyati=metin))
+                evidence = f"Türkiye fiyatı {metin}."
+                olcum = bilgi_yogunlugunu_olc({}, self._fact(
+                    turkiye_satis_durumu="VAR",
+                    turkiye_fiyati=metin,
+                    facts=[{"fact": evidence, "status": "VERIFIED", "source_url": "https://oem.example/pricing"}],
+                ))
                 self.assertEqual(KANIT_YOGUN, olcum["eksen"])
                 self.assertTrue(olcum["dogrulanmis_fiyat"])
-                self.assertEqual(metin, olcum["dogrulanmis_fiyat_metni"])
+                self.assertEqual(evidence, olcum["dogrulanmis_fiyat_metni"])
 
     def test_yurt_disi_fiyati_ve_kur_karsiligi_turkiye_fiyati_sayilmaz(self):
         for metin in ("25.000 EUR", "45.000 USD", "$52.000", "yurt dışında 1.100.000 TL",
@@ -239,7 +259,10 @@ class SinyalPuaniEksenBelirlemezTestleri(unittest.TestCase):
         for fact in (self._fact(turkiye_fiyati="2.450.000 TL"),
                      self._fact(turkiye_fiyati="2025 model, 450 beygir"),
                      self._fact(turkiye_fiyati="45.000 USD"),
-                     self._fact(facts=[{"fact": "Model 1.900.000 TL fiyatla satılıyor.", "status": "VERIFIED"}]),
+                     self._fact(
+                         turkiye_satis_durumu="VAR",
+                         facts=[{"fact": "Model 1.900.000 TL fiyatla satılıyor.", "status": "VERIFIED", "source_url": "https://oem.example/pricing"}],
+                     ),
                      self._fact(facts=[{"fact": "Model 1.900.000 TL fiyatla satılıyor.", "status": "INFERENCE"}])):
             with self.subTest(fact=fact):
                 olcum = bilgi_yogunlugunu_olc({}, fact)

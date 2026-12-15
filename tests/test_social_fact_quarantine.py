@@ -91,6 +91,20 @@ def test_persistent_factual_rejection_quarantines_only_asset(tmp_path, check, al
     assert result[11] == 2
 
 
+def test_simultaneous_caption_and_threads_fact_rejections_quarantine_both_without_blocking_core(tmp_path):
+    qa = _failure(
+        "fact_check", "caption ve Threads içinde doğrulanmamış fiyat var", ["FACT_FAIL"],
+    )
+    result, calls, _ = _run_loop(tmp_path, [qa] * 3)
+
+    assert result[14] is True
+    assert result[10]["overall"] == "FAIL"
+    assert set(_quarantines(result)) == {"caption", "threads"}
+    assert result[8]["reels_aciklamasi"] == ""
+    assert result[9]["threads_aciklamasi"] == ""
+    assert len(calls) == 1
+
+
 def test_mixed_caption_fact_and_threads_quality_only_quarantines_caption(tmp_path):
     qa = _failure("fact_check", "caption içinde yanlış fiyat var", ["FACT_FAIL", "THREADS_FAIL"])
     qa["threads_check"] = "FAIL: 280 karakter altında"
@@ -183,13 +197,13 @@ def test_core_and_social_factual_rejection_does_not_unblock_core(tmp_path):
 @pytest.mark.parametrize("asset", ["caption", "threads"])
 @pytest.mark.parametrize("value", ["", "REDDEDİLMİŞ METİN"])
 def test_ensure_social_never_regenerates_quarantined_asset(asset, value):
-    result = {"reels_aciklamasi": "Güvenli caption", "reels_hashtagleri": ["oto"],
+    result = {"qa_pass": True, "reels_aciklamasi": "Güvenli caption", "reels_hashtagleri": ["oto"],
               "threads_aciklamasi": "Güvenli Threads", "qa_result": {"social_asset_status": {
                   asset: {"status": "QUARANTINE_ASSET", "checks": ["fact_check"]}}}}
     result["reels_aciklamasi" if asset == "caption" else "threads_aciklamasi"] = value
     warnings = []
-    with patch.object(worker, "caption_fallback", side_effect=AssertionError("fallback forbidden")), \
-         patch.object(worker, "threads_fallback", side_effect=AssertionError("fallback forbidden")):
+    with patch("core.social_fallbacks.caption_fallback", side_effect=AssertionError("fallback forbidden")), \
+         patch("core.social_fallbacks.threads_fallback", side_effect=AssertionError("fallback forbidden")):
         caption, hashtags, threads = worker._ensure_social_outputs(result, warnings)
     assert "gönderilmedi" in " ".join(warnings)
     if asset == "caption":
@@ -208,6 +222,7 @@ def _delivery_result(asset, final_path=None):
 @pytest.mark.parametrize("asset", ["caption", "threads"])
 def test_video_worker_really_sends_video_and_only_safe_social(tmp_path, asset):
     video, final = tmp_path / "in.mp4", tmp_path / "out.mp4"
+    video_captions = []
     video.write_bytes(b"test-video")
     final.write_bytes(b"test-final")
     result = _delivery_result(asset, final)
@@ -222,7 +237,7 @@ def test_video_worker_really_sends_video_and_only_safe_social(tmp_path, asset):
         return {"ok": True}
     with patch.object(worker, "send_message", side_effect=send), \
          patch.object(worker, "edit_message", side_effect=lambda _id, text: reports.append(text)), \
-         patch.object(worker, "send_video", side_effect=lambda path, caption: sent.append("VIDEO:" + Path(path).name)), \
+         patch.object(worker, "send_video", side_effect=lambda path, caption: (video_captions.append(caption), sent.append("VIDEO:" + Path(path).name))), \
          patch.object(worker, "SmartRouter", return_value=object()), \
          patch.object(worker, "video_duration", return_value=10), \
          patch.object(worker, "_gemini_analiz_girdisi", return_value=(None, {})), \
@@ -232,6 +247,7 @@ def test_video_worker_really_sends_video_and_only_safe_social(tmp_path, asset):
          patch.object(worker, "_write_pipeline_result", side_effect=lambda doc, *a, **k: documents.append(doc)):
         worker.process(video)
     assert "VIDEO:out.mp4" in sent
+    assert video_captions == [""], "QA-signed social text is sent separately, not through Telegram's truncating video-caption field"
     assert not any("YASAK" in message for message in sent)
     assert any(("Güvenli Threads" if asset == "caption" else "Güvenli caption") in message for message in sent)
     assert "karantinada" in reports[0] and "gönderilmedi" in reports[0]
@@ -506,8 +522,8 @@ def test_new_tone_fact_quarantine_reaches_real_worker_and_suppresses_fallback(tm
          patch.object(worker, "SmartRouter", return_value=object()), \
          patch.object(worker, "_setup_env", return_value=({}, [], [], "dengeli", "dengeli", _Log(), lambda *a, **k: None)), \
          patch.object(worker, "metin_pipeline_calistir", return_value=result), \
-         patch.object(worker, "caption_fallback", side_effect=AssertionError("fallback forbidden")), \
-         patch.object(worker, "threads_fallback", side_effect=AssertionError("fallback forbidden")), \
+         patch("core.social_fallbacks.caption_fallback", side_effect=AssertionError("fallback forbidden")), \
+         patch("core.social_fallbacks.threads_fallback", side_effect=AssertionError("fallback forbidden")), \
          patch.object(worker, "_write_pipeline_result"):
         worker.process_text("örnek")
     assert not any("YASAK" in message for message in sent)
