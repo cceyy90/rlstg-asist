@@ -21,6 +21,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("GEMINI_API_KEY", "test-only")
 
+from core import pipeline
 import core.web_search as web_search
 from core.fiyat_kilidi import fiyat_talimati, metindeki_tl_tutarlar, turkiye_fiyati_metni
 from core.otv_kilidi import metindeki_otv_oranlari, metni_otv_kilidine_cek, otv_kilidi_hesapla, senaryoyu_otv_kilidine_cek
@@ -93,6 +94,38 @@ class FiyatMetniTests(unittest.TestCase):
             }],
         }
         self.assertEqual(fact_text, turkiye_fiyati_metni(supported))
+
+    def test_fiyat_yalniz_url_kaynakli_verified_fact_ile_kabul_edilir(self):
+        fact_text = "Türkiye fiyatı: 1.325.000 TL."
+        for source in ({}, {"source_url": "ftp://kia.example/pricing"}):
+            with self.subTest(source=source):
+                state = {
+                    "turkiye_satis_durumu": "VAR",
+                    "turkiye_fiyati": "1.325.000 TL",
+                    "facts": [{"fact": fact_text, "status": "VERIFIED", **source}],
+                }
+                self.assertEqual("", turkiye_fiyati_metni(state))
+                self.assertEqual("", fiyat_talimati(state))
+
+        observed = {
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL",
+            "facts": [{
+                "fact": fact_text, "status": "OBSERVED",
+                "source_url": "https://kia.example/pricing",
+            }],
+        }
+        self.assertEqual("", turkiye_fiyati_metni(observed))
+
+        evidence_backed = {
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL",
+            "facts": [{
+                "fact": fact_text, "status": "VERIFIED",
+                "evidence": [{"url": "https://kia.example/pricing", "supports": "supports"}],
+            }],
+        }
+        self.assertEqual(fact_text, turkiye_fiyati_metni(evidence_backed))
 
     def test_olumsuz_ve_yurt_disi_metin_fiyat_sayilmaz(self):
         self.assertEqual("", turkiye_fiyati_metni({
@@ -287,6 +320,48 @@ class UctanUcaFiyatAkisiTests(unittest.TestCase):
         yeni = senaryoyu_otv_kilidine_cek(script, state, logs.append)
         self.assertIn("1.325.000 TL", yeni["segments"][0]["text"])
 
+    def test_research_fallback_downgrades_video_observed_price(self):
+        class _FailedResearchRouter:
+            def metin_uret(self, *_args, **_kwargs):
+                raise RuntimeError("research unavailable")
+
+        video = _video_state()
+        video["observed_facts"].append("Ekranda Türkiye fiyatı 1.325.000 TL.")
+        with patch.object(pipeline, "web_arastirma_yap", return_value="Web araması başarısız."):
+            state, _ = _research_calistir(_FailedResearchRouter(), video, lambda _message: None)
+
+        price_fact = next(f for f in state["facts"] if "1.325.000 TL" in f["fact"])
+        self.assertEqual("INFERENCE", price_fact["status"])
+        self.assertEqual("price_requires_verified_source", price_fact["provenance_status"])
+        self.assertEqual("BILINMIYOR", state["turkiye_satis_durumu"])
+        self.assertEqual("", state["turkiye_fiyati"])
+        self.assertEqual("", turkiye_fiyati_metni(state))
+
+    def test_research_downgrades_observed_price_before_prompt_stages(self):
+        class _ObservedPriceRouter:
+            def metin_uret(self, *_args, **_kwargs):
+                return {
+                    "facts": [{
+                        "fact": "Türkiye fiyatı 1.325.000 TL.", "status": "OBSERVED",
+                    }],
+                    "turkiye_satis_durumu": "VAR",
+                    "turkiye_fiyati": "1.325.000 TL",
+                    "global_fiyat_bilgisi": "",
+                    "turkiye_ilgi_sinyalleri": [],
+                    "arastirma_notu": "",
+                }, "fake-research"
+
+        with patch.object(pipeline, "web_arastirma_yap", return_value="Web sonucu: fiyat yok."), \
+             patch.object(pipeline, "otv_ek_arastirma", return_value=""):
+            state, _ = _research_calistir(_ObservedPriceRouter(), _video_state(), lambda _message: None)
+
+        price_fact = next(f for f in state["facts"] if "1.325.000 TL" in f["fact"])
+        self.assertEqual("INFERENCE", price_fact["status"])
+        self.assertEqual("price_requires_verified_source", price_fact["provenance_status"])
+        self.assertEqual("", state["turkiye_fiyati"])
+        self.assertEqual("", turkiye_fiyati_metni(state))
+        self.assertEqual("", fiyat_talimati(state))
+
 
 class _PromptYakalayanRouter:
     """Ajan promptlarını yakalar; gerçekçi sahte çıktı döner."""
@@ -354,6 +429,20 @@ class IcerikUretimFiyatTests(unittest.TestCase):
         prompt = next(p for p in router.promptlar.values() if "BAŞLIK (reels_baslik)" in p)
         self.assertIn("FİYAT KİLİDİ", prompt)
         self.assertIn("1.325.000 TL", prompt)
+
+    def test_metadata_promptu_unverified_observed_fiyati_kilitlemez(self):
+        from core.agentic import _metadata_gen_calistir
+        fact_state = pipeline._normalize_fact_lock({
+            "facts": [{"fact": "Türkiye fiyatı 1.325.000 TL.", "status": "OBSERVED"}],
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL",
+        })
+        router = _PromptYakalayanRouter()
+        _metadata_gen_calistir(router, {}, {}, fact_state, lambda _message: None, ton="dengeli")
+        prompt = next(p for p in router.promptlar.values() if "BAŞLIK (reels_baslik)" in p)
+        self.assertNotIn("FİYAT KİLİDİ", prompt)
+        self.assertEqual("INFERENCE", fact_state["facts"][0]["status"])
+        self.assertEqual("", fact_state["turkiye_fiyati"])
 
     def test_otv_aralik_talimati_kisa_formatta_sessizligi_ister(self):
         from core.otv_kilidi import vergi_kilidi_talimati

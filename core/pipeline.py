@@ -507,6 +507,7 @@ def _normalize_fact_lock(fact_state, log=None) -> dict:
         raw_facts = []
 
     downgraded = []
+    unverified_price_downgraded = []
     normalized = []
     for item in raw_facts:
         if not isinstance(item, dict):
@@ -542,7 +543,14 @@ def _normalize_fact_lock(fact_state, log=None) -> dict:
         else:
             fact.pop("source_url", None)
 
-        if fact["status"] == "OBSERVED" and not _fact_provenance_var_mi(fact):
+        if fact["status"] == "OBSERVED" and metindeki_tl_tutarlar(text):
+            # Video observation alone cannot establish a current price;
+            # Research requires a matching, URL-backed VERIFIED fact.
+            fact["status"] = "INFERENCE"
+            fact["confidence"] = "low"
+            fact["provenance_status"] = "price_requires_verified_source"
+            unverified_price_downgraded.append(text[:80])
+        elif fact["status"] == "OBSERVED" and not _fact_provenance_var_mi(fact):
             fact["source"] = "Forensic video analysis"
             fact["source_type"] = _text(fact.get("source_type")) or "video"
             fact["confidence"] = _text(fact.get("confidence")) or "high"
@@ -564,8 +572,8 @@ def _normalize_fact_lock(fact_state, log=None) -> dict:
 
     # `turkiye_fiyati` üst alanı bir model özeti; facts[] içindeki izlenebilir
     # dayanakların yerine geçemez. Yalnız satış VAR ve özetin bütün TL tutarları
-    # normalize edilmiş OBSERVED/VERIFIED bir fact ile eşleşiyorsa o kanıt
-    # metniyle değiştir. Böylece desteklenmeyen/çelişkili üst alan sonraki
+    # kaynak URL'li VERIFIED bir fact ile eşleşiyorsa o kanıt metniyle değiştir.
+    # Böylece desteklenmeyen/çelişkili üst alan sonraki
     # promptlara, fiyat kilidine veya sosyal fallback'lere taşınmaz.
     satis_durumu = _text(state.get("turkiye_satis_durumu")).upper()
     if satis_durumu not in {"VAR", "YOK", "BILINMIYOR"}:
@@ -579,10 +587,19 @@ def _normalize_fact_lock(fact_state, log=None) -> dict:
         else:
             state["turkiye_fiyati"] = ""
             if callable(log):
-                log("⚠️ Türkiye fiyatı üst alanı satış durumu ve VERIFIED/OBSERVED Fact Lock dayanağıyla doğrulanmadı; özet kaldırıldı.")
+                log(
+                    "⚠️ Türkiye fiyatı üst alanı satış durumu ve kaynak URL'li VERIFIED "
+                    "Fact Lock dayanağıyla doğrulanmadı; özet kaldırıldı."
+                )
     elif "turkiye_fiyati" in state:
         state["turkiye_fiyati"] = fiyat_ozeti
 
+    if unverified_price_downgraded and callable(log):
+        log(
+            "⚠️ Kaynak URL'li VERIFIED dayanağı olmayan OBSERVED TL fiyat iddia(lar)ı "
+            "INFERENCE'a indirildi "
+            f"({len(unverified_price_downgraded)}): {' | '.join(unverified_price_downgraded[:3])}"
+        )
     if downgraded and callable(log):
         log(
             "⚠️ Kaynak izi eksik VERIFIED iddia(lar) INFERENCE'a indirildi "

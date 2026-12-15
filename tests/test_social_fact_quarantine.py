@@ -254,6 +254,52 @@ def test_video_worker_really_sends_video_and_only_safe_social(tmp_path, asset):
     assert documents[0][asset] == ""
 
 
+def test_video_worker_preserves_qa_pass_social_text_exactly(tmp_path):
+    video, final = tmp_path / "in.mp4", tmp_path / "out.mp4"
+    video.write_bytes(b"test-video")
+    final.write_bytes(b"test-final")
+    caption = "QA-PASS caption — exact punctuation: “Özgün cümle.”\nİkinci satır  çift boşlukla kalır."
+    hashtags = ["otoXtra", "Seltos"]
+    threads = (
+        "QA-PASS Threads metni aynen korunuyor; noktalama, virgül ve Türkçe karakterler değişmiyor. "
+        "İkinci cümlede çift  boşluk da içerik parçası olarak kalıyor; worker yeni ifade eklemiyor. "
+        "Üçüncü cümle sonundaki nokta yerinde duruyor, metin kırpılmıyor. "
+        "Dördüncü cümle de sağlıklı Threads varlığı olarak Telegram'a tam aktarılıyor."
+    )
+    result = {
+        "final_video": str(final), "reels_aciklamasi": caption,
+        "reels_hashtagleri": hashtags, "threads_aciklamasi": threads,
+        "seslendirme_metni": "Güvenli senaryo", "ses_modu": "SOLO_FEMALE",
+        "qa_pass": True, "qa_result": {"overall": "PASS", "regeneration_targets": []},
+    }
+    sent, video_captions, documents = [], [], []
+    logger = _Log()
+
+    def send(text):
+        if "pipeline başlatılıyor" in str(text):
+            return {"result": {"message_id": 1}}
+        sent.append(str(text))
+        return {"ok": True}
+
+    with patch.object(worker, "send_message", side_effect=send), \
+         patch.object(worker, "edit_message", return_value=None), \
+         patch.object(worker, "send_video", side_effect=lambda path, value: video_captions.append(value)), \
+         patch.object(worker, "SmartRouter", return_value=object()), \
+         patch.object(worker, "video_duration", return_value=10), \
+         patch.object(worker, "_gemini_analiz_girdisi", return_value=(None, {})), \
+         patch.object(worker, "_setup_env", return_value=({}, [], [], "dengeli", "dengeli", logger, lambda *a, **k: None)), \
+         patch.object(worker, "pipeline_calistir", return_value=result), \
+         patch.object(worker, "_telegram_video_boyutunu_dogrula_ve_sikistir", side_effect=lambda path, *a: path), \
+         patch.object(worker, "_write_pipeline_result", side_effect=lambda doc, *a, **k: documents.append(doc)):
+        worker.process(video)
+
+    assert video_captions == [""]
+    assert caption + "\n\n#otoXtra #Seltos" in sent
+    assert threads in sent
+    assert documents[0]["caption"] == caption
+    assert documents[0]["threads"] == threads
+
+
 @pytest.mark.parametrize("asset", ["caption", "threads"])
 def test_text_worker_reports_quarantine_and_delivers_other_asset(asset):
     result = _delivery_result(asset)
@@ -278,6 +324,52 @@ def test_text_worker_reports_quarantine_and_delivers_other_asset(asset):
     assert "Karantinada; gönderilmedi" in reports[0]
     assert documents[0]["telegram_delivery_status"][asset] == "quarantined"
     assert documents[0][asset] == ""
+
+
+def test_qa_pass_social_text_is_unchanged_through_text_worker_telegram_delivery():
+    caption = "QA-PASS caption — exact punctuation: “Özgün cümle.”\nİkinci satır  çift boşlukla kalır."
+    hashtags = ["otoXtra", "Seltos"]
+    threads = (
+        "QA-PASS Threads metni aynen korunuyor; noktalama, virgül ve Türkçe karakterler değişmiyor. "
+        "İkinci cümlede çift  boşluk da içerik parçası olarak kalıyor; worker yeni ifade eklemiyor. "
+        "Üçüncü cümle sonundaki nokta yerinde duruyor, metin kırpılmıyor. "
+        "Dördüncü cümle de sağlıklı Threads varlığı olarak Telegram'a tam aktarılıyor."
+    )
+    result = {
+        "reels_aciklamasi": caption,
+        "reels_hashtagleri": hashtags,
+        "threads_aciklamasi": threads,
+        "seslendirme_metni": "Güvenli senaryo",
+        "ses_modu": "SOLO_FEMALE",
+        "qa_pass": True,
+        "qa_result": {"overall": "PASS", "regeneration_targets": []},
+    }
+    sent, reports, documents = [], [], []
+    logger = _Log()
+
+    def send(text):
+        if "text-only pipeline" in str(text):
+            return {"result": {"message_id": 1}}
+        sent.append(str(text))
+        return {"ok": True}
+
+    with patch.object(worker, "send_message", side_effect=send), \
+         patch.object(worker, "edit_message", side_effect=lambda _id, text: reports.append(text)), \
+         patch.object(worker, "SmartRouter", return_value=object()), \
+         patch.object(worker, "_setup_env", return_value=({}, [], [], "dengeli", "dengeli", logger, lambda *a, **k: None)), \
+         patch.object(worker, "metin_pipeline_calistir", return_value=result), \
+         patch.object(worker, "_write_pipeline_result", side_effect=lambda doc, *a, **k: documents.append(doc)):
+        worker.process_text("örnek")
+
+    expected_caption_message = (
+        "📝 INSTAGRAM CAPTION + HASHTAG\n\n" + caption + "\n\n#otoXtra #Seltos"
+    )
+    assert expected_caption_message in sent
+    assert threads in sent
+    assert documents[0]["caption"] == caption
+    assert documents[0]["threads"] == threads
+    assert documents[0]["telegram_delivery_status"]["caption"] == "delivered"
+    assert documents[0]["telegram_delivery_status"]["threads"] == "delivered"
 
 
 @pytest.mark.parametrize("reason", [

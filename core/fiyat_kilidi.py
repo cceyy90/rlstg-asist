@@ -12,6 +12,7 @@ seslendirme/kapak/caption metinlerine ZORUNLU kılar; fiyat yoksa sessiz kalır.
 Vergi/ÖTV oranı işine karışmaz (o iş core.otv_kilidi'dedir).
 """
 import re
+from urllib.parse import urlsplit
 
 # "1.325.000 TL", "1.325.000TL", "850 bin TL", "1.3 milyon TL", "1325000 TL",
 # "1.325.000 ₺", "950.000 lira"
@@ -76,14 +77,43 @@ def metindeki_tl_tutarlar(metin) -> list:
     return tutarlar
 
 
+def _izlenebilir_url_mi(value) -> bool:
+    url = str(value or "").strip()
+    if not url or any(ch.isspace() for ch in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+            return False
+        _ = parsed.port
+    except ValueError:
+        return False
+    return True
+
+
+def _factin_izlenebilir_kaynagi_var_mi(fact) -> bool:
+    """Fiyat dayanağının kendisinde HTTP(S) izlenebilir kaynak bulunmalı."""
+    for key in ("source_url", "source"):
+        if _izlenebilir_url_mi(fact.get(key)):
+            return True
+    raw = fact.get("evidence") or fact.get("sources")
+    items = raw if isinstance(raw, list) else [raw] if isinstance(raw, dict) else []
+    return any(
+        _izlenebilir_url_mi(item.get(key))
+        for item in items if isinstance(item, dict)
+        for key in ("url", "source_url", "href", "source", "source_name", "title")
+    )
+
+
 def turkiye_fiyati_metni(fact_state) -> str:
     """Yalnız Türkiye satışı VAR iken kanıtlanmış TL fiyat metnini döner.
 
     `turkiye_fiyati` üst alanı Research modelinin özeti, kanıt değildir. Sayısal
-    özet yalnız aynı TL tutarını taşıyan OBSERVED/VERIFIED bir Fact Lock girdisiyle
-    desteklenirse kabul edilir; dönüşte özeti değil dayanak fact'in metni kullanılır.
-    Özet boşsa da yalnız OBSERVED/VERIFIED fact yedeği kullanılabilir. Kaynaksız
-    VERIFIED iddialar üretim normalizer'ında INFERENCE'a düşürülür.
+    özet yalnız aynı TL tutarını taşıyan, HTTP(S) kaynak izi olan VERIFIED bir
+    Fact Lock girdisiyle desteklenirse kabul edilir; dönüşte özeti değil dayanak
+    fact'in metni kullanılır. Özet boşsa da yalnız böyle bir VERIFIED fact yedeği
+    kullanılabilir. OBSERVED fiyatlar ve kaynaksız VERIFIED iddialar fiyat kanıtı
+    sayılmaz.
     """
     if not isinstance(fact_state, dict):
         return ""
@@ -105,7 +135,9 @@ def turkiye_fiyati_metni(fact_state) -> str:
     for fact in facts:
         if not isinstance(fact, dict):
             continue
-        if str(fact.get("status") or "").strip().upper() not in ("VERIFIED", "OBSERVED"):
+        if str(fact.get("status") or "").strip().upper() != "VERIFIED":
+            continue
+        if not _factin_izlenebilir_kaynagi_var_mi(fact):
             continue
         metin = str(fact.get("fact") or "").strip()
         fact_tutarlari = set(metindeki_tl_tutarlar(metin))

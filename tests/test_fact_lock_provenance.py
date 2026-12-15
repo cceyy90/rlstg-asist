@@ -408,6 +408,28 @@ class TraceableUrlProvenanceTests(unittest.TestCase):
         self.assertEqual("Forensic video analysis", fact["source"])
         self.assertNotIn("provenance_status", fact)
 
+    def test_observed_tl_price_is_inference_in_final_payload(self):
+        state = {
+            "facts": [{"fact": "Türkiye fiyatı 1.325.000 TL.", "status": "OBSERVED"}],
+            "turkiye_satis_durumu": "VAR",
+            "turkiye_fiyati": "1.325.000 TL",
+        }
+        out = _normalize_fact_lock(state, lambda _message: None)
+        fact = out["facts"][0]
+        self.assertEqual("INFERENCE", fact["status"])
+        self.assertEqual("price_requires_verified_source", fact["provenance_status"])
+        self.assertNotIn("source", fact)
+        self.assertEqual("", out["turkiye_fiyati"])
+
+        from core.pipeline import _payload
+        payload = _payload(
+            {}, {}, {}, False, "", "Autonoe", "writer", None, "threads-model",
+            "SOLO_FEMALE", 0, "", "", out, {}, {}, {},
+            {"overall": "PASS"}, True, {},
+        )
+        self.assertEqual("INFERENCE", payload["fact_lock"]["facts"][0]["status"])
+        self.assertEqual("", payload["fact_lock"]["turkiye_fiyati"])
+
 
 class TraceableUrlValidationTests(unittest.TestCase):
     def test_rejects_missing_host_and_whitespace_urls(self):

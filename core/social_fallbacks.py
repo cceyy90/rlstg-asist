@@ -5,7 +5,7 @@ artifact kontrolü, model kimliği ve güvenli fallback metinleri tek yerde tan�
 """
 import re
 
-from core.fiyat_kilidi import turkiye_fiyati_metni
+from core.fiyat_kilidi import metindeki_tl_tutarlar, turkiye_fiyati_metni
 
 # Yasak dosya/konum desenleri: file system yolları ve media uzantıları sosyal metin olarak gönderilemez.
 _ARTIFACT_PREFIXES = ("/tmp/", "/home/runner/", "data/", "./data/", "../")
@@ -44,15 +44,21 @@ def sanitize_hashtags(raw) -> list:
 
 
 def first_fact(fact_state) -> str:
-    """Fact Lock içinden ilk OBSERVED/VERIFIED olguyu döndürür."""
+    """İlk OBSERVED/VERIFIED olguyu döndür; fiyat için URL'li VERIFIED şarttır."""
     facts = (fact_state or {}).get("facts") if isinstance(fact_state, dict) else []
     if not isinstance(facts, list):
         return ""
+    eligible_price = turkiye_fiyati_metni(fact_state)
     for item in facts:
         if isinstance(item, dict) and text(item.get("fact")):
+            fact_text = text(item.get("fact"))
             status = text(item.get("status")).upper()
             if status in {"OBSERVED", "VERIFIED"}:
-                return text(item.get("fact"))
+                # Direct fallback callers may not have passed through the
+                # research normalizer. Do not promote an unverified TL amount.
+                if metindeki_tl_tutarlar(fact_text) and fact_text != eligible_price:
+                    continue
+                return fact_text
     return ""
 
 
@@ -97,9 +103,9 @@ def caption_fallback(fact_state, editorial_state, video_state, *, with_diagnosti
     parts = ["Bu taslakta yalnız Fact Lock'ta OBSERVED veya VERIFIED dayanak kullanılabilir."]
     if fiyat:
         parts.append(f"Doğrulanmış Türkiye fiyatı: {fiyat}.")
-    if fact:
+    if fact and fact != fiyat:
         parts.append(fact)
-    else:
+    elif not fact:
         parts.append("Şu an OBSERVED veya VERIFIED durumunda ek bir olgu bulunmuyor.")
     parts.append("Doğrulanmayan fiyat ya da teknik ayrıntı bu taslağa eklenmedi.")
     fallback, truncated, incomplete = limit_social_text("\n\n".join(parts), 900)

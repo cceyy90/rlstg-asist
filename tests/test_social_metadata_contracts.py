@@ -174,6 +174,37 @@ def test_qa_sees_metadata_title_source_and_final_normalized_threads_text():
     assert result["social_output_diagnostics"]["threads"]["truncated"] is True
 
 
+def test_qa_input_marks_unverified_observed_price_as_inference():
+    class _Router:
+        content = ""
+        prompt = ""
+
+        def metin_uret(self, content, prompt, _schema, _log, **_kwargs):
+            self.content = content
+            self.prompt = prompt
+            return _qa_pass(), "qa-model"
+
+    fact_state = pipeline._normalize_fact_lock({
+        "facts": [{"fact": "Türkiye fiyatı 1.325.000 TL.", "status": "OBSERVED"}],
+        "turkiye_satis_durumu": "VAR",
+        "turkiye_fiyati": "1.325.000 TL",
+    })
+    router = _Router()
+    pipeline._qa_calistir(
+        router, {}, fact_state, {}, {"seslendirme_metni": "Güvenli seslendirme."},
+        {"reels_aciklamasi": "Caption.", "reels_hashtagleri": ["oto"]},
+        {"threads_aciklamasi": "Threads."}, 30, _Log(),
+        duo_plan={"mode": "SOLO_FEMALE"},
+        duo_script={"contract": {"mode": "SOLO_FEMALE"}},
+    )
+
+    assert "Türkiye fiyatı 1.325.000 TL." in router.content
+    assert "'status': 'INFERENCE'" in router.content
+    assert "'status': 'OBSERVED'" not in router.content
+    assert "Fact Lock'ta OBSERVED/VERIFIED olmayan hiçbir iddia" in router.prompt
+    assert "FİYAT KİLİDİ" not in router.prompt
+
+
 def test_incomplete_threads_cut_cannot_be_passed_by_model_or_republished():
     class _Router:
         def metin_uret(self, *_args, **_kwargs):
@@ -282,6 +313,31 @@ def test_social_fallbacks_reject_unbacked_top_level_price_and_use_matching_fact(
     threads = threads_fallback(supported, editorial, video)
     assert supported_fact in caption
     assert supported_fact in threads
+
+
+def test_social_fallbacks_do_not_promote_unverified_observed_price_or_repeat_verified_price():
+    observed = {
+        "facts": [{"fact": "Türkiye fiyatı 1.325.000 TL.", "status": "OBSERVED"}],
+        "turkiye_satis_durumu": "VAR",
+        "turkiye_fiyati": "1.325.000 TL",
+    }
+    caption, _ = caption_fallback(observed, {}, {})
+    threads = threads_fallback(observed, {}, {})
+    assert "1.325.000 TL" not in caption
+    assert "1.325.000 TL" not in threads
+
+    fact_text = "Türkiye fiyatı 1.325.000 TL olarak doğrulandı."
+    verified = {
+        "facts": [{
+            "fact": fact_text, "status": "VERIFIED",
+            "source_url": "https://kia.example/pricing",
+        }],
+        "turkiye_satis_durumu": "VAR",
+        "turkiye_fiyati": "1.325.000 TL",
+    }
+    caption, _ = caption_fallback(verified, {}, {})
+    assert caption.count("1.325.000 TL") == 1
+    assert caption.count(fact_text) == 1
 
 
 def test_fallback_truncation_diagnostics_survive_normalization_to_qa():
