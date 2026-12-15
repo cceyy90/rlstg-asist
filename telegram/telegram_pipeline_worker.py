@@ -101,6 +101,23 @@ def _timed_action(log, label, callback):
     return result
 
 
+def _worker_stage(log, name, status, detail=""):
+    callback = getattr(log, "stage", None)
+    if callable(callback):
+        diagnostic(callback, name, status, detail)
+
+
+def _worker_finish_details(log):
+    callback = getattr(log, "finish_details", None)
+    if callable(callback):
+        diagnostic(callback)
+
+
+def _worker_detail_snapshot(log):
+    callback = getattr(log, "detail_snapshot", None)
+    return diagnostic(callback) if callable(callback) else {}
+
+
 def _worker_timing(log):
     getter = diagnostic(getattr, log, "timing_snapshot", None)
     return diagnostic(getter) if callable(getter) else None
@@ -281,14 +298,18 @@ def _write_pipeline_result(document, log=None, path="pipeline_result.json"):
 
 
 def send_message(text):
-    r = requests.post(f"{_base()}/sendMessage", data={"chat_id": _chat_id(), "text": text[:TELEGRAM_TEXT_LIMIT]}, timeout=60)
+    if len(text.encode("utf-16-le")) // 2 > TELEGRAM_TEXT_LIMIT:
+        raise ValueError("Telegram mesajı çok uzun; parçalanmalı.")
+    r = requests.post(f"{_base()}/sendMessage", data={"chat_id": _chat_id(), "text": text}, timeout=60)
     if not r.ok:
         raise _telegram_api_hatasi(r, "sendMessage")
     return r.json()
 
 
 def edit_message(message_id, text):
-    r = requests.post(f"{_base()}/editMessageText", data={"chat_id": _chat_id(), "message_id": message_id, "text": text[:TELEGRAM_TEXT_LIMIT]}, timeout=60)
+    if len(text.encode("utf-16-le")) // 2 > TELEGRAM_TEXT_LIMIT:
+        raise ValueError("Telegram mesajı çok uzun; parçalanmalı.")
+    r = requests.post(f"{_base()}/editMessageText", data={"chat_id": _chat_id(), "message_id": message_id, "text": text}, timeout=60)
     if not r.ok:
         raise _telegram_api_hatasi(r, "editMessageText")
 
@@ -532,13 +553,15 @@ def _social_provenance_lines(result):
         detail = diagnostics.get(asset)
         if not isinstance(detail, dict):
             continue
-        flags = []
-        if detail.get("truncated"):
-            flags.append("kesildi")
-        if detail.get("incomplete"):
-            flags.append("cümle tamamlanmadı")
-        if flags:
-            truncations.append(f"{label}: {', '.join(flags)}")
+        if detail.get("incomplete") is True:
+            status = "Metin tamamlanmadan kesildi"
+        elif detail.get("truncated") is True:
+            status = "Cümle sınırında kısaltıldı"
+        elif detail.get("truncated") is False and detail.get("incomplete") is False:
+            status = "Kısaltma yok"
+        else:
+            continue  # Missing diagnostics are not proof of an intact text.
+        truncations.append(f"{label}: {status}")
     lines = []
     if sources:
         lines.append("🧩 Sosyal üretim kaynağı: " + "; ".join(sources))
@@ -812,10 +835,47 @@ def _candidate_selection_lines(result):
     return lines
 
 
+def _content_report_lines(result):
+    lines = []
+    facts = result.get("fact_lock")
+    facts = facts.get("facts") if isinstance(facts, dict) else None
+    if isinstance(facts, list):
+        counts = {}
+        for fact in facts:
+            if isinstance(fact, dict):
+                status = str(fact.get("status") or "UNKNOWN").upper()
+                counts[status] = counts.get(status, 0) + 1
+        lines.append("🔎 Research / Fact Lock: " + (", ".join(f"{k}: {v}" for k, v in sorted(counts.items())) or "Kayıt yok"))
+    for key, label in (("caption", "Caption"), ("threads", "Threads")):
+        value = result.get("reels_aciklamasi" if key == "caption" else "threads_aciklamasi")
+        if _social_quarantined(result, key):
+            lines.append(f"⛔ {label}: karantinada; gönderilmedi")
+        elif result.get("qa_pass") is True and value:
+            lines.append(f"📝 {label}: {_scrub(str(value))}")
+    return lines
+
+
+def _stage_report_lines(result):
+    labels = {"tts": "TTS", "wav": "WAV süre kontrolü", "vertical": "Dikey kompozisyon",
+              "cover": "Kapak", "subtitles": "Altyazı", "render": "FFmpeg render",
+              "fallback": "Yedek render", "media": "Medya kontrolü",
+              "compression": "Telegram boyut kontrolü", "delivery": "Telegram teslimatı"}
+    states = {"pending": "⏳ Bekliyor", "running": "🔄 Çalışıyor", "done": "✅ Tamamlandı",
+              "warning": "⚠️ Uyarıyla tamamlandı", "skipped": "⏭️ Atlandı", "failed": "❌ Başarısız"}
+    stages = result.get("stage_results") if isinstance(result.get("stage_results"), dict) else {}
+    lines = []
+    for key, label in labels.items():
+        data = stages.get(key)
+        if isinstance(data, dict) and data.get("status") in states:
+            note = f" — {_scrub(data['detail'])}" if data.get("detail") else ""
+            lines.append(f"• {label}: {states[data['status']]}{note}")
+    return lines
+
+
 def _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu="", timing=None):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
-    lines = ["📊 PIPELINE RAPORU", ""]
+    lines = ["📊 PIPELINE RAPORU", "📌 ÜRETİM ÖZETİ", ""]
     for i, name in enumerate(PIPELINE_STEPS):
         lines.append(f"{step_status.get(i, '⚪')} {i+1}/{len(PIPELINE_STEPS)} {name}")
     input_media = result.get("input_media") or {}
@@ -843,6 +903,20 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
         *([_duo_aday_satiri(result)] if _duo_aday_satiri(result) else []),
         f"🎚️ Senkron: {result.get('sync_note') or _senkron_varsayilani(result)}",
     ]
+    lines += ["", "📚 İÇERİK VE KALİTE", *_content_report_lines(result)]
+    qa_lines = _qa_issue_lines(result.get("qa_result"))
+    if qa_lines:
+        lines += ["", "🔍 QA BULGULARI"] + qa_lines
+    selection_lines = _candidate_selection_lines(result)
+    if selection_lines:
+        lines += ["", *selection_lines]
+    duo_lines = _duo_quality_lines(result)
+    if duo_lines:
+        lines += ["", *duo_lines]
+    editorial_lines = _editorial_trace_lines(result)
+    if editorial_lines:
+        lines += ["", *editorial_lines]
+    lines += ["", "🎬 MEDYA VE TESLİMAT", *_stage_report_lines(result)]
     if input_media:
         lines.append(f"📥 Input: {input_media.get('width','?')}x{input_media.get('height','?')} | {input_media.get('fps',0):.3f} FPS | {input_media.get('duration',0):.2f}s")
     if output_media:
@@ -860,45 +934,62 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     media_lines = _extract_media_lines(warnings)
     if media_lines:
         lines += ["", "🎥 MEDYA TEŞHİSİ"] + media_lines
-    qa_lines = _qa_issue_lines(result.get("qa_result"))
-    if qa_lines:
-        lines += ["", "🔍 QA BULGULARI"] + qa_lines
-    selection_lines = _candidate_selection_lines(result)
-    if selection_lines:
-        lines += ["", *selection_lines]
-    duo_lines = _duo_quality_lines(result)
-    if duo_lines:
-        lines += ["", *duo_lines]
-    editorial_lines = _editorial_trace_lines(result)
-    if editorial_lines:
-        lines += ["", *editorial_lines]
     metric_lines = _production_metric_lines(result, timing)
     if metric_lines:
         lines += ["", *metric_lines]
     if warnings:
-        lines += ["", "⚠️ UYARILAR"] + [f"• {x}" for x in warnings[:8]]
+        lines += ["", "⚠️ UYARILAR"] + [f"• {x}" for x in warnings]
     if errors:
-        lines += ["", "❌ HATALAR"] + [f"• {x}" for x in errors[:8]]
-    return "\n".join(lines)[:TELEGRAM_TEXT_LIMIT]
+        lines += ["", "❌ HATALAR"] + [f"• {x}" for x in errors]
+    return "\n".join(lines)
 
 
 def _telegram_text_chunks(text, limit=TELEGRAM_TEXT_LIMIT):
-    """Split long text without dropping characters or exceeding Telegram's limit."""
+    """Lossless plain-text chunks; count UTF-16 units conservatively for Telegram."""
+    if limit < 2:
+        raise ValueError("Telegram parça sınırı en az 2 olmalı.")
     remaining = str(text or "")
-    if not remaining:
-        return []
     chunks = []
-    while len(remaining) > limit:
-        split_at = remaining.rfind("\n", 0, limit + 1)
-        if split_at < limit // 2:
-            split_at = remaining.rfind(" ", 0, limit + 1)
-        if split_at <= 0:
-            split_at = limit
-        chunks.append(remaining[:split_at])
-        remaining = remaining[split_at:]
-    if remaining:
-        chunks.append(remaining)
+    while remaining:
+        units = 0
+        end = 0
+        for char in remaining:
+            size = 2 if ord(char) > 0xFFFF else 1
+            if units + size > limit:
+                break
+            units += size
+            end += 1
+        if end < len(remaining):
+            split_at = remaining.rfind("\n", 0, end + 1)
+            if split_at < end // 2:
+                split_at = remaining.rfind(" ", 0, end + 1)
+            if split_at > 0:
+                end = min(split_at, end)
+        chunks.append(remaining[:end])
+        remaining = remaining[end:]
     return chunks
+
+
+def _send_final_report(message_id, text):
+    """Edit the progress message for part one, then send remaining plain-text parts.
+
+    Reserve header space and recompute if the number of digits changes. Exceptions
+    propagate so callers can record a partial delivery rather than claim success.
+    """
+    reserve = 16
+    while True:
+        parts = _telegram_text_chunks(text, TELEGRAM_TEXT_LIMIT - reserve)
+        total = len(parts)
+        if not parts:
+            return
+        headers = [f"{i}/{total}\n" for i in range(1, total + 1)]
+        required = max(len(header) for header in headers)
+        if required <= reserve:
+            break
+        reserve = required
+    edit_message(message_id, headers[0] + parts[0])
+    for header, part in zip(headers[1:], parts[1:]):
+        send_message(header + part)
 
 
 def _send_telegram_text(text):
@@ -933,7 +1024,7 @@ def _text_voiceover_message(result):
 def _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=None):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
-    lines = ["📊 TEXT-ONLY PIPELINE RAPORU", ""]
+    lines = ["📊 TEXT-ONLY PIPELINE RAPORU", "📌 ÜRETİM ÖZETİ", ""]
     for index, name in enumerate(TEXT_PIPELINE_STEPS):
         lines.append(f"{step_status.get(index, '⚪')} {index + 1}/8 {name}")
     lines += [
@@ -947,8 +1038,19 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
         _secilen_kapak_etiketi(result),
         f"🎧 WAV hazır: {'Evet' if delivery_status.get('tts_wave') != 'not_available' and result.get('ses_basarili') else 'Hayır'}",
         "",
-        "📦 TELEGRAM TESLİMAT DURUMU",
+        "📚 İÇERİK VE KALİTE",
+        *_content_report_lines(result),
     ]
+    qa_lines = _qa_issue_lines(result.get("qa_result"))
+    if qa_lines:
+        lines += ["", "🔍 QA BULGULARI"] + qa_lines
+    duo_lines = _duo_quality_lines(result)
+    if duo_lines:
+        lines += ["", *duo_lines]
+    editorial_lines = _editorial_trace_lines(result)
+    if editorial_lines:
+        lines += ["", *editorial_lines]
+    lines += ["", "🎬 MEDYA VE TESLİMAT", *_stage_report_lines(result), "📦 TELEGRAM TESLİMAT DURUMU"]
     delivery_labels = {
         "caption": "Caption + hashtag",
         "title_options": "Kapak başlığı alternatifleri",
@@ -966,23 +1068,14 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
     for key, label in delivery_labels.items():
         lines.append(f"• {label}: {display_status.get(delivery_status.get(key), 'Bilinmiyor')}")
     lines += [f"⚠️ Uyarı: {len(warnings)}", f"❌ Hata: {len(errors)}"]
-    qa_lines = _qa_issue_lines(result.get("qa_result"))
-    if qa_lines:
-        lines += ["", "🔍 QA BULGULARI"] + qa_lines
-    duo_lines = _duo_quality_lines(result)
-    if duo_lines:
-        lines += ["", *duo_lines]
-    editorial_lines = _editorial_trace_lines(result)
-    if editorial_lines:
-        lines += ["", *editorial_lines]
     metric_lines = _production_metric_lines(result, timing)
     if metric_lines:
         lines += ["", *metric_lines]
     if warnings:
-        lines += ["", "⚠️ UYARILAR"] + [f"• {item}" for item in warnings[:6]]
+        lines += ["", "⚠️ UYARILAR"] + [f"• {item}" for item in warnings]
     if errors:
-        lines += ["", "❌ HATALAR"] + [f"• {item}" for item in errors[:6]]
-    return "\n".join(lines)[:TELEGRAM_TEXT_LIMIT]
+        lines += ["", "❌ HATALAR"] + [f"• {item}" for item in errors]
+    return "\n".join(lines)
 
 
 def _deliver_text_asset(key, label, callback, delivery_status, delivery_errors, log):
@@ -1079,6 +1172,24 @@ def _setup_env(steps, loading_id):
     active_stage = {"index": None, "started": None}
     stage_durations = {}
     production_end = {"value": None}
+    detailed_steps = {
+        "tts": "TTS üretimi (WAV hazırlığı dahil)",
+        "wav": "WAV süre kontrolü",
+        "vertical": "Dikey kompozisyon hazırlığı",
+        "cover": "Kapak seçimi ve sekansı",
+        "subtitles": "Altyazı zamanlama ve ASS",
+        "render": "FFmpeg video + ses render",
+        "fallback": "Yedek render",
+        "media": "Son medya kontrolü",
+        "compression": "Telegram boyut kontrolü",
+        "delivery": "Telegram teslimatı",
+    }
+    if steps is TEXT_PIPELINE_STEPS:
+        detailed_steps = {k: v for k, v in detailed_steps.items() if k in {"tts", "wav", "delivery"}}
+    detail_status = {key: ("pending", "") for key in detailed_steps}
+    detail_lock = threading.RLock()
+    symbols = {"pending": "⏳ Bekliyor", "running": "🔄 Çalışıyor", "done": "✅ Tamamlandı",
+               "warning": "⚠️ Uyarıyla tamamlandı", "skipped": "⏭️ Atlandı", "failed": "❌ Başarısız"}
     editor = _LoadingEditor(
         loading_id,
         on_error=lambda exc: log(f"⚠️ Loading mesajı güncellenemedi: {type(exc).__name__}: {str(exc)[:160]}"),
@@ -1100,6 +1211,27 @@ def _setup_env(steps, loading_id):
         if capture_diagnostics and (text.startswith("📐 ") or text.startswith("🎚️ ")):
             warnings.append(text)
 
+    def stage(name, status, detail=""):
+        if name not in detail_status or status not in symbols:
+            return
+        with detail_lock:
+            detail_status[name] = (status, str(detail or ""))
+            lines = ["⏳ ÜRETİM AŞAMALARI", ""]
+            lines.extend(f"{symbols[state]} · {label}" + (f" — {note}" if note else "")
+                         for key, label in detailed_steps.items()
+                         for state, note in [detail_status[key]])
+            editor.submit("\n".join(lines))
+
+    def finish_details():
+        with detail_lock:
+            for name, (status, detail) in list(detail_status.items()):
+                if status in {"pending", "running"}:
+                    stage(name, "skipped" if status == "pending" else "failed", detail)
+
+    def detail_snapshot():
+        with detail_lock:
+            return {name: {"status": status, "detail": detail} for name, (status, detail) in detail_status.items()}
+
     def _close_active_stage(end=None):
         idx = active_stage["index"]
         started = active_stage["started"]
@@ -1120,10 +1252,13 @@ def _setup_env(steps, loading_id):
                 active_stage["index"] = idx
                 active_stage["started"] = time.perf_counter()
                 log(f"📊 STAGE START | {idx+1}/{len(steps)} {steps[idx]}")
-        if done > 0:
+        # The later legacy callbacks are emitted after the agentic/QA loop,
+        # not at actual Caption, Threads, QA or TTS boundaries.
+        if 0 < done <= 3:
             step_status[done - 1] = "🟢"
-        current = steps[idx] if idx is not None else str(msg)
-        editor.submit(_loading_text(done, current, len(warnings), len(errors), steps=steps))
+        if n <= 4:
+            current = steps[idx] if idx is not None else str(msg)
+            editor.submit(_loading_text(done, current, len(warnings), len(errors), steps=steps))
 
     def mark_production_end():
         if production_end["value"] is None:
@@ -1159,6 +1294,9 @@ def _setup_env(steps, loading_id):
         log(f"🏁 PIPELINE WALL TIME: {total_elapsed:.2f}s ({total_elapsed/60:.2f} dk)")
         log("=" * 72)
 
+    log.stage = stage
+    log.finish_details = finish_details
+    log.detail_snapshot = detail_snapshot
     log.finish_timing = finish_timing
     log.close_stage = _close_active_stage
     log.flush_progress = editor.flush
@@ -1344,6 +1482,8 @@ def process(path):
     except Exception as exc:
         errors.append(str(exc))
         log(f"❌ Pipeline exception: {type(exc).__name__}: {str(exc)[:300]}")
+        _worker_finish_details(log)
+        log.flush_progress()
         _mark_production_end(log)
         _write_pipeline_result(
             _pipeline_result_document(
@@ -1355,7 +1495,7 @@ def process(path):
         )
         log.finish_timing("FAIL")
         try:
-            edit_message(loading_id, _final_report(step_status, warnings, errors, {"secilen_ses_ingilizce": "Autonoe"}, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)))
+            _send_final_report(loading_id, _final_report(step_status, warnings, errors, {"secilen_ses_ingilizce": "Autonoe", "stage_results": _worker_detail_snapshot(log)}, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)))
         except Exception:
             pass
         raise
@@ -1366,6 +1506,9 @@ def process(path):
     log.flush_progress()
     final = result.get("final_video")
     if not final or not Path(final).exists():
+        _worker_finish_details(log)
+        log.flush_progress()
+        result["stage_results"] = _worker_detail_snapshot(log)
         errors.append("Pipeline tamamlandı ancak final video üretilemedi.")
         log("❌ Pipeline tamamlandı ancak final video üretilemedi.")
         _write_pipeline_result(
@@ -1377,11 +1520,16 @@ def process(path):
             log,
         )
         log.finish_timing("FAIL_NO_VIDEO")
-        edit_message(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)))
+        try:
+            _send_final_report(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)))
+        except Exception as exc:
+            log(f"⚠️ Final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
         raise RuntimeError("Pipeline tamamlandı ancak final video üretilemedi.")
 
     # --- Telegram limiti için otomatik sıkıştırma (413'ün çözümü) ---
+    _worker_stage(log, "compression", "running")
     try:
+        original_final = final
         compressed = _telegram_video_boyutunu_dogrula_ve_sikistir(final, log, warnings)
         if compressed and compressed != final and Path(compressed).exists():
             final = compressed
@@ -1391,7 +1539,9 @@ def process(path):
                 result["output_media"] = _medya_raporu(final, "OUTPUT (SIKIŞTIRILDI)", log)
             except Exception:
                 pass
+        _worker_stage(log, "compression", "done", "Sıkıştırılmış çıktı seçildi" if final != original_final else "Sıkıştırılmış çıktı seçilmedi")
     except Exception as exc:
+        _worker_stage(log, "compression", "warning", "Boyut kontrolü tamamlanamadı")
         log(f"⚠️ Telegram sıkıştırma kontrolü atlandı: {type(exc).__name__}: {str(exc)[:180]}")
 
     # Kök neden (Ocak 2026 raporu): TTS/render hiç çalışmadığı halde rapor
@@ -1407,39 +1557,44 @@ def process(path):
         result["sync_note"] = _senkron_varsayilani(result)
     caption, hashtags, threads = _ensure_social_outputs(result, warnings)
     caption_mesaji = _caption_mesaji(caption, hashtags)
-    for i in range(len(PIPELINE_STEPS)):
-        step_status.setdefault(i, "🟢")
+    delivery_error = None
+    _worker_stage(log, "delivery", "running")
     try:
-        _timed_action(log, "Telegram final rapor mesajı", lambda: edit_message(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log))))
-        # Yalnızca kapaklı video (açıklamasız); açıklama ve Threads ayrı mesajlar.
         _timed_action(log, "Telegram final video upload", lambda: _send_video_with_fallback(final, "", log, warnings))
         if caption_mesaji and not _social_quarantined(result, "caption"):
             _timed_action(log, "Telegram açıklama mesajı", lambda: _send_telegram_text(caption_mesaji))
         if threads and not _social_quarantined(result, "threads"):
-            _timed_action(log, "Telegram Threads mesajı", lambda: send_message(_threads_message(threads)))
+            _timed_action(log, "Telegram Threads mesajı", lambda: _send_telegram_text(_threads_message(threads)))
     except Exception as exc:
-        errors.append(f"{type(exc).__name__}: {str(exc)[:300]}")
-        _write_pipeline_result(
-            _pipeline_result_document(
-                orijinal.name, tone_key, result=result, warnings=warnings, errors=errors,
-                run_status="telegram_delivery_error", video_note=user_video_note,
-                caption=caption, caption_telegram=caption_mesaji, threads=threads,
-                timing=_worker_timing(log), router=router,
-            ),
-            log,
-        )
-        raise
+        delivery_error = f"{type(exc).__name__}: {str(exc)[:300]}"
+        errors.append(delivery_error)
+        _worker_stage(log, "delivery", "failed", "Video veya sosyal mesaj gönderilemedi")
+    else:
+        _worker_stage(log, "delivery", "done", "Video ve mevcut sosyal metinler Telegram'a gönderildi")
+
+    _worker_finish_details(log)
+    log.flush_progress()
+    result["stage_results"] = _worker_detail_snapshot(log)
+    report_delivery = "pending"
+    try:
+        _timed_action(log, "Telegram final rapor mesajı", lambda: _send_final_report(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log))))
+        report_delivery = "delivered"
+    except Exception as exc:
+        report_delivery = "failed"
+        log(f"⚠️ Final rapor tamamen gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
     _write_pipeline_result(
         _pipeline_result_document(
             orijinal.name, tone_key, result=result, warnings=warnings, errors=errors,
-            run_status="success", video_note=user_video_note,
+            run_status="telegram_delivery_error" if delivery_error else "success", video_note=user_video_note,
             caption=caption, caption_telegram=caption_mesaji, threads=threads,
+            telegram_delivery_status={"final_report": report_delivery,
+                                      "media_and_social": "failed" if delivery_error else "delivered"},
             timing=_worker_timing(log), router=router,
         ),
         log,
     )
-    log.finish_timing("SUCCESS")
+    log.finish_timing("SUCCESS_WITH_DELIVERY_ERRORS" if delivery_error or report_delivery == "failed" else "SUCCESS")
 
 
 def process_text(text):
@@ -1455,6 +1610,8 @@ def process_text(text):
     except Exception as exc:
         errors.append(str(exc))
         log(f"❌ Text pipeline exception: {type(exc).__name__}: {str(exc)[:300]}")
+        _worker_finish_details(log)
+        log.flush_progress()
         _mark_production_end(log)
         _write_pipeline_result(
             _pipeline_result_document(
@@ -1465,9 +1622,9 @@ def process_text(text):
         )
         log.finish_timing("FAIL")
         try:
-            edit_message(
+            _send_final_report(
                 loading_id,
-                _text_final_report(step_status, warnings, errors, {"secilen_ses_ingilizce": "Autonoe"}, tone_key, {}, timing=_worker_timing(log)),
+                _text_final_report(step_status, warnings, errors, {"secilen_ses_ingilizce": "Autonoe", "stage_results": _worker_detail_snapshot(log)}, tone_key, {}, timing=_worker_timing(log)),
             )
         except Exception:
             pass
@@ -1477,8 +1634,6 @@ def process_text(text):
     log.close_stage()
     log.flush_progress()
     caption, hashtags, threads = _ensure_social_outputs(result, warnings)
-    for i in range(len(TEXT_PIPELINE_STEPS)):
-        step_status.setdefault(i, "🟢")
     if not result.get("qa_pass"):
         step_status[6] = "🔴"
         step_status[7] = "⏭️"
@@ -1494,6 +1649,7 @@ def process_text(text):
     }
     delivery_errors = []
 
+    _worker_stage(log, "delivery", "running")
     caption_message = _text_caption_message(caption, hashtags)
     if caption_message and not _social_quarantined(result, "caption"):
         _deliver_text_asset(
@@ -1550,11 +1706,15 @@ def process_text(text):
     else:
         delivery_status["tts_wave"] = "not_available"
 
+    _worker_stage(log, "delivery", "warning" if delivery_errors else "done")
+    _worker_finish_details(log)
+    log.flush_progress()
+    result["stage_results"] = _worker_detail_snapshot(log)
     errors.extend(delivery_errors)
     delivery_status["final_report"] = "pending"
-    final_report = _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=_worker_timing(log))
     try:
-        _timed_action(log, "Telegram text-only final raporu", lambda: edit_message(loading_id, final_report))
+        final_report = _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=_worker_timing(log))
+        _timed_action(log, "Telegram text-only final raporu", lambda: _send_final_report(loading_id, final_report))
         delivery_status["final_report"] = "delivered"
     except Exception as exc:
         delivery_status["final_report"] = "failed"

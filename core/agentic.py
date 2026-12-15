@@ -54,6 +54,13 @@ from core.otv_kilidi import (
 )
 
 
+def _stage(log, name, status, detail=""):
+    """Optional best-effort UI observation, never part of production decisions."""
+    callback = diagnostic(getattr, log, "stage", None)
+    if callable(callback):
+        diagnostic(callback, name, status, detail)
+
+
 def _metni_kilide_cek(metin, fact_state):
     kilit = (fact_state or {}).get("vergi_kilidi") if isinstance(fact_state, dict) else None
     if not isinstance(kilit, dict):
@@ -2622,8 +2629,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             measurement = {"status": "unknown", "agentic_invocation": len(tts_history) + 1, "format": mod}
         tts_history.append(measurement)
         duo_script["tts_measurements"] = list(tts_history)
+        _stage(log, "tts", "running")
         with diagnostic_context(tts_invocation, measurement):
             ok, info, mod_tts = _duo_ses_veya_legacy_uret(router, duo_script, full_text, legacy_voice, log, ses_dosyasi)
+        _stage(log, "tts", "done" if ok else "failed")
         diagnostic(tts_result, measurement, ok, info)
         if isinstance(duo_script.get("production_metrics"), dict):
             # TTS denemesi sayacı çağrıdan SONRA yazılır: rapor gerçek deneme
@@ -2649,7 +2658,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 continue
             return reels_state, "hata", duo_plan, duo_script, False, None, "LEGACY", "", {}
 
+        _stage(log, "wav", "running")
         uyumlu, ses_suresi, oran = _ses_sure_uyumlu_mu(ses_dosyasi, sure_saniye)
+        _stage(log, "wav", "done" if ses_suresi and ses_suresi > 0 else "warning",
+               f"{ses_suresi:.2f} sn" if ses_suresi and ses_suresi > 0 else "Süre ölçülemedi")
         diagnostic(wav_duration, measurement, ses_suresi)
         diagnostic(measurement.update, wav_validation="measured" if ses_suresi and ses_suresi > 0 else "unavailable")
         if not ses_suresi or ses_suresi <= 0:
