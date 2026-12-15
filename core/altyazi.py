@@ -25,6 +25,7 @@ from array import array
 from pathlib import Path
 
 from core.media import FFMPEG_BIN, _ffprobe_bilgi_al
+from core.production_metrics import diagnostic, remember_silence
 
 FONT_KLASORU = Path(__file__).resolve().parent.parent / "assets" / "fonts"
 FONT_ADI = "Montserrat ExtraBold"
@@ -224,6 +225,7 @@ def konusma_araliklari(ses_yolu, sure=None):
         imlec = max(imlec, e)
     if sure - imlec > 0.02:
         konusma.append((imlec, sure))
+    diagnostic(remember_silence, ses_yolu, sure, konusma, sessizlik)
     return konusma, sessizlik
 
 

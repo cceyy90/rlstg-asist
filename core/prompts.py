@@ -6,6 +6,7 @@ from core.anlati_ekseni import (
     ANLATI_EKSENI_EDITORIAL_KURALI,
     ANLATI_EKSENI_RESEARCH_KURALI,
 )
+from core.production_metrics import diagnostic, editorial_model_state
 
 _PROMPT_DIR = os.path.join(os.path.dirname(__file__), "prompts")
 
@@ -191,6 +192,10 @@ def qa_promptunu_olustur(icerik_tonu=None):
 
 def durumu_metne_donustur(baslik, deger):
     # GEREKSİZ TEKRAR TEMİZLENDİ: Kullanıcı notunu her state'e eklemek token israfıydı.
+    if isinstance(baslik, str) and baslik.upper().startswith("EDITORIAL") and isinstance(deger, dict):
+        filtered = diagnostic(editorial_model_state, deger)
+        # Even if the observer fails, never send runtime diagnostics to a model.
+        deger = filtered if isinstance(filtered, dict) else {k: v for k, v in deger.items() if k != "_runtime_priority_audit"}
     return f"### {baslik}\n{deger}"
 
 def girdi_birlestir(*parcalar): 
