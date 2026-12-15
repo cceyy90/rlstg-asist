@@ -839,6 +839,7 @@ def _caption_model(router, reels_state, fact_state, editorial_state, video_state
 def _caption_calistir(router, reels_state, fact_state, editorial_state, video_state, log, ton=None, qa_geri_bildirimi="", kullanici_notu=""):
     """Sosyal korumalı caption: boş/artifact çıktı kabul edilmez; tek kontrollü
     yeniden üretim + Fact Lock tabanlı güvenli fallback."""
+    _stage(log, "caption", "running", "Caption üretimi")
     for attempt in range(SOCIAL_REGEN_MAX + 1):
         try:
             state, model = _caption_model(router, reels_state, fact_state, editorial_state, video_state, log, ton, qa_geri_bildirimi, kullanici_notu)
@@ -850,6 +851,7 @@ def _caption_calistir(router, reels_state, fact_state, editorial_state, video_st
         if description and not looks_like_artifact(description) and hashtags:
             normalized = dict(state or {})
             normalized.update({"reels_aciklamasi": description, "reels_hashtagleri": hashtags})
+            _stage(log, "caption", "done", "Caption üretildi")
             return normalized, model
         if attempt < SOCIAL_REGEN_MAX:
             reason = "artifact/boş" if looks_like_artifact(description) else "eksik"
@@ -866,6 +868,7 @@ def _caption_calistir(router, reels_state, fact_state, editorial_state, video_st
         },
         log,
     )
+    _stage(log, "caption", "warning", "Yerel fallback")
     return fallback, "local-fallback"
 
 
@@ -891,6 +894,7 @@ def _threads_model(router, video_state, fact_state, editorial_state, log, ton=No
 def _threads_calistir(router, video_state, fact_state, editorial_state, log, ton=None, qa_geri_bildirimi="", kullanici_notu=""):
     """Sosyal korumalı threads: boş/artifact çıktı kabul edilmez; tek kontrollü
     yeniden üretim + Fact Lock tabanlı güvenli fallback."""
+    _stage(log, "threads", "running", "Threads metni üretiliyor")
     for attempt in range(SOCIAL_REGEN_MAX + 1):
         try:
             state, model = _threads_model(router, video_state, fact_state, editorial_state, log, ton, qa_geri_bildirimi, kullanici_notu)
@@ -901,6 +905,7 @@ def _threads_calistir(router, video_state, fact_state, editorial_state, log, ton
         if text_value and not looks_like_artifact(text_value):
             normalized = dict(_threads_state_normalize(state))
             normalized["threads_aciklamasi"] = text_value
+            _stage(log, "threads", "done", "Threads metni üretildi")
             return normalized, model
         if attempt < SOCIAL_REGEN_MAX:
             reason = "artifact/boş" if looks_like_artifact(text_value) else "geçersiz"
@@ -909,6 +914,7 @@ def _threads_calistir(router, video_state, fact_state, editorial_state, log, ton
         fact_state, editorial_state, video_state, with_diagnostics=True,
     )
     log("⚠️ Threads modeli geçerli sosyal metin vermedi; Fact Lock tabanlı güvenli fallback kullanıldı.")
+    _stage(log, "threads", "warning", "Yerel fallback")
     return _threads_state_normalize(
         {
             "threads_aciklamasi": text_value,
@@ -2428,6 +2434,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
     caption_state = _caption_state_normalize(metadata_state, log, preserve_diagnostics=False)
     model_caption = "agentic"
     caption_state, model_caption = _caption_eksikse_tamamla(router, caption_state, model_caption, reels_state, fact_state, editorial_state, video_state, log, ton, kullanici_notu=kullanici_notu)
+    _stage(log, "caption", "warning" if model_caption == "local-fallback" else "done" if (caption_state or {}).get("reels_aciklamasi") else "failed", "Metadata / Caption sonucu")
 
     # Threads (paralel koldan)
     threads_state, model_threads = _threads_future_sonucu(threads_future, router, video_state, fact_state, editorial_state, log, ton, kullanici_notu=kullanici_notu)
@@ -2492,6 +2499,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             "caption": _social_producer_info("caption", model_caption, metadata_state),
             "threads": _social_producer_info("threads", model_threads),
         }
+        _stage(log, "qa", "running", f"QA turu {qa_round + 1}")
         qa_state, _ = _qa_calistir(
             router, video_state, fact_state, editorial_state, reels_state,
             caption_state, threads_state, sure_saniye, log, duo_plan, duo_script,
@@ -2506,6 +2514,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             qa_state["narration_quality_status"] = "fallback_selected"
             qa_state["quality_warning"] = "Normal Critic kalite eşiği geçilmedi; bağımsız kurtarma ile güvenli fallback seçildi."
         if qa_state.get("qa_unavailable"):
+            _stage(log, "qa", "warning", f"QA turu {qa_round + 1} doğrulanamadı")
             qa_state["overall"] = "FAIL"
             reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
             # Önceki QA sadece sosyal varlığı reddetti ve yalnız o varlıklar
@@ -2538,6 +2547,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
         overall, supported_targets, failing_checks = _qa_sonucunu_coz(
             qa_state, reels_state, sure_saniye, log, ses_dosyasi, expected_mode=expected_mode,
         )
+        _stage(log, "qa", "done" if overall == "PASS" else "failed", f"QA turu {qa_round + 1}: {overall}")
         qa_state["regeneration_targets"] = list(supported_targets)
         if "COVER_FAIL" in supported_targets and not _kapak_qa_adayi(reels_state):
             # Uzman/QA aday seçemediyse aynı kapak için Hook/Script/TTS çağırma.
