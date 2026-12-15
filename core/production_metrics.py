@@ -3,10 +3,13 @@ import math
 import os
 import sys
 import wave
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from copy import deepcopy
 from time import perf_counter
 from uuid import uuid4
+
+from core.tts_delivery import dusunce_bloklarini_birlestir, segment_konusma
 
 
 _ACTIVE_TTS = ContextVar("production_tts_measurement", default=None)
@@ -191,9 +194,8 @@ def record_router_usage(router, request_id, attempt, key, model, profile, respon
                 for name in ("agentic_invocation", "format"):
                     if active.get(name) is not None:
                         entry[name] = active[name]
-            matching = next((index for index, item in enumerate(records) if isinstance(item, dict)
-                              and item.get("request_id") == request_id and item.get("router_attempt") == attempt
-                              and (identity is None or item.get("router_id") is None or item.get("router_id") == identity)), None)
+            matching = next((index for index, item in enumerate(records)
+                             if _router_attempt_matches(item, request_id, attempt, identity)), None)
             if matching is None:
                 if len(records) == USAGE_RECORD_LIMIT:
                     del records[0]
@@ -210,14 +212,9 @@ def record_router_usage(router, request_id, attempt, key, model, profile, respon
 
 def router_usage_snapshot(router):
     try:
-        lock = getattr(router, "_usage_lock", None)
-        if lock is None:
-            records = list(getattr(router, "_usage_records", []) or [])
+        with getattr(router, "_usage_lock", None) or nullcontext():
+            records = deepcopy(getattr(router, "_usage_records", []) or [])
             dropped = getattr(router, "_usage_dropped", 0)
-        else:
-            with lock:
-                records = list(getattr(router, "_usage_records", []) or [])
-                dropped = getattr(router, "_usage_dropped", 0)
         if not records:
             return empty_usage()
         result = {"status": "partial", "records": records, "sdk_internal_retries": None,
@@ -253,8 +250,6 @@ def empty_tts():
 
 
 def tts_measurement(format_name, segments, invocation):
-    from core.tts_delivery import dusunce_bloklarini_birlestir, segment_konusma
-
     record = empty_tts()
     record.update(agentic_invocation=invocation, format=format_name)
     segments = segments if isinstance(segments, (list, tuple)) else []
@@ -299,19 +294,20 @@ def tts_invocation(record):
 
 
 @contextmanager
-def tts_api_phase(route):
+def _tts_phase(key, route=None):
     record = _ACTIVE_TTS.get()
     if not isinstance(record, dict):
         yield
         return
-    record["route"] = route
-    fallback = record.setdefault("fallback", empty_tts()["fallback"])
-    if route == "legacy_fallback":
-        fallback.update(attempted=True, status="attempted")
-    elif route == "modern":
-        fallback.update(attempted=False, status="not_attempted")
-    elif route == "legacy_direct":
-        fallback.update(attempted=False, status="not_applicable")
+    if route is not None:
+        record["route"] = route
+        fallback = record.setdefault("fallback", empty_tts()["fallback"])
+        if route == "legacy_fallback":
+            fallback.update(attempted=True, status="attempted")
+        elif route == "modern":
+            fallback.update(attempted=False, status="not_attempted")
+        elif route == "legacy_direct":
+            fallback.update(attempted=False, status="not_applicable")
     started = diagnostic(perf_counter)
     try:
         yield
@@ -320,10 +316,20 @@ def tts_api_phase(route):
             fallback.update(status="failed", error_type=type(exc).__name__)
         elif route == "modern":
             record["modern_error_type"] = type(exc).__name__
+        elif route is None:
+            record["error_type"] = type(exc).__name__
         raise
     finally:
         if started is not None:
-            diagnostic(_add_elapsed, record, "api_seconds", started)
+            diagnostic(_add_elapsed, record, key, started)
+
+
+def tts_api_phase(route):
+    return _tts_phase("api_seconds", route)
+
+
+def tts_wav_phase():
+    return _tts_phase("wav_preparation_seconds")
 
 
 def tts_response(info, response, route):
@@ -336,31 +342,15 @@ def tts_response(info, response, route):
         record.setdefault("fallback", empty_tts()["fallback"]).update(model_key=label, key_label=key, model=model)
     usage = response_usage(response)
     if usage is not None:
-        record["usage"] = usage
         _, key, model = _model_key(info)
         for item in reversed(record.get("router_visible_attempts", [])):
-            if (isinstance(item, dict) and item.get("status") == "response"
-                    and (key is None or item.get("key_label") == key) and (model is None or item.get("model") == model)):
-                item.setdefault("usage", usage)
-                record["usage_router_attempt"] = {k: item.get(k) for k in ("request_id", "router_attempt", "router_id")}
+            if (isinstance(item, dict) and (key is None or item.get("key_label") == key)
+                    and (model is None or item.get("model") == model)):
+                if item.get("status") in ("response", "started"):
+                    record["usage"] = item.setdefault("usage", usage)
+                    return
                 break
-
-
-@contextmanager
-def tts_wav_phase():
-    record = _ACTIVE_TTS.get()
-    if not isinstance(record, dict):
-        yield
-        return
-    started = diagnostic(perf_counter)
-    try:
-        yield
-    except Exception as exc:
-        record["error_type"] = type(exc).__name__
-        raise
-    finally:
-        if started is not None:
-            diagnostic(_add_elapsed, record, "wav_preparation_seconds", started)
+        record["usage"] = usage
 
 
 def tts_wav_result(ok):
@@ -433,9 +423,9 @@ def tts_router_usage(request_id, attempt, key, model, response, router=None):
         return
     identity = diagnostic(router_identity, router)
     for item in reversed(record.get("router_visible_attempts", [])):
-        if _router_attempt_matches(item, request_id, attempt, identity):
+        if (_router_attempt_matches(item, request_id, attempt, identity)
+                and (key is None or item.get("key_label") == key) and (model is None or item.get("model") == model)):
             item["usage"] = usage
-            record["usage_router_attempt"] = {k: item.get(k) for k in ("request_id", "router_attempt", "router_id")}
             break
     record["usage"] = usage
 
@@ -549,7 +539,7 @@ def _pcm_silence(path):
     return _silence_summary(duration, speech, silence, "wav_pcm")
 
 
-def wav_silence(path, duration=None):
+def wav_silence(path):
     try:
         if not path or not os.path.isfile(path):
             return None
@@ -559,12 +549,12 @@ def wav_silence(path, duration=None):
     cached = diagnostic(_LAST_SILENCE.get)
     stamp = diagnostic(_file_stamp, path)
     if isinstance(cached, (tuple, list)) and len(cached) == 3 and cached[0] == path and cached[1] == stamp:
-        return cached[2]
+        return diagnostic(deepcopy, cached[2])
     try:
         result = _pcm_silence(path)
         if result is not None:
             _LAST_SILENCE.set((path, stamp, result))
-        return result
+        return diagnostic(deepcopy, result)
     except Exception:
         return None
 
@@ -621,13 +611,13 @@ def editorial_model_state(editorial_state):
     if not isinstance(editorial_state, dict):
         return editorial_state
     audit = editorial_state.get("_runtime_priority_audit")
-    if not isinstance(audit, dict) or "diagnostic_details" not in audit:
+    if not isinstance(audit, dict):
         return editorial_state
     baseline = diagnostic(legacy_editorial_audit, editorial_state) if "story_options" in editorial_state else None
     if not isinstance(baseline, dict):
         keys = ("status", "top_index", "top_name", "top_category", "top_score", "selected_index", "score_gap")
         baseline = {key: audit[key] for key in keys if key in audit}
-    if not baseline:
+    if not baseline and audit:
         baseline = {"status": "no_scored_options"}
     result = dict(editorial_state)
     result["_runtime_priority_audit"] = baseline
@@ -667,20 +657,16 @@ def editorial_trace(editorial_state):
         diagnostics.append("missing_candidates")
     elif options and len(options) - len(invalid_candidates) < 3:
         diagnostics.append("few_candidates")
-    if invalid_candidates:
-        diagnostics.append("invalid_candidate")
-    if invalid_scores:
-        diagnostics.append("invalid_score")
-    if selected_index in invalid_scores:
-        diagnostics.append("invalid_selected_score")
-    if not scored and (raw_options or not prior or prior.get("status") == "no_scored_options"):
-        diagnostics.append("no_scored_options")
-    if invalid_index and (raw_options or not prior):
-        diagnostics.append("invalid_index")
-    if not rationale and ("selection_rationale" in state or not prior):
-        diagnostics.append("empty_rationale")
-    if len(tied) > 1:
-        diagnostics.append("tied_highest")
+    for code, condition in (
+        ("invalid_candidate", invalid_candidates), ("invalid_score", invalid_scores),
+        ("invalid_selected_score", selected_index in invalid_scores),
+        ("no_scored_options", not scored and (raw_options or not prior or prior.get("status") == "no_scored_options")),
+        ("invalid_index", invalid_index and (raw_options or not prior)),
+        ("empty_rationale", not rationale and ("selection_rationale" in state or not prior)),
+        ("tied_highest", len(tied) > 1),
+    ):
+        if condition:
+            diagnostics.append(code)
     if not scored:
         status = "no_scored_options"
     elif invalid_index or selected_index != top_index:
@@ -756,7 +742,7 @@ def _known_format(value):
 
 def _public_tts(record):
     defaults = empty_tts()
-    public = {**defaults, **{k: v for k, v in record.items() if k not in {"usage", "usage_router_attempt", "previous_attempts"}}}
+    public = {**defaults, **{k: v for k, v in record.items() if k not in {"usage", "previous_attempts", "subsequent_attempts"}}}
     fallback = record.get("fallback") if isinstance(record.get("fallback"), dict) else {}
     public["fallback"] = {**defaults["fallback"], **fallback}
     attempts = record.get("router_visible_attempts")
@@ -781,12 +767,9 @@ def _tts_usage(history):
             if item.get("router_id") is not None:
                 entry["router_id"] = item["router_id"]
             records.append(entry)
-        marker = record.get("usage_router_attempt") if isinstance(record.get("usage_router_attempt"), dict) else {}
-        linked = any(_router_attempt_matches(item, marker.get("request_id"), marker.get("router_attempt"), marker.get("router_id"))
-                     for item in with_usage) if marker.get("request_id") is not None and marker.get("router_attempt") is not None else False
-        if record.get("usage") and not linked:
-            # Without a router attempt ID this may be a distinct response (e.g.
-            # an old/mocked history); never discard it because tokens are equal.
+        # Observers share the usage object with a matched attempt; a separate
+        # object may be a distinct response (e.g. an old/mocked history).
+        if record.get("usage") and not any(item["usage"] is record["usage"] for item in with_usage):
             records.append({"profile": "tts", "model": record.get("model"), "key_label": record.get("key_label"),
                             "agentic_invocation": record.get("agentic_invocation"), "usage": record["usage"]})
     if not records:
@@ -794,21 +777,11 @@ def _tts_usage(history):
     return {"status": "partial", "records": records, "sdk_internal_retries": None}
 
 
-def _usage_identity(item):
-    if not isinstance(item, dict) or item.get("request_id") is None or item.get("router_attempt") is None:
-        return None
-    return (item.get("request_id"), item.get("router_attempt"), item.get("profile"),
-            item.get("key_label"), item.get("model"))
-
-
 def _same_usage_attempt(item, old):
-    identity = _usage_identity(item)
-    if identity is None or identity != _usage_identity(old):
-        return False
-    for key in ("router_id", "agentic_invocation"):
-        if item.get(key) is not None and old.get(key) is not None and item[key] != old[key]:
-            return False
-    return True
+    return (isinstance(old, dict) and item.get("request_id") is not None and item.get("router_attempt") is not None
+            and all(item.get(key) == old.get(key) for key in ("request_id", "router_attempt", "profile", "key_label", "model"))
+            and all(item.get(key) is None or old.get(key) is None or item[key] == old[key]
+                    for key in ("router_id", "agentic_invocation")))
 
 
 def _merge_usage(router_usage, tts_usage):
@@ -824,8 +797,6 @@ def _merge_usage(router_usage, tts_usage):
             continue
         # Identical tokens on different attempts are not duplicates. The only
         # safe match is an identifiable request/attempt, never token equality.
-        if _usage_identity(item) is None and any(old is item for old in records):
-            continue
         records.append(item)
     return {**router_usage, "records": records}
 
@@ -866,7 +837,6 @@ def production_metrics(duo_script=None, duo_plan=None, voice_mode=None, wav_path
     tts["previous_attempts"] = [_public_tts(item) for item in history[:current_index]] if current_index >= 0 else []
     tts["subsequent_attempts"] = [_public_tts(item) for item in history[current_index + 1:]] if current_index >= 0 else []
     raw_segments = script.get("segments")
-    from core.tts_delivery import segment_konusma
     segments = [s for s in (raw_segments if isinstance(raw_segments, list) else []) if isinstance(s, dict) and segment_konusma(s)[0]]
     if not history:
         if selected:
@@ -880,14 +850,14 @@ def production_metrics(duo_script=None, duo_plan=None, voice_mode=None, wav_path
     timing = timing if isinstance(timing, dict) else {"production_seconds": None, "wall_time_seconds": None, "pipeline_seconds": None, "stages": []}
     usage = _merge_usage(usage, _tts_usage(history))
     return {
-        "timing": timing, "selected_format": selected,
+        "timing": deepcopy(timing), "selected_format": selected,
         "segment_count": len(segments) if isinstance(raw_segments, list) else latest.get("segment_count"),
         "segment_count_scope": "spoken script segments including the closing question when present",
         "segment_timestamps": None, "segment_timestamps_scope": "not measured; subtitle allocation is not ASR",
         "tts": tts, "tts_selected_index": resolved_selected_index,
-        "wav_silence": wav_silence(wav_path, latest.get("wav_duration_seconds")), "usage": usage,
+        "wav_silence": diagnostic(wav_silence, wav_path), "usage": deepcopy(usage),
         "cost": {"status": "unknown", "amount": None, "currency": None,
                  "reason": "No verified model pricing supplied; SDK-internal retries and token coverage may be unknown."},
-        "logical_counters": counters, "selection_status": selection.get("status"),
+        "logical_counters": deepcopy(counters), "selection_status": selection.get("status"),
         "counter_scope": "Existing selection counters are logical invocations; router-visible attempts exclude SDK-internal retries.",
     }

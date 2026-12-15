@@ -9,6 +9,7 @@ import wave
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -45,8 +46,8 @@ def _option(name, category, score):
     return {"isim": name, "kategori": category, "toplam_oncelik": score}
 
 
-def _audio_response(usage=None):
-    part = SimpleNamespace(inline_data=SimpleNamespace(data=b"pcm"))
+def _audio_response(usage=None, audio=b"pcm"):
+    part = SimpleNamespace(inline_data=SimpleNamespace(data=audio))
     return SimpleNamespace(candidates=[SimpleNamespace(content=SimpleNamespace(parts=[part]))], usage_metadata=usage)
 
 
@@ -198,6 +199,33 @@ class EditorialTraceTests(unittest.TestCase):
         self.assertIn("invalid_index", audited["_runtime_priority_audit"]["diagnostics"])
         self.assertEqual(8, audited["selected_story_index"])
         self.assertEqual("Kullanıcı notu öncelikli.", audited["selection_rationale"])
+
+    def test_trace_preserves_model_state_and_filter_never_leaks_even_when_it_fails(self):
+        state = {"story_options": [_option("Fiyat", "fiyat", 9), _option("Kullanım", "kullanim", 7),
+                                   _option("Tasarım", "tasarim", 5)],
+                 "selected_story_index": 1, "selection_rationale": "Kullanıcı notu öncelikli."}
+        original = deepcopy(state)
+        trace = editorial_trace(state)
+        self.assertEqual(1, trace["selected_index"])
+        self.assertEqual(original, state)
+        audited = _editorial_oncelik_denetimi(state, lambda *_: None)
+        self.assertEqual(original, {k: v for k, v in audited.items() if k != "_runtime_priority_audit"})
+        self.assertEqual(["Fiyat", "Kullanım", "Tasarım"], [item["isim"] for item in audited["story_options"]])
+        self.assertEqual(1, audited["selected_story_index"])
+        self.assertEqual(7, audited["story_options"][audited["selected_story_index"]]["toplam_oncelik"])
+        audited["_runtime_priority_audit"]["diagnostics"] = ["private-diagnostic"]
+        self.assertNotIn("private-diagnostic", durumu_metne_donustur("EDITORIAL", audited))
+        self.assertIn("selected_story_index", durumu_metne_donustur("EDITORIAL", audited))
+        legacy_with_extra = {"selected_story_index": 1, "_runtime_priority_audit": {
+            "status": "review", "selected_index": 1, "diagnostics": ["private-diagnostic"],
+        }}
+        self.assertNotIn("private-diagnostic", durumu_metne_donustur("EDITORIAL", legacy_with_extra))
+        with patch("core.prompts.editorial_model_state", side_effect=RuntimeError("observer failed")):
+            prompt = durumu_metne_donustur("EDITORIAL", audited)
+        self.assertNotIn("private-diagnostic", prompt)
+        self.assertNotIn("_runtime_priority_audit", prompt)
+        self.assertIn("Kullanıcı notu öncelikli.", prompt)
+        self.assertIn("private-diagnostic", audited["_runtime_priority_audit"]["diagnostics"])
 
     def test_malformed_audit_is_fail_open_and_keeps_exact_model_index(self):
         state = {"story_options": [None, {}, _option("A", "a", "bad"), _option("B", "b", 7)],
@@ -358,7 +386,10 @@ class TelemetryTests(unittest.TestCase):
             self.assertAlmostEqual(0.55, silence["silence_total_seconds"], places=2)
             self.assertAlmostEqual(0.6, silence["speech_seconds"], places=2)
             remember_silence(path, 1.15, [(0.2, 0.5), (0.65, 0.95)], [(0, 0.2), (0.5, 0.65), (0.95, 1.15)])
-            self.assertEqual("wav_silencedetect", wav_silence(path)["source"])
+            cached = wav_silence(path)
+            self.assertEqual("wav_silencedetect", cached["source"])
+            cached["internal"].clear()
+            self.assertEqual(1, len(wav_silence(path)["internal"]))
             bad = Path(directory) / "bad.wav"
             bad.write_bytes(b"not a WAV")
             self.assertIsNone(wav_silence(bad))
@@ -408,6 +439,14 @@ class TelemetryTests(unittest.TestCase):
             self.assertIn("maliyet: unknown", report)
             self.assertIn("WAV sessizlik: ?", report)
 
+    def test_metric_observer_failure_does_not_erase_other_report_fields(self):
+        with patch("core.production_metrics.wav_silence", side_effect=RuntimeError("observer")):
+            metrics = production_metrics({"contract": {"mode": "SOLO_FEMALE"}}, timing={"production_seconds": 5})
+        self.assertEqual("SOLO_FEMALE", metrics["selected_format"])
+        self.assertEqual(5, metrics["timing"]["production_seconds"])
+        self.assertIsNone(metrics["wav_silence"])
+        self.assertEqual("unknown", metrics["cost"]["status"])
+
     def test_usage_is_bounded_and_equal_tokens_do_not_hide_distinct_attempts(self):
         router = SimpleNamespace()
         usage = {"usage_metadata": {"total_token_count": 15}}
@@ -439,6 +478,69 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(3, len(metrics["usage"]["records"]))
         self.assertEqual([router_identity(one), second_id, second_id], [item["router_id"] for item in metrics["usage"]["records"]])
         self.assertEqual([1, 1, 2], [item["router_attempt"] for item in metrics["usage"]["records"]])
+
+    def test_router_cap_recovers_old_tts_attempt_without_deduping_equal_tokens(self):
+        router = SimpleNamespace()
+        usage = {"usage_metadata": {"total_token_count": 15}}
+        for index in range(USAGE_RECORD_LIMIT + 3):
+            record_router_usage(router, index + 1, 1, "KEY_A", "model", "tts", usage)
+        snapshot = router_usage_snapshot(router)
+        self.assertEqual(USAGE_RECORD_LIMIT, len(snapshot["records"]))
+        self.assertEqual(3, snapshot["dropped"])
+        attempts = [{"request_id": index, "router_attempt": 1, "router_id": snapshot["router_id"],
+                     "model": "model", "key_label": "KEY_A", "usage": {"total_token_count": 15}} for index in (1, 4)]
+        metrics = production_metrics({"tts_measurements": [{**empty_tts(), "router_visible_attempts": attempts}]}, usage=snapshot)
+        records = metrics["usage"]["records"]
+        self.assertEqual(USAGE_RECORD_LIMIT + 1, len(records))
+        self.assertEqual(3, metrics["usage"]["dropped"])
+        self.assertEqual([4, 1], [item["request_id"] for item in records if item["request_id"] in (1, 4)])
+        self.assertEqual(1, records[-1]["request_id"])
+        self.assertEqual(1, sum(item["request_id"] == 4 for item in records))
+
+    def test_usage_snapshots_are_detached_from_later_router_writes_and_mutation(self):
+        router = SimpleNamespace()
+        details = [{"modality": "AUDIO", "token_count": 7}]
+        record_router_usage(router, 1, 1, "KEY_A", "model", "tts", {"usage_metadata": {
+            "total_token_count": 15, "prompt_tokens_details": details,
+        }})
+        snapshot = router_usage_snapshot(router)
+        snapshot["records"][0]["usage"]["prompt_tokens_details"][0]["token_count"] = 99
+        fresh = router_usage_snapshot(router)
+        self.assertEqual(7, fresh["records"][0]["usage"]["prompt_tokens_details"][0]["token_count"])
+        record_router_usage(router, 1, 1, "KEY_A", "model", "tts", {"usage_metadata": {"prompt_token_count": 10}})
+        record_router_usage(router, 2, 1, "KEY_A", "model", "tts", {"usage_metadata": {"total_token_count": 20}})
+        self.assertEqual(1, len(fresh["records"]))
+        self.assertNotIn("prompt_token_count", fresh["records"][0]["usage"])
+        latest = router_usage_snapshot(router)
+        self.assertEqual(2, len(latest["records"]))
+        self.assertEqual(10, latest["records"][0]["usage"]["prompt_token_count"])
+        latest["records"][0]["usage"]["prompt_tokens_details"].clear()
+        self.assertEqual(1, len(router_usage_snapshot(router)["records"][0]["usage"]["prompt_tokens_details"]))
+
+    def test_production_snapshots_detach_timing_counters_and_usage(self):
+        timing = {"production_seconds": 5, "stages": [{"name": "one", "seconds": 1}]}
+        counters = {"writer_calls": {"DUO": 3}}
+        usage = {"status": "partial", "records": [{"usage": {"prompt_tokens_details": [{"modality": "TEXT", "token_count": 5}]}}]}
+        script = {"selection": {"metrics": counters}, "tts_measurements": [{**empty_tts(), "usage": {"total_token_count": 8}}]}
+        metrics = production_metrics(script, timing=timing, usage=usage)
+        timing["stages"][0]["seconds"] = 99
+        counters["writer_calls"]["DUO"] = 99
+        usage["records"][0]["usage"]["prompt_tokens_details"][0]["token_count"] = 99
+        script["tts_measurements"][0]["usage"]["total_token_count"] = 99
+        self.assertEqual(1, metrics["timing"]["stages"][0]["seconds"])
+        self.assertEqual(3, metrics["logical_counters"]["writer_calls"]["DUO"])
+        self.assertEqual(5, metrics["usage"]["records"][0]["usage"]["prompt_tokens_details"][0]["token_count"])
+        self.assertEqual(8, metrics["usage"]["records"][1]["usage"]["total_token_count"])
+
+    def test_equal_tokens_are_only_linked_to_the_same_observed_attempt(self):
+        usage = {"total_token_count": 15}
+        attempt = {"request_id": 1, "router_attempt": 1, "router_id": "router", "model": "model", "usage": usage}
+        history = [{**empty_tts(), "usage": usage, "router_visible_attempts": [attempt]}]
+        self.assertEqual(1, len(production_metrics({"tts_measurements": history})["usage"]["records"]))
+        history[0]["usage"] = dict(usage)
+        self.assertEqual(2, len(production_metrics({"tts_measurements": history})["usage"]["records"]))
+        history[0]["router_visible_attempts"].append({**attempt, "router_attempt": 2, "usage": dict(usage)})
+        self.assertEqual(3, len(production_metrics({"tts_measurements": history})["usage"]["records"]))
 
     def test_tts_contexts_are_isolated_across_concurrent_requests(self):
         router = SmartRouter()
@@ -515,6 +617,49 @@ class TelemetryTests(unittest.TestCase):
                                                                 segments=[{"speaker": "female", "text": "Bir."}], single_part=True))
             self.assertEqual(["modern-fail"], calls)
             self.assertTrue(any("real API failure" in item for item in logs))
+            self.assertFalse(any("observer" in item for item in logs))
+
+    def test_wav_bytes_and_real_wav_errors_survive_measurement_failures(self):
+        router = SmartRouter.__new__(SmartRouter)
+        router.istek_profili = lambda *_: _Noop()
+        calls = []
+        pcm = b"\x00\x01\x02\x03"
+
+        def request(models, *_args):
+            calls.append(models[0])
+            if models[0] == "modern-fail":
+                raise RuntimeError("real API failure")
+            return _audio_response(audio=pcm), f"KEY_A+{models[0]}"
+
+        router._make_request = request
+        with tempfile.TemporaryDirectory() as directory:
+            output = str(Path(directory) / "voice.wav")
+            with patch("core.router.tts_api_phase", side_effect=RuntimeError("observer phase")), \
+                 patch("core.router.tts_response", side_effect=RuntimeError("observer response")), \
+                 patch("core.router.tts_wav_phase", side_effect=RuntimeError("observer wav phase")), \
+                 patch("core.router.tts_wav_result", side_effect=RuntimeError("observer wav result")), \
+                 patch("core.router.tts_failure", side_effect=RuntimeError("observer failure")), \
+                 patch("core.router.SES_MODELLERI", ["modern-fail"]), patch("core.router.SES_LEGACY_MODELLERI", ["legacy"]):
+                logs = []
+                self.assertEqual((True, "KEY_A+legacy"), router.ses_uret(
+                    "Bir.", "Autonoe", output, logs.append, segments=[{"speaker": "female", "text": "Bir."}], single_part=True))
+            self.assertEqual(["modern-fail", "legacy"], calls)
+            self.assertFalse(any("observer" in item for item in logs))
+            with wave.open(output, "rb") as wav:
+                self.assertEqual(1, wav.getnchannels())
+                self.assertEqual(2, wav.getsampwidth())
+                self.assertEqual(pcm, wav.readframes(wav.getnframes()))
+            calls.clear()
+            with patch("core.router.tts_wav_phase", side_effect=RuntimeError("observer wav phase")), \
+                 patch("core.router.tts_wav_result", side_effect=RuntimeError("observer wav result")), \
+                 patch("core.router.tts_failure", side_effect=RuntimeError("observer failure")), \
+                 patch("core.router.wav_yaz", side_effect=OSError("real WAV failure")), \
+                 patch("core.router.SES_MODELLERI", ["modern"]), patch("core.router.SES_LEGACY_MODELLERI", ["legacy"]):
+                logs = []
+                self.assertEqual((False, None), router.ses_uret(
+                    "Bir.", "Autonoe", output, logs.append, segments=[{"speaker": "female", "text": "Bir."}], single_part=True))
+            self.assertEqual(["modern"], calls)
+            self.assertTrue(any("real WAV failure" in item for item in logs))
             self.assertFalse(any("observer" in item for item in logs))
 
     def test_router_observer_failures_do_not_replace_api_error_or_success(self):

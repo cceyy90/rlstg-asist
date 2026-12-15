@@ -194,8 +194,8 @@ def durumu_metne_donustur(baslik, deger):
     # GEREKSİZ TEKRAR TEMİZLENDİ: Kullanıcı notunu her state'e eklemek token israfıydı.
     if isinstance(baslik, str) and baslik.upper().startswith("EDITORIAL") and isinstance(deger, dict):
         filtered = diagnostic(editorial_model_state, deger)
-        if isinstance(filtered, dict):
-            deger = filtered
+        # Even if the observer fails, never send runtime diagnostics to a model.
+        deger = filtered if isinstance(filtered, dict) else {k: v for k, v in deger.items() if k != "_runtime_priority_audit"}
     return f"### {baslik}\n{deger}"
 
 def girdi_birlestir(*parcalar): 
