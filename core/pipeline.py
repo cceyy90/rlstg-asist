@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 from core.agentic import (
     _asiri_yukte_atla_mi, _istek_profili, _beklenen_gercek_mod, _coerce_positive_float,
     _critic_kayitli_onay_gecerli_mi, _istege_bagli_router_baglami, _kelime_sayisi, _reels_kelime_ayarlarini_hazirla,
-    _run_timed, _ses_sure_uyumlu_mu,
+    _run_timed, _ses_sure_uyumlu_mu, _stage,
     _object_state_or_empty,
     agentic_icerik_uretimi, kapaklari_yeniden_uret,
 )
@@ -839,6 +839,7 @@ def _caption_model(router, reels_state, fact_state, editorial_state, video_state
 def _caption_calistir(router, reels_state, fact_state, editorial_state, video_state, log, ton=None, qa_geri_bildirimi="", kullanici_notu=""):
     """Sosyal korumalı caption: boş/artifact çıktı kabul edilmez; tek kontrollü
     yeniden üretim + Fact Lock tabanlı güvenli fallback."""
+    _stage(log, "caption", "running", "Caption üretimi")
     for attempt in range(SOCIAL_REGEN_MAX + 1):
         try:
             state, model = _caption_model(router, reels_state, fact_state, editorial_state, video_state, log, ton, qa_geri_bildirimi, kullanici_notu)
@@ -850,6 +851,7 @@ def _caption_calistir(router, reels_state, fact_state, editorial_state, video_st
         if description and not looks_like_artifact(description) and hashtags:
             normalized = dict(state or {})
             normalized.update({"reels_aciklamasi": description, "reels_hashtagleri": hashtags})
+            _stage(log, "caption", "done", "Caption üretildi")
             return normalized, model
         if attempt < SOCIAL_REGEN_MAX:
             reason = "artifact/boş" if looks_like_artifact(description) else "eksik"
@@ -866,6 +868,7 @@ def _caption_calistir(router, reels_state, fact_state, editorial_state, video_st
         },
         log,
     )
+    _stage(log, "caption", "warning", "Yerel fallback")
     return fallback, "local-fallback"
 
 
@@ -891,6 +894,7 @@ def _threads_model(router, video_state, fact_state, editorial_state, log, ton=No
 def _threads_calistir(router, video_state, fact_state, editorial_state, log, ton=None, qa_geri_bildirimi="", kullanici_notu=""):
     """Sosyal korumalı threads: boş/artifact çıktı kabul edilmez; tek kontrollü
     yeniden üretim + Fact Lock tabanlı güvenli fallback."""
+    _stage(log, "threads", "running", "Threads metni üretiliyor")
     for attempt in range(SOCIAL_REGEN_MAX + 1):
         try:
             state, model = _threads_model(router, video_state, fact_state, editorial_state, log, ton, qa_geri_bildirimi, kullanici_notu)
@@ -901,6 +905,7 @@ def _threads_calistir(router, video_state, fact_state, editorial_state, log, ton
         if text_value and not looks_like_artifact(text_value):
             normalized = dict(_threads_state_normalize(state))
             normalized["threads_aciklamasi"] = text_value
+            _stage(log, "threads", "done", "Threads metni üretildi")
             return normalized, model
         if attempt < SOCIAL_REGEN_MAX:
             reason = "artifact/boş" if looks_like_artifact(text_value) else "geçersiz"
@@ -909,6 +914,7 @@ def _threads_calistir(router, video_state, fact_state, editorial_state, log, ton
         fact_state, editorial_state, video_state, with_diagnostics=True,
     )
     log("⚠️ Threads modeli geçerli sosyal metin vermedi; Fact Lock tabanlı güvenli fallback kullanıldı.")
+    _stage(log, "threads", "warning", "Yerel fallback")
     return _threads_state_normalize(
         {
             "threads_aciklamasi": text_value,
@@ -2428,6 +2434,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
     caption_state = _caption_state_normalize(metadata_state, log, preserve_diagnostics=False)
     model_caption = "agentic"
     caption_state, model_caption = _caption_eksikse_tamamla(router, caption_state, model_caption, reels_state, fact_state, editorial_state, video_state, log, ton, kullanici_notu=kullanici_notu)
+    _stage(log, "caption", "warning" if model_caption == "local-fallback" else "done" if (caption_state or {}).get("reels_aciklamasi") else "failed", "Metadata / Caption sonucu")
 
     # Threads (paralel koldan)
     threads_state, model_threads = _threads_future_sonucu(threads_future, router, video_state, fact_state, editorial_state, log, ton, kullanici_notu=kullanici_notu)
@@ -2492,6 +2499,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             "caption": _social_producer_info("caption", model_caption, metadata_state),
             "threads": _social_producer_info("threads", model_threads),
         }
+        _stage(log, "qa", "running", f"QA turu {qa_round + 1}")
         qa_state, _ = _qa_calistir(
             router, video_state, fact_state, editorial_state, reels_state,
             caption_state, threads_state, sure_saniye, log, duo_plan, duo_script,
@@ -2506,6 +2514,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             qa_state["narration_quality_status"] = "fallback_selected"
             qa_state["quality_warning"] = "Normal Critic kalite eşiği geçilmedi; bağımsız kurtarma ile güvenli fallback seçildi."
         if qa_state.get("qa_unavailable"):
+            _stage(log, "qa", "warning", f"QA turu {qa_round + 1} doğrulanamadı")
             qa_state["overall"] = "FAIL"
             reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
             # Önceki QA sadece sosyal varlığı reddetti ve yalnız o varlıklar
@@ -2538,6 +2547,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
         overall, supported_targets, failing_checks = _qa_sonucunu_coz(
             qa_state, reels_state, sure_saniye, log, ses_dosyasi, expected_mode=expected_mode,
         )
+        _stage(log, "qa", "done" if overall == "PASS" else "failed", f"QA turu {qa_round + 1}: {overall}")
         qa_state["regeneration_targets"] = list(supported_targets)
         if "COVER_FAIL" in supported_targets and not _kapak_qa_adayi(reels_state):
             # Uzman/QA aday seçemediyse aynı kapak için Hook/Script/TTS çağırma.
@@ -2858,7 +2868,10 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     _ilerleme(ilerlemeyi_guncelle, 9); log_ekle('🎬 Videoya AI sesi ekleniyor (FFmpeg)...')
     output = gecici_dosya_yolu('output', 'mp4')
     # Dikey kompozisyon bir FİLTRE olarak orijinal kareye uygulanır (ara video yok).
+    _stage(log_ekle, "vertical", "running" if dikey_kompozisyon else "skipped")
     dikey_filtre = dikey_filtresi() if dikey_kompozisyon else None
+    if dikey_kompozisyon:
+        _stage(log_ekle, "vertical", "done" if dikey_filtre else "warning")
     if dikey_filtre:
         log_ekle(f"📐 Dikey kompozisyon ({HEDEF_W}x{HEDEF_H}, blurlu arka plan) orijinal videodan render sırasında uygulanacak.")
     kapak, kapak_klasoru = None, None
@@ -2869,6 +2882,7 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     if KAPAK_AKTIF and kapak_dogrulanmadi:
         log_ekle("⚠️ Kapak başlığı doğrulanmadı; kare çıkarımı ve kapak sekansı atlandı, video kapaksız devam ediyor.")
     if KAPAK_AKTIF and not kapak_dogrulanmadi:
+        _stage(log_ekle, "cover", "running")
         kapak_klasoru = tempfile.mkdtemp(prefix='kapak_')
         try:
             kapak = _run_timed(
@@ -2882,12 +2896,15 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
         # sıkıştırırdı; kapaksız render kompozisyonu bozmaz.
         log_ekle(f"⚠️ Kapak karesi {kapak.get('genislik')}x{kapak.get('yukseklik')}; dikey kompozisyonla uyuşmuyor, kapaksız render edilecek.")
         kapak = None
+    _stage(log_ekle, "cover", ("done" if kapak else "warning") if KAPAK_AKTIF and not kapak_dogrulanmadi else "skipped",
+           "Kapaksız devam" if not kapak else "")
     # Altyazı: nihai WAV'dan ölçülen zamanlarla; hazırlanamazsa (libass yok, zamanlama
     # güvenilmez, hata) altyazısız devam edilir. Geçici .ass klasörü render hatasında
     # veya beklenmeyen istisnada da olsa finally ile temizlenir.
     altyazi, altyazi_klasoru = None, None
     try:
         if ALTYAZI_AKTIF:
+            _stage(log_ekle, "subtitles", "running")
             altyazi_klasoru = tempfile.mkdtemp(prefix='altyazi_')
             try:
                 if dikey_filtre:
@@ -2906,33 +2923,50 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
             except Exception as exc:
                 log_ekle(f"⚠️ Altyazı hazırlanamadı; altyazısız devam ediliyor: {type(exc).__name__}: {str(exc)[:160]}")
         altyazi_filtre = altyazi_filtresi(altyazi) if altyazi else None
+        _stage(log_ekle, "subtitles", ("done" if altyazi_filtre else "warning") if ALTYAZI_AKTIF else "skipped",
+               "Altyazısız devam" if not altyazi_filtre else "")
+        _stage(log_ekle, "render", "running")
+        fallback_attempted = False
         render_ok = ses_basarili and _run_timed(
             log_ekle, "FFmpeg video + TTS render" + (" (kapaklı)" if kapak else "") + (" (altyazılı)" if altyazi_filtre else ""),
             lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, kapak=kapak, dikey_filtre=dikey_filtre, altyazi_filtre=altyazi_filtre),
         )
+        _stage(log_ekle, "render", "done" if render_ok else "failed")
         if not render_ok and altyazi_filtre:
+            _stage(log_ekle, "subtitles", "warning", "Yedek render altyazısız")
+            fallback_attempted = True
+            _stage(log_ekle, "fallback", "running", "Altyazısız")
             log_ekle("⚠️ Altyazılı render başarısız; altyazısız render deneniyor.")
             altyazi_filtre = None
             render_ok = _run_timed(
                 log_ekle, "FFmpeg video + TTS render (altyazısız yedek)",
                 lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, kapak=kapak, dikey_filtre=dikey_filtre),
             )
+            _stage(log_ekle, "fallback", "done" if render_ok else "failed", "Altyazısız")
         if not render_ok and kapak:
+            _stage(log_ekle, "cover", "warning", "Yedek render kapaksız")
+            fallback_attempted = True
+            _stage(log_ekle, "fallback", "running", "Kapaksız")
             log_ekle("⚠️ Kapaklı render başarısız; kapaksız render deneniyor.")
             kapak = None
             render_ok = _run_timed(
                 log_ekle, "FFmpeg video + TTS render (kapaksız yedek)",
                 lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, dikey_filtre=dikey_filtre),
             )
+            _stage(log_ekle, "fallback", "done" if render_ok else "failed", "Kapaksız")
     finally:
         if altyazi_klasoru:
             shutil.rmtree(altyazi_klasoru, ignore_errors=True)
     if kapak_klasoru:
         shutil.rmtree(kapak_klasoru, ignore_errors=True)
     final = output if render_ok and os.path.exists(output) else ''
+    if render_ok and not final:
+        _stage(log_ekle, "fallback" if fallback_attempted else "render", "failed", "Çıktı dosyası bulunamadı")
+    _stage(log_ekle, "media", "running" if final else "skipped")
     input_media = medya_raporu(temp_input_video, 'INPUT FINAL', log_ekle) if os.path.exists(temp_input_video) else {}
     output_media = medya_raporu(final, 'OUTPUT FINAL', log_ekle) if final else {}
     if final:
+        _stage(log_ekle, "media", "done" if output_media else "warning", "" if output_media else "Medya bilgisi okunamadı")
         log_ekle('🏁 Pipeline tamamlandı.')
     else:
         log_ekle('❌ Pipeline tamamlanamadı: FFmpeg final video üretemedi.')

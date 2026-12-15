@@ -391,6 +391,9 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
             request = match.group(1)
             attempts[request] = attempts.get(request, 0) + 1
         original_log(message)
+    stage_callback = getattr(original_log, "stage", None)
+    if callable(stage_callback):
+        tracked_log.stage = stage_callback
     log = tracked_log
     metrics["sdk_internal_retries"] = None
     candidates = []
@@ -474,9 +477,12 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                     if attempt:
                         metrics["critic_retries"] += 1
                     try:
+                        a._stage(log, "critic", "running", f"Aday {c['id']}")
                         critic = _critic(router, c, video, fact, hook, log)
+                        a._stage(log, "critic", "done", f"Aday {c['id']} değerlendirildi")
                         break
                     except Exception as exc:
+                        a._stage(log, "critic", "failed", f"Aday {c['id']} doğrulanamadı")
                         c.update(rejection_reason="critic_unverified", error_type=type(exc).__name__)
                 if critic is None:
                     continue

@@ -54,6 +54,13 @@ from core.otv_kilidi import (
 )
 
 
+def _stage(log, name, status, detail=""):
+    """Optional best-effort UI observation, never part of production decisions."""
+    callback = diagnostic(getattr, log, "stage", None)
+    if callable(callback):
+        diagnostic(callback, name, status, detail)
+
+
 def _metni_kilide_cek(metin, fact_state):
     kilit = (fact_state or {}).get("vergi_kilidi") if isinstance(fact_state, dict) else None
     if not isinstance(kilit, dict):
@@ -149,15 +156,23 @@ def _safe_result_summary(value):
 
 def _run_timed(log, label, callback):
     """Actions loguna başlangıç/bitiş/hata süresi yazan ortak ölçüm katmanı."""
+    observed = ("writer" if "Script Writer Ajan" in label else
+                "critic" if "Critic Ajan" in label else None)
+    if observed:
+        _stage(log, observed, "running", "Model çağrısı")
     started = time.perf_counter()
     log(f"⏱️ START | {label}")
     try:
         result = callback()
     except Exception as exc:
+        if observed:
+            _stage(log, observed, "failed", "Model çağrısı başarısız")
         elapsed = time.perf_counter() - started
         log(f"⏱️ FAIL  | {label} | {elapsed:.2f}s ({elapsed/60:.2f} dk) | {type(exc).__name__}: {str(exc)[:180]}")
         raise
     elapsed = time.perf_counter() - started
+    if observed:
+        _stage(log, observed, "done", "Çağrı tamamlandı; kalite kararı ayrı")
     log(f"⏱️ END   | {label} | {elapsed:.2f}s ({elapsed/60:.2f} dk) | {_safe_result_summary(result)}")
     return result
 
@@ -1613,6 +1628,7 @@ def _metadata_arka_planda_baslat(
     production_notes="", editorial_state=None,
 ):
     def _calistir():
+        _stage(log, "caption", "running", "Metadata üretimi")
         return _istege_bagli_ajan(
             log, "🏷️ Metadata Generator Ajan",
             lambda: _metadata_gen_calistir(
@@ -1807,12 +1823,15 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
         from core.candidate_selection import select_candidates, select_remaining
         solo_mode = "SOLO_MALE" if str(legacy_voice).strip().lower() == "charon" else "SOLO_FEMALE"
         onceki_secim = baglam.get("candidate_selection")
+        _stage(log, "candidates", "running", "Aday üretimi ve seçimi")
         if qa_geri_bildirimi and isinstance(onceki_secim, dict):
             secim = select_remaining(router, onceki_secim, video_state, fact_state, log, qa_geri_bildirimi)
         else:
             secim = select_candidates(router, video_state, fact_state, editorial_state,
                                        hook_state, detective_state, sure_saniye, solo_mode, log,
                                        production_notes=kullanici_notu, qa_feedback=qa_geri_bildirimi)
+        _stage(log, "candidates", "done" if secim.get("status") == "approved" else
+               "warning" if secim.get("status") == "fallback_selected" else "failed", str(secim.get("status") or "Bilinmiyor"))
         baglam["candidate_selection"] = secim
         kazanan = secim.get("selected")
         if secim["status"] not in {"approved", "fallback_selected"}:
@@ -2622,8 +2641,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             measurement = {"status": "unknown", "agentic_invocation": len(tts_history) + 1, "format": mod}
         tts_history.append(measurement)
         duo_script["tts_measurements"] = list(tts_history)
+        _stage(log, "tts", "running")
         with diagnostic_context(tts_invocation, measurement):
             ok, info, mod_tts = _duo_ses_veya_legacy_uret(router, duo_script, full_text, legacy_voice, log, ses_dosyasi)
+        _stage(log, "tts", "done" if ok else "failed")
         diagnostic(tts_result, measurement, ok, info)
         if isinstance(duo_script.get("production_metrics"), dict):
             # TTS denemesi sayacı çağrıdan SONRA yazılır: rapor gerçek deneme
@@ -2649,7 +2670,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 continue
             return reels_state, "hata", duo_plan, duo_script, False, None, "LEGACY", "", {}
 
+        _stage(log, "wav", "running")
         uyumlu, ses_suresi, oran = _ses_sure_uyumlu_mu(ses_dosyasi, sure_saniye)
+        _stage(log, "wav", "done" if ses_suresi and ses_suresi > 0 else "warning",
+               f"{ses_suresi:.2f} sn" if ses_suresi and ses_suresi > 0 else "Süre ölçülemedi")
         diagnostic(wav_duration, measurement, ses_suresi)
         diagnostic(measurement.update, wav_validation="measured" if ses_suresi and ses_suresi > 0 else "unavailable")
         if not ses_suresi or ses_suresi <= 0:

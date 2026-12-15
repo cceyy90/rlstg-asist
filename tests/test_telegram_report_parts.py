@@ -1,0 +1,89 @@
+import os
+from unittest.mock import patch
+
+import pytest
+
+os.environ.setdefault("GEMINI_API_KEY", "test-only-not-a-real-key")
+
+from telegram import telegram_pipeline_worker as worker
+
+
+def test_final_report_parts_are_numbered_lossless_and_within_limit():
+    text = ("Türkçe 😀 içerik\n" * 1200) + "son satır"
+    sent = []
+    with patch.object(worker, "edit_message", side_effect=lambda _, part: sent.append(part)), \
+         patch.object(worker, "send_message", side_effect=lambda part: sent.append(part)):
+        worker._send_final_report(42, text)
+    assert len(sent) > 3
+    assert all(len(part.encode("utf-16-le")) // 2 <= 4096 for part in sent)
+    bodies = []
+    for index, part in enumerate(sent, 1):
+        header, body = part.split("\n", 1)
+        assert header == f"{index}/{len(sent)}"
+        bodies.append(body)
+    assert "".join(bodies) == text
+
+
+def test_report_send_failure_is_propagated():
+    with patch.object(worker, "edit_message"), \
+         patch.object(worker, "send_message", side_effect=RuntimeError("send failed")):
+        with pytest.raises(RuntimeError, match="send failed"):
+            worker._send_final_report(42, "a" * 10000)
+
+
+def test_report_does_not_discard_warnings():
+    warnings = [f"uyarı {i}" for i in range(20)]
+    assert all(item in worker._final_report({}, warnings, [], {}, "dengeli") for item in warnings)
+    assert all(item in worker._text_final_report({}, warnings, [], {}, "dengeli", {}) for item in warnings)
+
+
+def test_oversized_message_is_rejected_instead_of_truncated():
+    with patch.object(worker.requests, "post") as post:
+        with pytest.raises(ValueError):
+            worker.send_message("😀" * 2049)
+        post.assert_not_called()
+
+
+@pytest.mark.parametrize("asset", ["caption", "threads"])
+@pytest.mark.parametrize("flags,expected", [
+    ({"truncated": False, "incomplete": False}, "Kısaltma yok"),
+    ({"truncated": True, "incomplete": False}, "Cümle sınırında kısaltıldı"),
+    ({"truncated": True, "incomplete": True}, "Metin tamamlanmadan kesildi"),
+])
+def test_social_truncation_reports_real_diagnostics(asset, flags, expected):
+    result = {"social_output_diagnostics": {asset: flags}}
+    assert expected in "\n".join(worker._social_provenance_lines(result))
+
+
+def test_missing_social_diagnostics_are_not_claimed_intact():
+    assert "Kısaltma yok" not in "\n".join(worker._social_provenance_lines({
+        "social_output_diagnostics": {"threads": {}}
+    }))
+
+
+def test_text_report_build_error_does_not_abort_completed_pipeline():
+    class Log:
+        def __call__(self, _message):
+            pass
+
+        def close_stage(self):
+            pass
+
+        def flush_progress(self):
+            pass
+
+        def finish_timing(self, _status):
+            pass
+
+    documents = []
+    log = Log()
+    result = {"qa_pass": True, "qa_result": {"overall": "PASS"}}
+    with patch.object(worker, "send_message", return_value={"result": {"message_id": 1}}), \
+         patch.object(worker, "SmartRouter", return_value=object()), \
+         patch.object(worker, "_setup_env", return_value=({}, [], [], "dengeli", "tone", log, lambda *args: None)), \
+         patch.object(worker, "metin_pipeline_calistir", return_value=result), \
+         patch.object(worker, "_text_final_report", side_effect=ValueError("report error")), \
+         patch.object(worker, "_write_pipeline_result", side_effect=lambda doc, *_: documents.append(doc)):
+        worker.process_text("Örnek")
+    assert documents[0]["qa_pass"] is True
+    assert documents[0]["telegram_delivery_status"]["final_report"] == "failed"
