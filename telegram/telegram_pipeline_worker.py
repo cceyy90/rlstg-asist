@@ -19,6 +19,7 @@ from core.pipeline import CAPTION_AZAM_KARAKTER, MAX_QA_REGEN, SOCIAL_QA_EXTRA_R
 from core.router import INLINE_VIDEO_MAKS_MB, SmartRouter
 from core.media import video_suresini_al, dosya_boyutu_mb, telegram_limitine_sigdir
 from core.prompts import kullanici_notu_temizle
+from core.production_metrics import editorial_trace, production_metrics, usage_snapshot
 from core.dikey import analiz_kopyasi_olustur
 from core.social_fallbacks import looks_like_artifact, text as _text
 
@@ -100,22 +101,45 @@ def _timed_action(log, label, callback):
     return result
 
 
+def _worker_timing(log):
+    getter = getattr(log, "timing_snapshot", None)
+    return getter() if callable(getter) else None
+
+
+def _mark_production_end(log):
+    marker = getattr(log, "mark_production_end", None)
+    if callable(marker):
+        marker()
+
+
 def _pipeline_result_document(source, tone_key, result=None, warnings=None, errors=None,
                               run_status="success", video_note="", caption=None,
                               caption_telegram=None, threads=None,
-                              telegram_delivery_status=None, telegram_update_id=None):
+                              telegram_delivery_status=None, telegram_update_id=None, timing=None, router=None):
     """Success and failure runs share one downloadable diagnostics format."""
     result = result if isinstance(result, dict) else {}
     editorial = result.get("editorial_brief") if isinstance(result.get("editorial_brief"), dict) else {}
     pipeline_state = result.get("pipeline_state") if isinstance(result.get("pipeline_state"), dict) else {}
     reels_state = pipeline_state.get("reels_state") if isinstance(pipeline_state.get("reels_state"), dict) else {}
     qa_result = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
+    if isinstance(pipeline_state.get("editorial_state"), dict):
+        editorial = {**pipeline_state["editorial_state"], **editorial}
+    trace = editorial_trace(editorial) if editorial else None
+    priority = dict(editorial.get("_runtime_priority_audit")) if isinstance(editorial.get("_runtime_priority_audit"), dict) else {}
+    if trace:
+        for key, value in trace.items():
+            priority.setdefault(key, value)
     document = {
         "source": source,
         "content_tone": tone_key,
         "run_status": run_status,
-        "selected_story_category": editorial.get("selected_story_category"),
-        "priority_audit": editorial.get("_runtime_priority_audit"),
+        "selected_story_category": editorial.get("selected_story_category") or (trace["selected_category"] if trace else None),
+        "selected_story_index": None, "selected_index": None, "selected_story_name": None, "selected_story_score": None,
+        "selected_candidate_name": None, "selected_candidate_category": None, "selected_candidate_score": None,
+        "selection_rationale": None, "highest_score": None, "selection_gap": None, "audit_status": None,
+        "priority_audit": priority or None,
+        "editorial_selection": trace,
+        "editorial_diagnostics": trace["diagnostics"] if trace else [],
         "turkiye_ilgi_kancasi": reels_state.get("turkiye_ilgi_kancasi"),
         "qa": qa_result,
         "qa_pass": result.get("qa_pass"),
@@ -128,18 +152,56 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
     duo_script = result.get("duo_script") if isinstance(result.get("duo_script"), dict) else {}
     if not duo_script and isinstance(pipeline_state.get("duo_script"), dict):
         duo_script = pipeline_state["duo_script"]
+    if trace:
+        document.update({
+            "selected_story_index": trace["selected_index"], "selected_index": trace["selected_index"],
+            "selected_story_name": trace["selected_name"], "selected_story_score": trace["selected_score"],
+            "selected_candidate_name": trace["selected_name"], "selected_candidate_category": trace["selected_category"],
+            "selected_candidate_score": trace["selected_score"], "selection_rationale": trace["selection_rationale"],
+            "highest_score": trace["highest_score"], "selection_gap": trace["score_gap"], "audit_status": trace["status"],
+        })
+    existing_metrics = result.get("production_metrics") if isinstance(result.get("production_metrics"), dict) else None
+    required_metrics = {"timing", "selected_format", "segment_count", "tts", "wav_silence", "usage", "cost"}
+    if existing_metrics is not None and required_metrics.issubset(existing_metrics):
+        metrics = dict(existing_metrics)
+        if isinstance(timing, dict):
+            existing_timing = metrics.get("timing") if isinstance(metrics.get("timing"), dict) else {}
+            metrics["timing"] = {**existing_timing, **timing}
+        existing_usage = metrics.get("usage") if isinstance(metrics.get("usage"), dict) else {}
+        if router is not None and not existing_usage.get("records"):
+            router_metrics = usage_snapshot(router)
+            if isinstance(router_metrics, dict) and router_metrics.get("records"):
+                metrics["usage"] = router_metrics
+    else:
+        plan = result.get("duo_plan") if isinstance(result.get("duo_plan"), dict) else pipeline_state.get("duo_plan")
+        metrics = production_metrics(
+            duo_script, plan, result.get("ses_modu") or pipeline_state.get("ses_modu"),
+            result.get("ses_dosyasi") or pipeline_state.get("ses_dosyasi_son"), timing,
+            usage_snapshot(router), result.get("kullanilan_ses_modeli"), result.get("ses_basarili"),
+        )
+        if existing_metrics:
+            for key, value in existing_metrics.items():
+                if isinstance(value, dict) and isinstance(metrics.get(key), dict):
+                    metrics[key] = {**metrics[key], **value}
+                else:
+                    metrics[key] = value
+    document["production_metrics"] = metrics
     selection = duo_script.get("selection")
     if isinstance(selection, dict):
         document["candidate_selection"] = {
             **{k: v for k, v in selection.items() if k != "candidates"},
+            "counter_scope": "logical agent invocations; not network/API call counts or SDK-internal retries",
             "candidates": [
                 {k: v for k, v in candidate.items() if k != "script"}
                 for candidate in (selection.get("candidates") or []) if isinstance(candidate, dict)
             ],
         }
-    duo_mode = str((duo_script.get("contract") or {}).get("mode") or (result.get("duo_plan") or {}).get("mode") or "").upper() == "DUO"
+    contract = duo_script.get("contract") if isinstance(duo_script.get("contract"), dict) else {}
+    plan = result.get("duo_plan") if isinstance(result.get("duo_plan"), dict) else {}
+    duo_mode = str(contract.get("mode") or plan.get("mode") or "").upper() == "DUO"
     if duo_mode and (duo_script.get("candidate_diagnostics") or duo_script.get("critic") or duo_script.get("quality_failure")):
         document["duo_quality_diagnostics"] = {
+            "counter_scope": "logical agent invocations; not network/API call counts or SDK-internal retries",
             "candidates": duo_script.get("candidate_diagnostics", []),
             "candidate_summary": _duo_aday_ozeti(result),
             "final_critic": duo_script.get("critic", {}),
@@ -653,6 +715,67 @@ def _duo_quality_lines(result):
     return lines
 
 
+def _production_metric_lines(result, timing=None):
+    result = result if isinstance(result, dict) else {}
+    metrics = result.get("production_metrics") if isinstance(result.get("production_metrics"), dict) else {}
+    if not metrics and timing is None:
+        return []
+    if not metrics:
+        metrics = production_metrics(timing=timing)
+    measured_timing = metrics.get("timing") if isinstance(metrics.get("timing"), dict) else {}
+    if isinstance(timing, dict):
+        measured_timing = {**measured_timing, **timing}
+    tts = metrics.get("tts") if isinstance(metrics.get("tts"), dict) else {}
+    fallback = tts.get("fallback") if isinstance(tts.get("fallback"), dict) else {}
+    silence = metrics.get("wav_silence") if isinstance(metrics.get("wav_silence"), dict) else {}
+    usage = metrics.get("usage") if isinstance(metrics.get("usage"), dict) else {}
+    cost = metrics.get("cost") if isinstance(metrics.get("cost"), dict) else {}
+
+    def seconds(value):
+        return f"{value:.2f}s" if isinstance(value, (int, float)) and not isinstance(value, bool) else "?"
+
+    def shown(value):
+        return str(value) if value is not None and value != "" else "?"
+
+    production = measured_timing.get("production_seconds")
+    if production is None:
+        production = measured_timing.get("pipeline_seconds")
+    lines = [
+        f"⏱️ Üretim: {seconds(production)} | duvar: {seconds(measured_timing.get('wall_time_seconds'))} | "
+        f"format: {shown(metrics.get('selected_format'))} | segment: {shown(metrics.get('segment_count'))} | TTS Part: {shown(tts.get('tts_part_count'))}",
+        f"🎙️ TTS: {shown(tts.get('status'))} | model: {shown(tts.get('model'))} | fallback: {shown(fallback.get('status'))} | "
+        f"API: {seconds(tts.get('api_seconds'))} | WAV hazırlık: {seconds(tts.get('wav_preparation_seconds'))} | WAV: {seconds(tts.get('wav_duration_seconds'))}",
+    ]
+    if silence:
+        lines.append(f"🔇 WAV sessizlik: {shown(silence.get('internal_count'))} iç | {seconds(silence.get('internal_total_seconds'))} | token: {shown(usage.get('status'))} | maliyet: {shown(cost.get('status'))}")
+    else:
+        lines.append(f"🔇 WAV sessizlik: ? | token: {shown(usage.get('status'))} | maliyet: {shown(cost.get('status'))}")
+    return lines
+
+
+def _editorial_trace_lines(result):
+    result = result if isinstance(result, dict) else {}
+    editorial = result.get("editorial_brief") if isinstance(result.get("editorial_brief"), dict) else {}
+    if isinstance(result.get("pipeline_state"), dict) and isinstance(result["pipeline_state"].get("editorial_state"), dict):
+        editorial = {**result["pipeline_state"]["editorial_state"], **editorial}
+    if not isinstance(editorial, dict) or not editorial:
+        return []
+    trace = editorial_trace(editorial)
+    index = trace["selected_index"] if trace["selected_index"] is not None else "?"
+    score = trace["selected_score"] if trace["selected_score"] is not None else "?"
+    highest = trace["highest_score"] if trace["highest_score"] is not None else "?"
+    gap = trace["score_gap"] if trace["score_gap"] is not None else "?"
+    lines = [
+        f"🧭 Editorial seçim: index={index} | {trace['selected_name'] or 'Bilinmiyor'} "
+        f"({trace['selected_category'] or 'Bilinmiyor'}) | puan={score} | en yüksek={highest} | fark={gap} | {trace['status']}",
+        f"🧭 Seçim gerekçesi: {_scrub(trace['selection_rationale'] or 'Bilinmiyor')[:180]}",
+        "ℹ️ Tekrar riski: model tahmini; yayın geçmişi verilmedi.",
+    ]
+    if trace["diagnostics"]:
+        lines.append("ℹ️ Editorial tanı: " + ", ".join(trace["diagnostics"]))
+    return lines
+
+
 def _candidate_selection_lines(result):
     script = (result or {}).get("duo_script") or {}
     if not isinstance(script, dict):
@@ -680,7 +803,7 @@ def _candidate_selection_lines(result):
     return lines
 
 
-def _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=""):
+def _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu="", timing=None):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
     lines = ["📊 PIPELINE RAPORU", ""]
@@ -737,6 +860,12 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     duo_lines = _duo_quality_lines(result)
     if duo_lines:
         lines += ["", *duo_lines]
+    editorial_lines = _editorial_trace_lines(result)
+    if editorial_lines:
+        lines += ["", *editorial_lines]
+    metric_lines = _production_metric_lines(result, timing)
+    if metric_lines:
+        lines += ["", *metric_lines]
     if warnings:
         lines += ["", "⚠️ UYARILAR"] + [f"• {x}" for x in warnings[:8]]
     if errors:
@@ -792,7 +921,7 @@ def _text_voiceover_message(result):
     return f"🎙️ SESLENDİRME METNİ\nMod: {mode} | Ses: {voice}\n\n{text}"
 
 
-def _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status):
+def _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=None):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
     lines = ["📊 TEXT-ONLY PIPELINE RAPORU", ""]
@@ -834,6 +963,12 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
     duo_lines = _duo_quality_lines(result)
     if duo_lines:
         lines += ["", *duo_lines]
+    editorial_lines = _editorial_trace_lines(result)
+    if editorial_lines:
+        lines += ["", *editorial_lines]
+    metric_lines = _production_metric_lines(result, timing)
+    if metric_lines:
+        lines += ["", *metric_lines]
     if warnings:
         lines += ["", "⚠️ UYARILAR"] + [f"• {item}" for item in warnings[:6]]
     if errors:
@@ -934,6 +1069,7 @@ def _setup_env(steps, loading_id):
     process_started = time.perf_counter()
     active_stage = {"index": None, "started": None}
     stage_durations = {}
+    production_end = {"value": None}
     editor = _LoadingEditor(
         loading_id,
         on_error=lambda exc: log(f"⚠️ Loading mesajı güncellenemedi: {type(exc).__name__}: {str(exc)[:160]}"),
@@ -955,12 +1091,12 @@ def _setup_env(steps, loading_id):
         if capture_diagnostics and (text.startswith("📐 ") or text.startswith("🎚️ ")):
             warnings.append(text)
 
-    def _close_active_stage():
+    def _close_active_stage(end=None):
         idx = active_stage["index"]
         started = active_stage["started"]
         if idx is None or started is None:
             return
-        elapsed = time.perf_counter() - started
+        elapsed = (end if end is not None else time.perf_counter()) - started
         stage_durations[idx] = stage_durations.get(idx, 0.0) + elapsed
         log(f"📊 STAGE END   | {idx+1}/{len(steps)} {steps[idx]} | {elapsed:.2f}s ({elapsed/60:.2f} dk)")
         active_stage["index"] = None
@@ -980,7 +1116,28 @@ def _setup_env(steps, loading_id):
         current = steps[idx] if idx is not None else str(msg)
         editor.submit(_loading_text(done, current, len(warnings), len(errors), steps=steps))
 
+    def mark_production_end():
+        if production_end["value"] is None:
+            end = time.perf_counter()
+            production_end["value"] = end
+            _close_active_stage(end)
+
+    def timing_snapshot():
+        now = time.perf_counter()
+        stages = dict(stage_durations)
+        if active_stage["index"] is not None and active_stage["started"] is not None:
+            idx = active_stage["index"]
+            stages[idx] = stages.get(idx, 0.0) + now - active_stage["started"]
+        return {
+            "production_seconds": round((production_end["value"] if production_end["value"] is not None else now) - process_started, 6),
+            "wall_time_seconds": round(now - process_started, 6),
+            "stages": [{"index": idx + 1, "name": steps[idx], "seconds": round(seconds, 6)} for idx, seconds in sorted(stages.items())],
+            "production_scope": "worker setup to pipeline return; excludes Telegram delivery",
+            "wall_scope": "worker setup to result document; may include Telegram delivery",
+        }
+
     def finish_timing(status="SUCCESS"):
+        mark_production_end()
         _close_active_stage()
         editor.flush()
         total_elapsed = time.perf_counter() - process_started
@@ -996,6 +1153,8 @@ def _setup_env(steps, loading_id):
     log.finish_timing = finish_timing
     log.close_stage = _close_active_stage
     log.flush_progress = editor.flush
+    log.mark_production_end = mark_production_end
+    log.timing_snapshot = timing_snapshot
     return step_status, warnings, errors, tone_key, selected_tone, log, progress
 
 
@@ -1176,21 +1335,24 @@ def process(path):
     except Exception as exc:
         errors.append(str(exc))
         log(f"❌ Pipeline exception: {type(exc).__name__}: {str(exc)[:300]}")
+        _mark_production_end(log)
         _write_pipeline_result(
             _pipeline_result_document(
                 orijinal.name, tone_key, warnings=warnings, errors=errors,
                 run_status="pipeline_error", video_note=user_video_note,
+                timing=_worker_timing(log), router=router,
             ),
             log,
         )
         log.finish_timing("FAIL")
         try:
-            edit_message(loading_id, _final_report(step_status, warnings, errors, {"secilen_ses_ingilizce": "Autonoe"}, tone_key, kullanici_notu=user_video_note))
+            edit_message(loading_id, _final_report(step_status, warnings, errors, {"secilen_ses_ingilizce": "Autonoe"}, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)))
         except Exception:
             pass
         raise
 
     # Pipeline çekirdek aşamalarını sosyal gönderim süresinden ayrı ölç.
+    _mark_production_end(log)
     log.close_stage()
     log.flush_progress()
     final = result.get("final_video")
@@ -1201,11 +1363,12 @@ def process(path):
             _pipeline_result_document(
                 orijinal.name, tone_key, result=result, warnings=warnings, errors=errors,
                 run_status="no_final_video", video_note=user_video_note,
+                timing=_worker_timing(log), router=router,
             ),
             log,
         )
         log.finish_timing("FAIL_NO_VIDEO")
-        edit_message(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note))
+        edit_message(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)))
         raise RuntimeError("Pipeline tamamlandı ancak final video üretilemedi.")
 
     # --- Telegram limiti için otomatik sıkıştırma (413'ün çözümü) ---
@@ -1238,7 +1401,7 @@ def process(path):
     for i in range(len(PIPELINE_STEPS)):
         step_status.setdefault(i, "🟢")
     try:
-        _timed_action(log, "Telegram final rapor mesajı", lambda: edit_message(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note)))
+        _timed_action(log, "Telegram final rapor mesajı", lambda: edit_message(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log))))
         # Yalnızca kapaklı video (açıklamasız); açıklama ve Threads ayrı mesajlar.
         _timed_action(log, "Telegram final video upload", lambda: _send_video_with_fallback(final, "", log, warnings))
         if caption_mesaji and not _social_quarantined(result, "caption"):
@@ -1252,6 +1415,7 @@ def process(path):
                 orijinal.name, tone_key, result=result, warnings=warnings, errors=errors,
                 run_status="telegram_delivery_error", video_note=user_video_note,
                 caption=caption, caption_telegram=caption_mesaji, threads=threads,
+                timing=_worker_timing(log), router=router,
             ),
             log,
         )
@@ -1262,6 +1426,7 @@ def process(path):
             orijinal.name, tone_key, result=result, warnings=warnings, errors=errors,
             run_status="success", video_note=user_video_note,
             caption=caption, caption_telegram=caption_mesaji, threads=threads,
+            timing=_worker_timing(log), router=router,
         ),
         log,
     )
@@ -1281,10 +1446,11 @@ def process_text(text):
     except Exception as exc:
         errors.append(str(exc))
         log(f"❌ Text pipeline exception: {type(exc).__name__}: {str(exc)[:300]}")
+        _mark_production_end(log)
         _write_pipeline_result(
             _pipeline_result_document(
                 "text", tone_key, warnings=warnings, errors=errors,
-                run_status="pipeline_error",
+                run_status="pipeline_error", timing=_worker_timing(log), router=router,
             ),
             log,
         )
@@ -1292,12 +1458,13 @@ def process_text(text):
         try:
             edit_message(
                 loading_id,
-                _text_final_report(step_status, warnings, errors, {"secilen_ses_ingilizce": "Autonoe"}, tone_key, {}),
+                _text_final_report(step_status, warnings, errors, {"secilen_ses_ingilizce": "Autonoe"}, tone_key, {}, timing=_worker_timing(log)),
             )
         except Exception:
             pass
         raise
 
+    _mark_production_end(log)
     log.close_stage()
     log.flush_progress()
     caption, hashtags, threads = _ensure_social_outputs(result, warnings)
@@ -1376,7 +1543,7 @@ def process_text(text):
 
     errors.extend(delivery_errors)
     delivery_status["final_report"] = "pending"
-    final_report = _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status)
+    final_report = _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=_worker_timing(log))
     try:
         _timed_action(log, "Telegram text-only final raporu", lambda: edit_message(loading_id, final_report))
         delivery_status["final_report"] = "delivered"
@@ -1392,7 +1559,7 @@ def process_text(text):
         _pipeline_result_document(
             "text", tone_key, result=result, warnings=warnings, errors=errors,
             run_status=run_status, caption=caption, threads=threads,
-            telegram_delivery_status=delivery_status,
+            telegram_delivery_status=delivery_status, timing=_worker_timing(log), router=router,
         ),
         log,
     )

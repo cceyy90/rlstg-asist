@@ -25,6 +25,10 @@ from core.config import (
     model_arama_destekliyor_mu,
 )
 from core.media import sesi_hizlandir, temp_dosya_temizle, wav_yaz, gecici_dosya_yolu
+from core.production_metrics import (
+    record_router_usage, router_usage_snapshot, tts_api_phase, tts_failure, tts_response,
+    tts_router_attempt, tts_router_result, tts_router_usage, tts_wav_phase, tts_wav_result,
+)
 from core.schema_validation import validate_structured_output
 from core.tts_delivery import segment_konusma, teslimatlari_birlestir, transkripti_ayikla
 
@@ -182,6 +186,8 @@ class SmartRouter:
         # ajanlar bu pencere içinde hiç denenmeden güvenli varsayılana düşer.
         self._last_full_overload_at = None
         self._request_counter_lock = threading.Lock()
+        self._usage_lock = threading.Lock()
+        self._usage_records = []
         for mail, api_key in self._ordered_api_items():
             if api_key and api_key.strip():
                 self.clients[mail] = genai.Client(
@@ -198,6 +204,9 @@ class SmartRouter:
                         ),
                     ),
                 )
+
+    def usage_snapshot(self):
+        return router_usage_snapshot(self)
 
     # --- İş parçacığına özel bağlam -------------------------------------
     # Threads / Metadata / anlatım modu kolları ana akışla EŞZAMANLI çalışır.
@@ -436,6 +445,7 @@ class SmartRouter:
         )
 
         max_rounds = 1 if getattr(self, "_overload_retry_off", 0) else OVERLOAD_RETRY_ROUNDS + 1
+        attempt_no = 0
         for round_no in range(1, max_rounds + 1):
             # Bu turda en az bir GEÇİCİ hata (503 / dakikalık kota / timeout /
             # boş yanıt) görüldüyse bekleyip tekrar denemeye değer. Tüm hatalar
@@ -472,6 +482,8 @@ class SmartRouter:
                         continue
 
                     attempt_started = time.perf_counter()
+                    attempt_no += 1
+                    tts_router_attempt(request_id, attempt_no, mail, model_adi, round_no)
                     log_ekle(f"↳ API #{request_id} deneme START | {mail}+{model_adi}")
                     try:
                         # Files API yolunda `contents` callable'dır: yüklenen dosya
@@ -486,6 +498,7 @@ class SmartRouter:
                     except Exception as e:
                         son_hata = e
                         attempt_elapsed = time.perf_counter() - attempt_started
+                        tts_router_result(request_id, attempt_no, attempt_elapsed, e)
                         scope, cooldown = self._parse_hata(e)
 
                         if scope in ("quota", "quota_day"):
@@ -532,6 +545,9 @@ class SmartRouter:
                         continue
 
                     attempt_elapsed = time.perf_counter() - attempt_started
+                    tts_router_result(request_id, attempt_no, attempt_elapsed)
+                    record_router_usage(self, request_id, attempt_no, mail, model_adi, profil, response)
+                    tts_router_usage(request_id, attempt_no, mail, model_adi, response)
                     if require_text and not str(getattr(response, "text", "") or "").strip():
                         log_ekle(f"⚠️ {mail}+{model_adi}: yanıt boş; sonraki key/model deneniyor. | {attempt_elapsed:.2f}s")
                         son_hata = ValueError("Model boş yanıt verdi.")
@@ -1131,7 +1147,10 @@ class SmartRouter:
         """Try stable 3.8 TTS first; keep a short-lived 2.5 preview fallback."""
         with self.istek_profili("tts"):
             try:
-                return self._make_request(SES_MODELLERI, contents, modern_config, log_ekle)
+                with tts_api_phase("modern"):
+                    response, info = self._make_request(SES_MODELLERI, contents, modern_config, log_ekle)
+                    tts_response(info, response, "modern")
+                    return response, info
             except Exception as modern_error:
                 if not SES_LEGACY_MODELLERI:
                     raise
@@ -1139,7 +1158,10 @@ class SmartRouter:
                     "⚠️ Gemini 3.8 TTS isteği başarısız; geçici 2.5 TTS uyumluluk fallback'i deneniyor: "
                     + str(modern_error)[:140]
                 )
-                return self._make_request(SES_LEGACY_MODELLERI, legacy_contents, legacy_config, log_ekle)
+                with tts_api_phase("legacy_fallback"):
+                    response, info = self._make_request(SES_LEGACY_MODELLERI, legacy_contents, legacy_config, log_ekle)
+                    tts_response(info, response, "legacy_fallback")
+                    return response, info
 
     @staticmethod
     def _audio_wav_mi(audio: bytes) -> bool:
@@ -1200,10 +1222,11 @@ class SmartRouter:
             if segments is None:
                 # Dış/legacy callers without structured turns retain the original
                 # transcript + prompt path. Internal pipeline passes segments.
-                with self.istek_profili("tts"):
+                with self.istek_profili("tts"), tts_api_phase("legacy_direct"):
                     response, info = self._make_request(
                         SES_LEGACY_MODELLERI, legacy_prompt, modern_config, log_ekle,
                     )
+                    tts_response(info, response, "legacy_direct")
             else:
                 modern_contents = self._tts_structured_contents(
                     temiz or metin, segments=segments, teslimat=teslimat,
@@ -1213,9 +1236,12 @@ class SmartRouter:
                     modern_contents, modern_config, legacy_prompt, modern_config, log_ekle,
                 )
             audio = self._tts_response_audio_bytes(response)
-            ok = self._tts_kaydet(audio, cikti_dosyasi, hiz_carpani, log_ekle)
+            with tts_wav_phase():
+                ok = self._tts_kaydet(audio, cikti_dosyasi, hiz_carpani, log_ekle)
+            tts_wav_result(ok)
             return (ok, info if ok else None)
         except Exception as e:
+            tts_failure(e)
             log_ekle(f"❌ TTS başarısız: {str(e)[:200]}")
             return False, None
 
@@ -1276,10 +1302,11 @@ class SmartRouter:
             if segments is None:
                 # Dış/legacy çağrılar, mevcut transcript + prompt sözleşmesini
                 # korur. İç pipeline artık structured `segments` gönderir.
-                with self.istek_profili("tts"):
+                with self.istek_profili("tts"), tts_api_phase("legacy_direct"):
                     response, info = self._make_request(
                         SES_LEGACY_MODELLERI, legacy_prompt, modern_config, log_ekle,
                     )
+                    tts_response(info, response, "legacy_direct")
             else:
                 modern_contents = self._tts_structured_contents(
                     temiz or metin,
@@ -1292,8 +1319,11 @@ class SmartRouter:
                     modern_contents, modern_config, legacy_prompt, modern_config, log_ekle,
                 )
             audio = self._tts_response_audio_bytes(response)
-            ok = self._tts_kaydet(audio, cikti_dosyasi, hiz_carpani, log_ekle)
+            with tts_wav_phase():
+                ok = self._tts_kaydet(audio, cikti_dosyasi, hiz_carpani, log_ekle)
+            tts_wav_result(ok)
             return (ok, info if ok else None)
         except Exception as e:
+            tts_failure(e)
             log_ekle(f"❌ Çoklu TTS başarısız: {str(e)[:220]}")
             return False, None

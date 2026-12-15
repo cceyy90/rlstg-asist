@@ -66,6 +66,7 @@ from core.dikey import HEDEF_H, HEDEF_W, dikey_filtresi, gorunen_boyut
 from core.altyazi import altyazi_filtresi, altyazi_hazirla
 from core.kapak_baslik import basliklari_sirala, kapak_basligini_sec
 from core.narration_mode import anlatim_modu_karar_ver
+from core.production_metrics import attach_tts_history, editorial_trace, production_metrics, usage_snapshot
 from core.social_fallbacks import (
     caption_fallback, limit_social_text as _limit_social_text,
     looks_like_artifact, sanitize_hashtags,
@@ -216,7 +217,7 @@ def _ilerleme(cb, n, msg=None):
         cb(n, TOPLAM_ADIM, msg or PIPELINE_ADIMLARI[n-1])
 
 
-def _payload(reels_state, caption_state, threads_state, ses_basarili, ses_dosyasi, legacy_voice, model_reels, kullanilan_ses_modeli, model_threads, ses_modu, qa_rounds, final_video, temp_input_video, fact_state, editorial_state, duo_plan, duo_script, qa_state, qa_pass, state, input_media=None, output_media=None, mode='video'):
+def _payload(reels_state, caption_state, threads_state, ses_basarili, ses_dosyasi, legacy_voice, model_reels, kullanilan_ses_modeli, model_threads, ses_modu, qa_rounds, final_video, temp_input_video, fact_state, editorial_state, duo_plan, duo_script, qa_state, qa_pass, state, input_media=None, output_media=None, mode='video', pipeline_started=None, router=None):
     reels = _object_state_or_empty(reels_state)
     qa = _object_state_or_empty(qa_state)
     if qa_pass is True:
@@ -265,6 +266,12 @@ def _payload(reels_state, caption_state, threads_state, ses_basarili, ses_dosyas
         'qa_pass': qa_pass,
         'content_tone': (state or {}).get('content_tone', 'dengeli'),
         'pipeline_state': state,
+        'production_metrics': production_metrics(
+            duo_script, duo_plan, ses_modu, ses_dosyasi or (state or {}).get('ses_dosyasi_son'),
+            timing={"pipeline_seconds": round(time.perf_counter() - pipeline_started, 6) if pipeline_started is not None else None,
+                    "production_seconds": None, "wall_time_seconds": None, "stages": []},
+            usage=usage_snapshot(router), tts_model=kullanilan_ses_modeli, tts_success=ses_basarili,
+        ),
     }
     if input_media is not None:
         payload['input_media'] = input_media
@@ -709,45 +716,21 @@ def _research_calistir(router, video_state, log, kullanici_notu=""):
 
 def _editorial_oncelik_denetimi(editorial_state, log):
     state = _object_state_or_empty(editorial_state)
-    options = state.get("story_options") if isinstance(state.get("story_options"), list) else []
-    scored = []
-    for index, option in enumerate(options):
-        if not isinstance(option, dict):
-            continue
-        try:
-            score = float(option.get("toplam_oncelik"))
-        except (TypeError, ValueError):
-            continue
-        scored.append((score, index, option))
-    if not scored:
-        state["_runtime_priority_audit"] = {"status": "no_scored_options"}
+    audit = editorial_trace(state)
+    state["_runtime_priority_audit"] = audit
+    if audit["status"] == "no_scored_options":
         log("⚠️ Editorial öncelik denetimi: puanlanmış hikâye adayı bulunamadı.")
-        return state
-
-    top_score, top_index, top_option = max(scored, key=lambda item: item[0])
-    try:
-        selected_index = int(state.get("selected_story_index"))
-    except (TypeError, ValueError):
-        selected_index = -1
-    selected_score = next((score for score, index, _ in scored if index == selected_index), None)
-    gap = top_score - selected_score if selected_score is not None else top_score
-    mismatch = selected_index != top_index
-    state["_runtime_priority_audit"] = {
-        "status": "review" if mismatch else "aligned",
-        "top_index": top_index,
-        "top_name": str(top_option.get("isim") or ""),
-        "top_category": str(top_option.get("kategori") or ""),
-        "top_score": top_score,
-        "selected_index": selected_index,
-        "score_gap": round(gap, 2),
-    }
-    if mismatch:
+    elif audit["status"] == "review":
+        gap = f"{audit['score_gap']:.2f}" if audit["score_gap"] is not None else "bilinmiyor"
         log(
-            f"⚠️ Editorial öncelik sapması: seçilen index={selected_index}, en yüksek index={top_index} "
-            f"({top_option.get('kategori') or 'kategori yok'}, fark={gap:.2f}). Reels ve QA ikinci denetimi uygulayacak."
+            f"⚠️ Editorial öncelik sapması: seçilen index={audit['selected_index']}, en yüksek index={audit['top_index']} "
+            f"({audit['top_category'] or 'kategori yok'}, fark={gap}). Reels ve QA ikinci denetimi uygulayacak."
         )
     else:
-        log(f"✅ Editorial Türkiye ilgi önceliği doğrulandı: {top_option.get('kategori') or 'kategori yok'} | {top_score:.1f}/10")
+        log(f"✅ Editorial Türkiye ilgi önceliği doğrulandı: {audit['top_category'] or 'kategori yok'} | {audit['top_score']:.1f}/10")
+    for code in audit["diagnostics"]:
+        if code != "no_scored_options":
+            log(f"ℹ️ Editorial seçim tanısı: {code} (seçim değiştirilmedi).")
     return state
 
 
@@ -2760,12 +2743,14 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                 qa_state.pop("nonblocking_targets", None)
                 qa_state.pop("social_nonblocking_fallback", None)
         reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
+        duo_script = attach_tts_history(duo_script, baglam.get("tts_measurements"))
         return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, True
 
     qa_state, caption_state, threads_state = _qa_sosyal_karantinayi_uygula(
         qa_state, sosyal_retler, caption_state, threads_state,
     )
     reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
+    duo_script = attach_tts_history(duo_script, baglam.get("tts_measurements"))
     return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, False
 
 
@@ -2783,6 +2768,7 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     içi tavana sığmazsa Gemini Files API'ye bu dosya yüklenir (gönderim yine
     aynı GenerateContent analiz akışıdır).
     """
+    pipeline_started = time.perf_counter()
     sure_saniye = _resolve_video_duration_strict(sure_saniye, temp_input_video)
     if sure_saniye is None:
         state = {"duration_error": "video_duration_unavailable"}
@@ -2791,7 +2777,7 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
             {}, {}, {}, False, "", secilen_ses_ingilizce if isinstance(secilen_ses_ingilizce, str) else "Autonoe",
             "hata", None, "hata", "Bilinmiyor", 0, "", temp_input_video, {}, {}, {}, {},
             {"overall": "FAIL", "regeneration_targets": ["DURATION_FAIL"], "reason": "video_duration_unavailable"},
-            False, state
+            False, state, pipeline_started=pipeline_started, router=router,
         )
 
     state = {'content_tone': str(icerik_tonu or 'dengeli').strip().lower()}
@@ -2847,7 +2833,7 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
         return _payload(reels_state, caption_state, threads_state, False, '', legacy_voice,
                         model_reels, kullanilan_ses_modeli, model_threads, ses_modu, qa_rounds,
                         '', temp_input_video, fact_state, editorial_state, duo_plan, duo_script,
-                        qa_state, False, state)
+                        qa_state, False, state, pipeline_started=pipeline_started, router=router)
 
     if not ses_basarili or not ses_dosyasi or not os.path.exists(ses_dosyasi):
         # qa_pass=True kalmış olsa bile (ör. sosyal-kalan non-blocking yolu)
@@ -2857,7 +2843,7 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
         return _payload(reels_state, caption_state, threads_state, False, '', legacy_voice,
                         model_reels, kullanilan_ses_modeli, model_threads, ses_modu, qa_rounds,
                         '', temp_input_video, fact_state, editorial_state, duo_plan, duo_script,
-                        qa_state, qa_pass, state, input_media={}, output_media={})
+                        qa_state, qa_pass, state, input_media={}, output_media={}, pipeline_started=pipeline_started, router=router)
 
     _ilerleme(ilerlemeyi_guncelle, 8); log_ekle(f'🎧 Hazır ses kullanılıyor ({ses_modu} → {_ses_modu_sesi(ses_modu)}).')
     _ilerleme(ilerlemeyi_guncelle, 9); log_ekle('🎬 Videoya AI sesi ekleniyor (FFmpeg)...')
@@ -2945,12 +2931,13 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
                      legacy_voice, model_reels, kullanilan_ses_modeli, model_threads, ses_modu,
                      qa_rounds, final, temp_input_video, fact_state, editorial_state, duo_plan,
                      duo_script, qa_state, qa_pass, state, input_media=input_media,
-                     output_media=output_media)
+                     output_media=output_media, pipeline_started=pipeline_started, router=router)
     sonuc['kapak'] = {k: v for k, v in (kapak or {}).items() if k not in ('kapak_jpg', 'katman_png')}
     return sonuc
 
 
 def metin_pipeline_calistir(router, metin, icerik_tonu, secilen_ses_ingilizce, log_ekle, ilerlemeyi_guncelle=None, sure_saniye=30):
+    pipeline_started = time.perf_counter()
     metin = (metin or '').strip()
     if not metin:
         raise ValueError('Metin girdisi boş.')
@@ -2998,4 +2985,4 @@ def metin_pipeline_calistir(router, metin, icerik_tonu, secilen_ses_ingilizce, l
     return _payload(reels_state, caption_state, threads_state, ses_basarili, ses_dosyasi,
                     legacy_voice, model_reels, kullanilan_ses_modeli, model_threads, ses_modu,
                     qa_rounds, '', '', fact_state, editorial_state, duo_plan, duo_script,
-                    qa_state, qa_pass, state, mode='text')
+                    qa_state, qa_pass, state, mode='text', pipeline_started=pipeline_started, router=router)

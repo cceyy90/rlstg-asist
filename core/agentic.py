@@ -40,6 +40,7 @@ from core.config import KAPAK_MODELLERI
 from core.anlati_ekseni import anlati_ekseni_talimati, gozlem_ayrim_bloku
 from core.fiyat_kilidi import fiyat_talimati
 from core.duo_audio import duo_ses_uret
+from core.production_metrics import tts_invocation, tts_measurement, tts_result, wav_duration
 from core.tts_delivery import (
     dusunce_bloklarini_birlestir, replik_tts_hazirla,
     script_metnini_konusmaya_cek, segment_konusma, teslimat_blogu,
@@ -657,9 +658,8 @@ def _segment_butcesi_olustur(hedef, minimum, maksimum, mod):
         )
     else:
         tur_butcesi = (
-            f"Replikleri {replik_min}-{replik_max} tura böl; her tur 1-3 cümle — kısa tepki replikleri tek başına bir turdur ve her tur yeni bilgi, kanıt veya tepki taşımalı. "
-            "Tur sahibi değişken olsun: bazen aynı konuşmacı 2-3 tur üst üste devam eder, bazen turlar 1-2 kelimelik hızlı tepkilerle el değiştirir; "
-            "cümleleri kadın-erkek-kadın-erkek mekanik salınımına DİZME. "
+            f"Segmentleri {replik_min}-{replik_max} anlatım parçasına böl; her parça 1-3 cümle — kısa anlatıcı tepkisi tek başına bir parça olabilir. "
+            "Tek anlatıcı aynı sesle kesintisiz devam eder; ikinci karakter, söz değişimi veya soru-cevap boşluğu YASAK. "
         )
     return (
         f"🔢 SÜRE BÜTÇESİ (CÜMLE TABANLI): Seslendirme metnini TAM {hedef_cumle} CÜMLE yaz; kabul aralığı {cumle_min}-{cumle_max} cümle. "
@@ -667,8 +667,8 @@ def _segment_butcesi_olustur(hedef, minimum, maksimum, mod):
         "RİTİM ÇEŞİTLİLİĞİ: Gerektiğinde 1-5 kelimelik KISA TEPKİ cümleleri kullan ('Oha!', 'Yok artık!', 'Hah, iyiymiş!', 'Bir saniye ya!') — "
         f"bunlar ritmi kıran gerçek konuşma tepkileridir, boşluk değildir; her cümleyi {CUMLE_KELIME_MIN}-{CUMLE_KELIME_MAX} kelimeye doldurma. "
         "Yalnız kelime doldurmak için yazılmış, anlam taşımayan 'Evet.', 'Doğru.', 'Yani.' doldurmaları YASAK; "
-        "'Evet ama...' gibi tepki + karşı argüman taşıyan turlar SERBEST. "
-        "Cümleleri TEK TEK SAY (1, 2, 3, ...): hedefe ulaşmadan bitirmek YASAK. "
+        + ("'Evet ama...' gibi tepki + karşı argüman taşıyan turlar SERBEST. " if mod == "DUO" else "'Evet ama...' gibi anlatıcının kendi düşüncesini ilerleten tepki SERBEST. ")
+        + "Cümleleri TEK TEK SAY (1, 2, 3, ...): hedefe ulaşmadan bitirmek YASAK. "
         f"{tur_butcesi}"
         "Kelime hedefi bu bütçeden doğar: cümle sayısını yakalarsan kelime aralığına zaten yaklaşırsın."
     )
@@ -1042,6 +1042,17 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
         karakter_bilgisi = "Karakter: Sadece Charon (iddialı, kanıtlayan erkek). Tek kişilik monolog."
         diyalog_kurallari = "Akış: hook → bilgi → dönüş → callback. Diyalog kalıbı, ikinci karaktere hitap veya soru-cevap boşluğu YASAK."
 
+    etiket_kurali = (
+        "Bu etiketler seslendirme talimatıdır; TTS onları kelime olarak OKUMAZ, DUO'da prosodiye çevirir. "
+        if mod == "DUO" else
+        "SOLO tek Part kullanır: segment etiketleri TTS prosodisine gönderilmez; yalnız genel anlatım stili kullanılır. Etiketleri ASLA kelime olarak okuma. "
+    )
+    final_kurali = (
+        "FİNAL: Senaryoyu kanıtla desteklenen somut sonuçla bitir; açılış vaadini karşıla, doğrulanamayan kesin sonuç uydurma. "
+        "Kışkırtıcı tartışma SORU'sunu YALNIZCA yorum_tetikleyici_soru alanına yaz: "
+        "izleyicileri ikiye bölecek, yorumlarda tartışmaya itecek o son soru. Segments listesine soru cümlesi KOYMA — "
+        "son replik o soruyu kışkırtan kanıta dayalı son bilgi/cümledir; sistem soruyu seslendirmenin en sonuna otomatik ekler.\n"
+    )
     if mevcut_script is not None:
         # UZATMA MODU: model sıfırdan "daha uzun yaz" derken kısacık senaryo
         # üretmeye devam ediyordu (155→150→160 kelime). Uzatma yerel ve somut
@@ -1071,7 +1082,8 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
             "3) Yeni replikler SADECE girdideki HOOK / DETECTIVE / FACT LOCK (yalnız OBSERVED-VERIFIED) / EDITORIAL verilerinden beslensin: yeni rakam, karşılaştırma, Türkiye maliyeti, kronik şikayet, gerçek kullanım senaryosu getir. "
             "Aynı fikri farklı cümlelerle yeniden anlatmak MÜKERRETTİR ve çıktı otomatik REDDEDİLİR.\n"
             "4) Kapanış sorusu REPLİK DEĞİLDİR: yorum_tetikleyici_soru alanını AYNEN koru ve segments'e soru cümlesi ekleme — sistem soruyu seslendirmenin EN SONUNA otomatik ekler. "
-            "Mevcut senaryonun son repliği bir soruysa bu repliği AYNEN KORU ve yeni replikleri ondan ÖNCE ekle; böylece kapanış yine soruyla biter.\n"
+            "Mevcut senaryonun son repliği bir soruysa bu repliği AYNEN KORU ve yeni replikleri ondan ÖNCE ekle; kanıtla desteklenen somut sonucu ayrı yorum sorusundan önce ver.\n"
+            f"{etiket_kurali}\n"
             "5) Çıktın TAM senaryo olsun: önceki replikler + yeni replikler.\n\n"
             f"MEVCUT SENARYO (birebir koru):\n{mevcut_metin}"
             + (f"\n\nYORUM SORUSU (aynen koru): {eski_soru}" if eski_soru else "")
@@ -1083,12 +1095,10 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
             f"{diyalog_kurallari}\n"
             "TTS ETİKETLERİ: Duygu/vurgu bilgisini YALNIZCA tts_tag alanına yaz. Örnek: [vurgulu], [alaycı], [savunarak], [şaşırarak], [gülerek], [meraklı], [heyecanlı], [kızgin], [fısıldayarak], [duraksayarak]. "
             "Her repliğe anlamına uygun bir etiket yaz, boş bırakma; duygu sürüyorsa aynı etiket sürebilir, sırf çeşitlilik için değiştirme. "
-            "Bu etiketler seslendirme talimatıdır; TTS onları kelime olarak OKUMAZ, prosodiye çevirir. "
+            f"{etiket_kurali}"
             "text alanına, cümle başına veya cümlenin içine etiket, parantez içi sahne yönergesi veya 'vurgulu/alaycı/savunarak' kelimesini yönerge diye YAZMA. "
             "text'te yalnız izleyicinin duyması gereken kelimeler olsun.\n"
-            "FİNAL: Senaryoyu kesin bir kararla bitirme. Kışkırtıcı SORU'yu YALNIZCA yorum_tetikleyici_soru alanına yaz: "
-            "izleyicileri ikiye bölecek, yorumlarda tartışmaya itecek o son soru. Segments listesine soru cümlesi KOYMA — "
-            "son replik o soruyu kışkırtan son bilgi/cümledir; sistem soruyu seslendirmenin en sonuna otomatik ekler.\n"
+            f"{final_kurali}"
             f"🚨 SÜRE SÖZLEŞMESİ: Video {float(sure_saniye or 0):.0f} saniye. {hedef_kelime_bilgisi or 'Seslendirme video süresine uygun uzunlukta olmalı.'} "
             "Kısa senaryo YASAK: bu hedefin belirgin şekilde altında kalan senaryo otomatik REDDEDİLİR ve yeniden yazdırılır.\n"
             f"{segment_butcesi}\n"
@@ -1730,6 +1740,9 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
        kullanilan_ses_modeli, ses_modu, ses_dosyasi, metadata_state)
     """
     baglam = baglam if isinstance(baglam, dict) else {}
+    tts_history = baglam.get("tts_measurements")
+    if not isinstance(tts_history, list):
+        tts_history = baglam["tts_measurements"] = []
     kullanici_notu = kullanici_notu_temizle(production_notes)
     hedef, minimum, maksimum, _, _ = _reels_kelime_ayarlarini_hazirla(sure_saniye, KELIME_HIZI_ORANI)
     hedef_kelime_bilgisi = f"Hedef {hedef} kelime. Kesin aralık {minimum}-{maksimum} kelime."
@@ -1813,6 +1826,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     {"mode": fallback_mode},
                     {"status": "quality_failed", "contract": {"mode": fallback_mode},
                      "segments": fallback_script.get("segments") or [], "selection": summary,
+                     "tts_measurements": list(tts_history), "tts_selected_index": None,
                      "quality_failure": {"reason": secim["status"], "target": "VOICEOVER_FAIL"}},
                     False, None, fallback_mode, "", {})
         mod = kazanan["mode"]
@@ -2463,6 +2477,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             "critic": dict(critic_durumu) if mod == "DUO" else {k: v for k, v in critic_durumu.items() if k != "feedback"},
             "rhythm_check": rhythm_check,
             "candidate_diagnostics": duo_candidate_diagnostics if mod == "DUO" else [],
+            "tts_measurements": list(tts_history), "tts_selected_index": None,
             # BULGU D teşhisi: Writer çağrısı, gerçek aday sayısı ve TTS denemesi
             # AYRI raporlanır. TTS yeniden denemesi yeni aday değildir.
             "production_metrics": {
@@ -2602,7 +2617,12 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
         # TTS Üretimi
         ses_dosyasi = gecici_ses_yolu()
         tts_deneme_sayisi += 1
-        ok, info, mod_tts = _duo_ses_veya_legacy_uret(router, duo_script, full_text, legacy_voice, log, ses_dosyasi)
+        measurement = tts_measurement(mod, tts_segments, len(tts_history) + 1)
+        tts_history.append(measurement)
+        duo_script["tts_measurements"] = list(tts_history)
+        with tts_invocation(measurement):
+            ok, info, mod_tts = _duo_ses_veya_legacy_uret(router, duo_script, full_text, legacy_voice, log, ses_dosyasi)
+        tts_result(measurement, ok, info)
         if isinstance(duo_script.get("production_metrics"), dict):
             # TTS denemesi sayacı çağrıdan SONRA yazılır: rapor gerçek deneme
             # sayısını gösterir (Writer adayı değildir).
@@ -2628,6 +2648,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             return reels_state, "hata", duo_plan, duo_script, False, None, "LEGACY", "", {}
 
         uyumlu, ses_suresi, oran = _ses_sure_uyumlu_mu(ses_dosyasi, sure_saniye)
+        wav_duration(measurement, ses_suresi)
+        measurement["wav_validation"] = "measured" if ses_suresi and ses_suresi > 0 else "unavailable"
+        if not ses_suresi or ses_suresi <= 0:
+            measurement["status"] = "failed"
         log(f'🎚️ Agentic TTS gerçek süre kontrolü: video {sure_saniye:.2f}s → ses {ses_suresi:.2f}s | oran {oran:.2f}x')
         # Rapor "WAV süresi doğrulandı" iddiasını yalnız bu ölçüm gerçekten
         # yapıldıysa kurabilsin (Ocak 2026: TTS çalışmadan da bu satır basılıyordu).
@@ -2657,6 +2681,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             if sync_note:
                 reels_state["sync_note"] = sync_note
             reels_state = _kapak_kurtarmayi_uygula(kapak_kurtarma, reels_state, baglam, log)
+            duo_script["tts_selected_index"] = len(tts_history) - 1
 
             return reels_state, "agentic", duo_plan, duo_script, True, info, mod_tts, ses_dosyasi, metadata_state
 

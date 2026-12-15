@@ -183,14 +183,14 @@ SCRIPT_WRITER_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "speaker": {"type": "string", "enum": ["female", "male"]},
-                    "tts_tag": {"type": "string", "description": "Yalnızca bu alan; HER repliğe uygun bir duygu/tepki etiketi yaz, boş bırakma. Örn: [vurgulu], [alaycı], [savunarak], [şaşırarak], [gülerek], [meraklı], [heyecanlı], [kızgin], [fısıldayarak], [duraksayarak]. Etiketleri tekdüze yapma. Konuşulan text'e yazma; TTS bu kelimeleri okumaz, prosodiye çevirir."},
+                    "speaker": {"type": "string", "enum": ["female", "male"], "description": "DUO'da konuşmacı; SOLO'da her segment aynı seçili anlatıcıya aittir (SOLO_FEMALE=female, SOLO_MALE=male)."},
+                    "tts_tag": {"type": "string", "description": "Yalnızca bu alan; HER repliğe uygun bir duygu/tepki etiketi yaz, boş bırakma. Örn: [vurgulu], [alaycı], [savunarak], [şaşırarak], [gülerek], [meraklı], [heyecanlı], [kızgin], [fısıldayarak], [duraksayarak]. Etiketleri tekdüze yapma. Konuşulan text'e yazma; TTS bu kelimeleri okumaz. DUO'da prosodiye çevrilir; SOLO tek Part'ta segment etiketleri TTS prosodisine gönderilmez, yalnız genel anlatım stili kullanılır."},
                     "text": {"type": "string"}
                 },
                 "required": ["speaker", "tts_tag", "text"]
             }
         },
-        "yorum_tetikleyici_soru": {"type": "string", "description": "Senaryoyu bitiren, izleyiciyi ikiye bölen o son kışkırtıcı soru."}
+        "yorum_tetikleyici_soru": {"type": "string", "description": "Kanıtla desteklenen sonuca ayrı, yalnız bu alanda yazılan ve sistemin en sona eklediği kışkırtıcı tartışma sorusu; segments'e kopyalama."}
     },
     "required": ["segments", "yorum_tetikleyici_soru"]
 }
