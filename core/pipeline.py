@@ -66,7 +66,9 @@ from core.dikey import HEDEF_H, HEDEF_W, dikey_filtresi, gorunen_boyut
 from core.altyazi import altyazi_filtresi, altyazi_hazirla
 from core.kapak_baslik import basliklari_sirala, kapak_basligini_sec
 from core.narration_mode import anlatim_modu_karar_ver
-from core.production_metrics import attach_tts_history, editorial_trace, production_metrics, usage_snapshot
+from core.production_metrics import (
+    attach_tts_history, diagnostic, editorial_trace, legacy_editorial_audit, production_metrics, usage_snapshot,
+)
 from core.social_fallbacks import (
     caption_fallback, limit_social_text as _limit_social_text,
     looks_like_artifact, sanitize_hashtags,
@@ -266,12 +268,12 @@ def _payload(reels_state, caption_state, threads_state, ses_basarili, ses_dosyas
         'qa_pass': qa_pass,
         'content_tone': (state or {}).get('content_tone', 'dengeli'),
         'pipeline_state': state,
-        'production_metrics': production_metrics(
-            duo_script, duo_plan, ses_modu, ses_dosyasi or (state or {}).get('ses_dosyasi_son'),
-            timing={"pipeline_seconds": round(time.perf_counter() - pipeline_started, 6) if pipeline_started is not None else None,
+        'production_metrics': diagnostic(
+            production_metrics, duo_script, duo_plan, ses_modu, ses_dosyasi or (state or {}).get('ses_dosyasi_son'),
+            timing={"pipeline_seconds": diagnostic(lambda: round(time.perf_counter() - pipeline_started, 6)) if pipeline_started is not None else None,
                     "production_seconds": None, "wall_time_seconds": None, "stages": []},
-            usage=usage_snapshot(router), tts_model=kullanilan_ses_modeli, tts_success=ses_basarili,
-        ),
+            usage=diagnostic(usage_snapshot, router), tts_model=kullanilan_ses_modeli, tts_success=ses_basarili,
+        ) or {},
     }
     if input_media is not None:
         payload['input_media'] = input_media
@@ -716,21 +718,26 @@ def _research_calistir(router, video_state, log, kullanici_notu=""):
 
 def _editorial_oncelik_denetimi(editorial_state, log):
     state = _object_state_or_empty(editorial_state)
-    audit = editorial_trace(state)
-    state["_runtime_priority_audit"] = audit
-    if audit["status"] == "no_scored_options":
+    baseline = diagnostic(legacy_editorial_audit, state)
+    if not isinstance(baseline, dict) or not baseline.get("status"):
+        baseline = {"status": "no_scored_options"}
+    audit = diagnostic(editorial_trace, state)
+    state["_runtime_priority_audit"] = audit if isinstance(audit, dict) and audit else baseline
+    if baseline["status"] == "no_scored_options":
         log("⚠️ Editorial öncelik denetimi: puanlanmış hikâye adayı bulunamadı.")
-    elif audit["status"] == "review":
-        gap = f"{audit['score_gap']:.2f}" if audit["score_gap"] is not None else "bilinmiyor"
+    elif baseline["status"] == "review":
+        gap = f"{baseline['score_gap']:.2f}" if isinstance(baseline.get("score_gap"), (int, float)) else "bilinmiyor"
         log(
-            f"⚠️ Editorial öncelik sapması: seçilen index={audit['selected_index']}, en yüksek index={audit['top_index']} "
-            f"({audit['top_category'] or 'kategori yok'}, fark={gap}). Reels ve QA ikinci denetimi uygulayacak."
+            f"⚠️ Editorial öncelik sapması: seçilen index={baseline.get('selected_index')}, en yüksek index={baseline.get('top_index')} "
+            f"({baseline.get('top_category') or 'kategori yok'}, fark={gap}). Reels ve QA ikinci denetimi uygulayacak."
         )
     else:
-        log(f"✅ Editorial Türkiye ilgi önceliği doğrulandı: {audit['top_category'] or 'kategori yok'} | {audit['top_score']:.1f}/10")
-    for code in audit["diagnostics"]:
-        if code != "no_scored_options":
-            log(f"ℹ️ Editorial seçim tanısı: {code} (seçim değiştirilmedi).")
+        score = f"{baseline['top_score']:.1f}" if isinstance(baseline.get("top_score"), (int, float)) else "?"
+        log(f"✅ Editorial Türkiye ilgi önceliği doğrulandı: {baseline.get('top_category') or 'kategori yok'} | {score}/10")
+    if isinstance(audit, dict) and isinstance(audit.get("diagnostics"), (list, tuple)):
+        for code in audit["diagnostics"]:
+            if isinstance(code, str) and code != "no_scored_options":
+                diagnostic(log, f"ℹ️ Editorial seçim tanısı: {code} (seçim değiştirilmedi).")
     return state
 
 
@@ -2514,6 +2521,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                     qa_state, sosyal_retler, caption_state, threads_state,
                 )
                 log("⚠️ Son sosyal QA doğrulanamadı; değişmeyen çekirdek önceki QA ile devam ediyor, yenilenen sosyal varlıklar karantinada.")
+                duo_script = diagnostic(attach_tts_history, duo_script, baglam.get("tts_measurements")) or duo_script
                 return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, True
             log(
                 f"❌ Final QA doğrulanamadı ({qa_state.get('qa_error_type') or 'unknown'}); "
@@ -2571,6 +2579,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                     qa_state, sosyal_retler, caption_state, threads_state,
                 )
                 reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
+                duo_script = diagnostic(attach_tts_history, duo_script, baglam.get("tts_measurements")) or duo_script
                 return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, True
 
         if not supported_targets:
@@ -2743,14 +2752,14 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                 qa_state.pop("nonblocking_targets", None)
                 qa_state.pop("social_nonblocking_fallback", None)
         reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
-        duo_script = attach_tts_history(duo_script, baglam.get("tts_measurements"))
+        duo_script = diagnostic(attach_tts_history, duo_script, baglam.get("tts_measurements")) or duo_script
         return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, True
 
     qa_state, caption_state, threads_state = _qa_sosyal_karantinayi_uygula(
         qa_state, sosyal_retler, caption_state, threads_state,
     )
     reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
-    duo_script = attach_tts_history(duo_script, baglam.get("tts_measurements"))
+    duo_script = diagnostic(attach_tts_history, duo_script, baglam.get("tts_measurements")) or duo_script
     return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, False
 
 
@@ -2768,7 +2777,7 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     içi tavana sığmazsa Gemini Files API'ye bu dosya yüklenir (gönderim yine
     aynı GenerateContent analiz akışıdır).
     """
-    pipeline_started = time.perf_counter()
+    pipeline_started = diagnostic(time.perf_counter)
     sure_saniye = _resolve_video_duration_strict(sure_saniye, temp_input_video)
     if sure_saniye is None:
         state = {"duration_error": "video_duration_unavailable"}
@@ -2937,7 +2946,7 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
 
 
 def metin_pipeline_calistir(router, metin, icerik_tonu, secilen_ses_ingilizce, log_ekle, ilerlemeyi_guncelle=None, sure_saniye=30):
-    pipeline_started = time.perf_counter()
+    pipeline_started = diagnostic(time.perf_counter)
     metin = (metin or '').strip()
     if not metin:
         raise ValueError('Metin girdisi boş.')

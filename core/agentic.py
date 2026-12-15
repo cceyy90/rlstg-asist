@@ -40,7 +40,7 @@ from core.config import KAPAK_MODELLERI
 from core.anlati_ekseni import anlati_ekseni_talimati, gozlem_ayrim_bloku
 from core.fiyat_kilidi import fiyat_talimati
 from core.duo_audio import duo_ses_uret
-from core.production_metrics import tts_invocation, tts_measurement, tts_result, wav_duration
+from core.production_metrics import diagnostic, diagnostic_context, tts_invocation, tts_measurement, tts_result, wav_duration
 from core.tts_delivery import (
     dusunce_bloklarini_birlestir, replik_tts_hazirla,
     script_metnini_konusmaya_cek, segment_konusma, teslimat_blogu,
@@ -1872,7 +1872,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
     # sonra) yeniden başlatıyordu: tek bir işte 6 Writer adayı yazılabiliyor ama
     # rapor "3 aday (en fazla 3)" diyordu. Sayaç dış döngüde sıfırlanmaz.
     duo_writer_cagri_sayisi = 0   # Writer çağrısı (API hatası/boş yanıt dahil)
-    tts_deneme_sayisi = 0         # TTS denemesi (yeni aday DEĞİLDİR)
+    tts_deneme_sayisi = len(tts_history)  # İş genelindeki TTS denemesi (yeni aday DEĞİLDİR)
     critic_cagri_sayisi = 0       # Critic çağrısı (iş geneli teşhis sayacı)
     # Her reddin gerekçesi birikir; sonraki adaya TÜMÜ birlikte gider.
     geri_bildirim_birikimi = []
@@ -2617,12 +2617,14 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
         # TTS Üretimi
         ses_dosyasi = gecici_ses_yolu()
         tts_deneme_sayisi += 1
-        measurement = tts_measurement(mod, tts_segments, len(tts_history) + 1)
+        measurement = diagnostic(tts_measurement, mod, tts_segments, len(tts_history) + 1)
+        if not isinstance(measurement, dict):
+            measurement = {"status": "unknown", "agentic_invocation": len(tts_history) + 1, "format": mod}
         tts_history.append(measurement)
         duo_script["tts_measurements"] = list(tts_history)
-        with tts_invocation(measurement):
+        with diagnostic_context(tts_invocation, measurement):
             ok, info, mod_tts = _duo_ses_veya_legacy_uret(router, duo_script, full_text, legacy_voice, log, ses_dosyasi)
-        tts_result(measurement, ok, info)
+        diagnostic(tts_result, measurement, ok, info)
         if isinstance(duo_script.get("production_metrics"), dict):
             # TTS denemesi sayacı çağrıdan SONRA yazılır: rapor gerçek deneme
             # sayısını gösterir (Writer adayı değildir).
@@ -2648,10 +2650,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             return reels_state, "hata", duo_plan, duo_script, False, None, "LEGACY", "", {}
 
         uyumlu, ses_suresi, oran = _ses_sure_uyumlu_mu(ses_dosyasi, sure_saniye)
-        wav_duration(measurement, ses_suresi)
-        measurement["wav_validation"] = "measured" if ses_suresi and ses_suresi > 0 else "unavailable"
+        diagnostic(wav_duration, measurement, ses_suresi)
+        diagnostic(measurement.update, wav_validation="measured" if ses_suresi and ses_suresi > 0 else "unavailable")
         if not ses_suresi or ses_suresi <= 0:
-            measurement["status"] = "failed"
+            diagnostic(measurement.update, status="failed")
         log(f'🎚️ Agentic TTS gerçek süre kontrolü: video {sure_saniye:.2f}s → ses {ses_suresi:.2f}s | oran {oran:.2f}x')
         # Rapor "WAV süresi doğrulandı" iddiasını yalnız bu ölçüm gerçekten
         # yapıldıysa kurabilsin (Ocak 2026: TTS çalışmadan da bu satır basılıyordu).

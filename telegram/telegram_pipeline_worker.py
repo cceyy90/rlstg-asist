@@ -19,7 +19,7 @@ from core.pipeline import CAPTION_AZAM_KARAKTER, MAX_QA_REGEN, SOCIAL_QA_EXTRA_R
 from core.router import INLINE_VIDEO_MAKS_MB, SmartRouter
 from core.media import video_suresini_al, dosya_boyutu_mb, telegram_limitine_sigdir
 from core.prompts import kullanici_notu_temizle
-from core.production_metrics import editorial_trace, production_metrics, usage_snapshot
+from core.production_metrics import diagnostic, editorial_trace, production_metrics, usage_snapshot
 from core.dikey import analiz_kopyasi_olustur
 from core.social_fallbacks import looks_like_artifact, text as _text
 
@@ -102,14 +102,14 @@ def _timed_action(log, label, callback):
 
 
 def _worker_timing(log):
-    getter = getattr(log, "timing_snapshot", None)
-    return getter() if callable(getter) else None
+    getter = diagnostic(getattr, log, "timing_snapshot", None)
+    return diagnostic(getter) if callable(getter) else None
 
 
 def _mark_production_end(log):
-    marker = getattr(log, "mark_production_end", None)
+    marker = diagnostic(getattr, log, "mark_production_end", None)
     if callable(marker):
-        marker()
+        diagnostic(marker)
 
 
 def _pipeline_result_document(source, tone_key, result=None, warnings=None, errors=None,
@@ -124,8 +124,10 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
     qa_result = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
     if isinstance(pipeline_state.get("editorial_state"), dict):
         editorial = {**pipeline_state["editorial_state"], **editorial}
-    trace = editorial_trace(editorial) if editorial else None
-    priority = dict(editorial.get("_runtime_priority_audit")) if isinstance(editorial.get("_runtime_priority_audit"), dict) else {}
+    trace = diagnostic(editorial_trace, editorial) if editorial else None
+    trace = trace if isinstance(trace, dict) else {}
+    priority = diagnostic(dict, editorial.get("_runtime_priority_audit")) if isinstance(editorial.get("_runtime_priority_audit"), dict) else {}
+    priority = priority if isinstance(priority, dict) else {}
     if trace:
         for key, value in trace.items():
             priority.setdefault(key, value)
@@ -133,13 +135,13 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
         "source": source,
         "content_tone": tone_key,
         "run_status": run_status,
-        "selected_story_category": editorial.get("selected_story_category") or (trace["selected_category"] if trace else None),
+        "selected_story_category": editorial.get("selected_story_category") or (trace.get("selected_category") if trace else None),
         "selected_story_index": None, "selected_index": None, "selected_story_name": None, "selected_story_score": None,
         "selected_candidate_name": None, "selected_candidate_category": None, "selected_candidate_score": None,
         "selection_rationale": None, "highest_score": None, "selection_gap": None, "audit_status": None,
         "priority_audit": priority or None,
-        "editorial_selection": trace,
-        "editorial_diagnostics": trace["diagnostics"] if trace else [],
+        "editorial_selection": trace or None,
+        "editorial_diagnostics": trace.get("diagnostics", []) if isinstance(trace.get("diagnostics"), list) else [],
         "turkiye_ilgi_kancasi": reels_state.get("turkiye_ilgi_kancasi"),
         "qa": qa_result,
         "qa_pass": result.get("qa_pass"),
@@ -154,11 +156,11 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
         duo_script = pipeline_state["duo_script"]
     if trace:
         document.update({
-            "selected_story_index": trace["selected_index"], "selected_index": trace["selected_index"],
-            "selected_story_name": trace["selected_name"], "selected_story_score": trace["selected_score"],
-            "selected_candidate_name": trace["selected_name"], "selected_candidate_category": trace["selected_category"],
-            "selected_candidate_score": trace["selected_score"], "selection_rationale": trace["selection_rationale"],
-            "highest_score": trace["highest_score"], "selection_gap": trace["score_gap"], "audit_status": trace["status"],
+            "selected_story_index": trace.get("selected_index"), "selected_index": trace.get("selected_index"),
+            "selected_story_name": trace.get("selected_name"), "selected_story_score": trace.get("selected_score"),
+            "selected_candidate_name": trace.get("selected_name"), "selected_candidate_category": trace.get("selected_category"),
+            "selected_candidate_score": trace.get("selected_score"), "selection_rationale": trace.get("selection_rationale"),
+            "highest_score": trace.get("highest_score"), "selection_gap": trace.get("score_gap"), "audit_status": trace.get("status"),
         })
     existing_metrics = result.get("production_metrics") if isinstance(result.get("production_metrics"), dict) else None
     required_metrics = {"timing", "selected_format", "segment_count", "tts", "wav_silence", "usage", "cost"}
@@ -169,16 +171,17 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
             metrics["timing"] = {**existing_timing, **timing}
         existing_usage = metrics.get("usage") if isinstance(metrics.get("usage"), dict) else {}
         if router is not None and not existing_usage.get("records"):
-            router_metrics = usage_snapshot(router)
+            router_metrics = diagnostic(usage_snapshot, router)
             if isinstance(router_metrics, dict) and router_metrics.get("records"):
                 metrics["usage"] = router_metrics
     else:
         plan = result.get("duo_plan") if isinstance(result.get("duo_plan"), dict) else pipeline_state.get("duo_plan")
-        metrics = production_metrics(
-            duo_script, plan, result.get("ses_modu") or pipeline_state.get("ses_modu"),
+        metrics = diagnostic(
+            production_metrics, duo_script, plan, result.get("ses_modu") or pipeline_state.get("ses_modu"),
             result.get("ses_dosyasi") or pipeline_state.get("ses_dosyasi_son"), timing,
-            usage_snapshot(router), result.get("kullanilan_ses_modeli"), result.get("ses_basarili"),
+            diagnostic(usage_snapshot, router), result.get("kullanilan_ses_modeli"), result.get("ses_basarili"),
         )
+        metrics = metrics if isinstance(metrics, dict) else {}
         if existing_metrics:
             for key, value in existing_metrics.items():
                 if isinstance(value, dict) and isinstance(metrics.get(key), dict):
@@ -721,7 +724,8 @@ def _production_metric_lines(result, timing=None):
     if not metrics and timing is None:
         return []
     if not metrics:
-        metrics = production_metrics(timing=timing)
+        metrics = diagnostic(production_metrics, timing=timing)
+        metrics = metrics if isinstance(metrics, dict) else {}
     measured_timing = metrics.get("timing") if isinstance(metrics.get("timing"), dict) else {}
     if isinstance(timing, dict):
         measured_timing = {**measured_timing, **timing}
@@ -760,19 +764,24 @@ def _editorial_trace_lines(result):
         editorial = {**result["pipeline_state"]["editorial_state"], **editorial}
     if not isinstance(editorial, dict) or not editorial:
         return []
-    trace = editorial_trace(editorial)
-    index = trace["selected_index"] if trace["selected_index"] is not None else "?"
-    score = trace["selected_score"] if trace["selected_score"] is not None else "?"
-    highest = trace["highest_score"] if trace["highest_score"] is not None else "?"
-    gap = trace["score_gap"] if trace["score_gap"] is not None else "?"
+    trace = diagnostic(editorial_trace, editorial)
+    if not isinstance(trace, dict) or not trace:
+        return []
+    index = trace.get("selected_index") if trace.get("selected_index") is not None else "?"
+    score = trace.get("selected_score") if trace.get("selected_score") is not None else "?"
+    highest = trace.get("highest_score") if trace.get("highest_score") is not None else "?"
+    gap = trace.get("score_gap") if trace.get("score_gap") is not None else "?"
     lines = [
-        f"🧭 Editorial seçim: index={index} | {trace['selected_name'] or 'Bilinmiyor'} "
-        f"({trace['selected_category'] or 'Bilinmiyor'}) | puan={score} | en yüksek={highest} | fark={gap} | {trace['status']}",
-        f"🧭 Seçim gerekçesi: {_scrub(trace['selection_rationale'] or 'Bilinmiyor')[:180]}",
+        f"🧭 Editorial seçim: index={index} | {trace.get('selected_name') or 'Bilinmiyor'} "
+        f"({trace.get('selected_category') or 'Bilinmiyor'}) | puan={score} | en yüksek={highest} | fark={gap} | {trace.get('status') or 'unknown'}",
+        f"🧭 Seçim gerekçesi: {_scrub(trace.get('selection_rationale') or 'Bilinmiyor')[:180]}",
         "ℹ️ Tekrar riski: model tahmini; yayın geçmişi verilmedi.",
     ]
-    if trace["diagnostics"]:
-        lines.append("ℹ️ Editorial tanı: " + ", ".join(trace["diagnostics"]))
+    codes = trace.get("diagnostics")
+    if isinstance(codes, (list, tuple)):
+        codes = [code for code in codes if isinstance(code, str)]
+        if codes:
+            lines.append("ℹ️ Editorial tanı: " + ", ".join(codes))
     return lines
 
 
