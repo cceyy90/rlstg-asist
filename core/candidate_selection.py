@@ -10,7 +10,7 @@ import re
 import time
 
 from core.prompts import durumu_metne_donustur, girdi_birlestir
-from core.schema_validation import validate_structured_output
+from core.schema_validation import StructuredOutputValidationError, validate_structured_output
 
 DUO_DIMENSIONS = ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff", "visual_match", "fact_fidelity")
 SOLO_DIMENSIONS = ("hook", "visual_match", "curiosity", "clarity", "fluency", "payoff", "fact_fidelity")
@@ -155,8 +155,48 @@ def _rejection_category(candidate):
     return "indeterminate"
 
 
-def _recover(router, candidates, video, fact, log, metrics):
+def _wrap_tracked_log(original_log, attempts):
+    """Count visible router attempt retries while forwarding all log observer hooks."""
+    class _TrackedLog:
+        def __call__(self, message):
+            match = re.search(r"API #(\d+) deneme START", str(message))
+            if match:
+                request = match.group(1)
+                attempts[request] = attempts.get(request, 0) + 1
+            original_log(message)
+
+        def __getattr__(self, name):
+            return getattr(original_log, name)
+
+    return _TrackedLog()
+
+
+def _wrap_without_stage(original_log, suppressed_stage):
+    """Forward log calls/hooks while suppressing duplicate inner stage events."""
+    class _FilteredStageLog:
+        def __call__(self, message):
+            return original_log(message)
+
+        def __getattr__(self, name):
+            attr = getattr(original_log, name)
+            if name != "stage" or not callable(attr):
+                return attr
+
+            def _stage_proxy(stage_name, *args, **kwargs):
+                if stage_name == suppressed_stage:
+                    return None
+                return attr(stage_name, *args, **kwargs)
+
+            if getattr(attr, "accepts_meta", False):
+                _stage_proxy.accepts_meta = True
+            return _stage_proxy
+
+    return _FilteredStageLog()
+
+
+def _recover(router, candidates, video, fact, log, metrics, trigger="final_fallback"):
     """Independent second opinion; model/API failure can never authorize TTS."""
+    from core import agentic as a
     readable = [c for c in candidates if c.get("script") and not c.get("approved")]
     eligible = [c for c in readable if _quality_only_candidate(c)]
     # Include rejected scripts and the initial critic in full, including hard
@@ -179,16 +219,27 @@ def _recover(router, candidates, video, fact, log, metrics):
         "en iyi metni değerlendir. Yalnız fallback_eligible=true, safety=SAFE, usable=true olan "
         "bir adayı seç; emin değilsen winner_id boş olsun. Yeni olgu veya teknik neden uydurma."
     )
+    counts = {"readable_count": len(readable), "eligible_count": len(eligible), "trigger": trigger}
     if not readable:
-        return {"winner_id": "", "source": "not_available", "reason": "Bağımsız güvenlik ve teknik koşulları sağlayan aday yok.", "assessments": []}
+        a._stage(log, "recovery", "warning" if trigger == "round_one_triage" else "failed",
+                 "Değerlendirilebilir aday yok", meta={**counts, "call_status": "skipped", "outcome": "not_available"})
+        return {"winner_id": "", "source": "not_available", "reason": "Bağımsız güvenlik ve teknik koşulları sağlayan aday yok.", "assessments": [], **counts}
     ids = {c["id"] for c in readable}
     allowed_ids = {c["id"] for c in eligible}
+    a._stage(log, "recovery", "running",
+             f"1. tur triyaj ({len(readable)} aday)" if trigger == "round_one_triage" else f"Kurtarma ({len(eligible)}/{len(readable)} uygun)",
+             meta={**counts, "call_status": "running"})
+    counter_key = "triage_calls" if trigger == "round_one_triage" else "final_recovery_calls"
     for attempt in range(2):
-        metrics["recovery_calls"] += 1
+        metrics["recovery_calls"] = metrics.get("recovery_calls", 0) + 1
+        metrics[counter_key] = metrics.get(counter_key, 0) + 1
         if attempt:
-            metrics["recovery_retries"] += 1
+            metrics["recovery_retries"] = metrics.get("recovery_retries", 0) + 1
         try:
-            result, model = router.metin_uret(content, prompt, RECOVERY_SCHEMA, log, arama_kullan=False)
+            result, model = a._run_timed(
+                log, f"Bağımsız Kurtarma ({trigger})",
+                lambda: router.metin_uret(content, prompt, RECOVERY_SCHEMA, log, arama_kullan=False),
+            )
             validate_structured_output(result, RECOVERY_SCHEMA, "Kurtarma değerlendirmesi")
             items = result["assessments"]
             if (len(items) != len(ids) or {x["id"] for x in items} != ids
@@ -201,16 +252,27 @@ def _recover(router, candidates, video, fact, log, metrics):
                         or verdict["usable"] is not True
                         or verdict["classification"] not in ("writer_quality", "critic_false_rejection")):
                     raise ValueError("Kurtarma adayı güvenlik koşullarını sağlamıyor")
-            return {**result, "source": "independent_ai", "model": model}
+            if trigger == "round_one_triage":
+                a._stage(log, "recovery", "done", f"1. tur triyaj tamamlandı ({len(readable)} aday)",
+                         meta={**counts, "call_status": "completed", "outcome": "triage_completed", "retries": attempt})
+            elif winner:
+                a._stage(log, "recovery", "warning", f"Güvenli fallback seçildi: {winner} ({len(eligible)}/{len(readable)} uygun)",
+                         meta={**counts, "call_status": "completed", "outcome": "fallback_selected", "candidate_id": winner, "retries": attempt})
+            else:
+                a._stage(log, "recovery", "warning", f"Güvenli fallback adayı yok ({len(eligible)}/{len(readable)} uygun)",
+                         meta={**counts, "call_status": "completed", "outcome": "no_safe_candidate", "retries": attempt})
+            return {**result, "source": "independent_ai", "model": model, **counts}
         except Exception as exc:
             log(f"⚠️ Kurtarma değerlendirmesi doğrulanamadı ({type(exc).__name__}); "
                 f"{'tekrar deneniyor' if not attempt else 'TTS izni verilmiyor'}.")
     # Deterministic diagnostic only: do not replace a missing independent safety
     # review with a score-based guess or send an unverified script to TTS.
     diagnostic = min(eligible, key=lambda c: hashlib.sha256(c["id"].encode()).hexdigest()) if eligible else None
+    a._stage(log, "recovery", "unverified", "Bağımsız kurtarma doğrulanamadı; TTS yetkisi yok",
+             meta={**counts, "call_status": "completed", "outcome": "deterministic_diagnostic", "retries": 1})
     return {"winner_id": "", "source": "deterministic_diagnostic", "diagnostic_id": diagnostic["id"] if diagnostic else "",
             "reason": "Bağımsız kurtarma doğrulanamadı; aday yalnız teşhis amaçlıdır, TTS yetkisi yok.",
-            "assessments": []}
+            "assessments": [], **counts}
 
 
 def fallback_authorized(duo_script):
@@ -311,7 +373,8 @@ def _critic(router, candidate, video, fact, hook, log):
     return state
 
 
-def _selector(router, finalists, video, fact, log, metrics, qa_feedback=""):
+def _selector(router, finalists, video, fact, log, metrics, qa_feedback="", trigger="initial"):
+    from core import agentic as a
     content = girdi_birlestir(
         durumu_metne_donustur("VIDEO", video), durumu_metne_donustur("FACT LOCK", fact),
         durumu_metne_donustur("FINAL QA ÖNCEKİ ADAY GERİ BİLDİRİMİ", qa_feedback),
@@ -328,13 +391,19 @@ def _selector(router, finalists, video, fact, log, metrics, qa_feedback=""):
         "En iyi adayın ID'sini, somut seçilme nedenini, zayıf yönünü ve diğer HER adayın "
         "neden geride kaldığını döndür; yeni aday veya bilgi uydurma."
     )
-    ids = {c["id"] for c in finalists}
+    evaluated_ids = [c["id"] for c in finalists]
+    ids = set(evaluated_ids)
+    a._stage(log, "selector", "running", f"{len(finalists)} finalist karşılaştırılıyor",
+             meta={"call_status": "running", "trigger": trigger, "candidate_count": len(finalists)})
     for attempt in range(2):
-        metrics["selector_calls"] += 1
+        metrics["selector_calls"] = metrics.get("selector_calls", 0) + 1
         if attempt:
-            metrics["selector_retries"] += 1
+            metrics["selector_retries"] = metrics.get("selector_retries", 0) + 1
         try:
-            result, model = router.metin_uret(content, prompt, SELECTOR_SCHEMA, log, arama_kullan=False)
+            result, model = a._run_timed(
+                log, f"Final Seçici ({trigger})",
+                lambda: router.metin_uret(content, prompt, SELECTOR_SCHEMA, log, arama_kullan=False),
+            )
             validate_structured_output(result, SELECTOR_SCHEMA, "Final Selector")
             others = result["other_candidates"]
             if (result["winner_id"] not in ids or not result["reason"].strip()
@@ -342,7 +411,12 @@ def _selector(router, finalists, video, fact, log, metrics, qa_feedback=""):
                     or len(others) != len(ids) - 1
                     or any(not x["reason"].strip() for x in others)):
                 raise ValueError("Final selector adayları doğrulanamadı")
-            return {**result, "model": model, "source": "ai"}
+            a._stage(log, "selector", "done", f"{len(finalists)} finalistten {result['winner_id']} seçildi (AI)",
+                     meta={"call_status": "completed", "outcome": "ai_selected", "source": "ai",
+                           "trigger": trigger, "candidate_count": len(finalists),
+                           "candidate_id": result["winner_id"], "retries": attempt})
+            return {**result, "model": model, "source": "ai", "trigger": trigger,
+                    "candidate_count": len(finalists), "evaluated_candidate_ids": evaluated_ids}
         except Exception as exc:
             log(f"⚠️ Son seçici doğrulanamadı ({type(exc).__name__}); {'tekrar deneniyor' if not attempt else 'deterministik yedek kullanılıyor'}.")
     # A shared text-only repetition measure is independent of format, number
@@ -365,8 +439,13 @@ def _selector(router, finalists, video, fact, log, metrics, qa_feedback=""):
     context = json.dumps([video, fact], sort_keys=True, ensure_ascii=False, default=str)
     tie_index = int(hashlib.sha256(context.encode("utf-8")).hexdigest(), 16) % len(tied_formats)
     winner = representatives[tied_formats[tie_index]]
+    a._stage(log, "selector", "warning", f"AI seçici doğrulanamadı; yedek seçim: {winner['id']}",
+             meta={"call_status": "completed", "outcome": "deterministic_fallback",
+                   "source": "deterministic_fallback", "trigger": trigger,
+                   "candidate_count": len(finalists), "candidate_id": winner["id"], "retries": 1})
     return {"winner_id": winner["id"], "reason": "Son seçici kullanılamadı; ortak tekrar ölçümü ve kararlı eşitlik bozmayla deterministik yedek.",
             "weakness": "Karşılaştırmalı AI değerlendirmesi alınamadı.", "source": "deterministic_fallback",
+            "trigger": trigger, "candidate_count": len(finalists), "evaluated_candidate_ids": evaluated_ids,
             "other_candidates": [{"id": c["id"], "reason": "Kararlı yedek sıralamada seçilmedi."}
                                  for c in finalists if c["id"] != winner["id"]]}
 
@@ -376,25 +455,17 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
     """Return selection and diagnostics. Never synthesize speech here."""
     # Local import avoids an agentic -> selector -> agentic import cycle.
     from core import agentic as a
-    started = time.monotonic()
+    started = time.perf_counter()
     target, minimum, maximum, _, _ = a._reels_kelime_ayarlarini_hazirla(duration, a.KELIME_HIZI_ORANI)
     metrics = {"writer_calls": {"DUO": 0, "SOLO": 0}, "critic_calls": {"DUO": 0, "SOLO": 0},
                "selector_calls": 0, "selector_retries": 0, "critic_retries": 0, "second_round_writer_calls": 0,
-               "recovery_calls": 0, "recovery_retries": 0, "api_retries": None, "tokens": None}
+               "recovery_calls": 0, "recovery_retries": 0, "triage_calls": 0, "final_recovery_calls": 0,
+               "api_retries": None, "tokens": None}
     # Router logs each visible key/model attempt. SDK-internal retries are not
     # exposed by the SDK and remain explicitly unknown, never guessed.
-    original_log = log
     attempts = {}
-    def tracked_log(message):
-        match = re.search(r"API #(\d+) deneme START", str(message))
-        if match:
-            request = match.group(1)
-            attempts[request] = attempts.get(request, 0) + 1
-        original_log(message)
-    stage_callback = getattr(original_log, "stage", None)
-    if callable(stage_callback):
-        tracked_log.stage = stage_callback
-    log = tracked_log
+    log = _wrap_tracked_log(log, attempts)
+    writer_log = _wrap_without_stage(log, "writer")
     metrics["sdk_internal_retries"] = None
     candidates = []
     modes = (("DUO", "DUO"), ("SOLO", solo_mode))
@@ -403,7 +474,7 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
         # false Critic rejections from Writer defects before forming feedback.
         # This is diagnostic only: it never promotes a first-round candidate.
         if round_number == 2 and not any(c.get("approved") for c in candidates):
-            triage = _recover(router, candidates, video, fact, log, metrics)
+            triage = _recover(router, candidates, video, fact, log, metrics, trigger="round_one_triage")
             for verdict in triage.get("assessments", []):
                 candidate = next((c for c in candidates if c["id"] == verdict["id"]), None)
                 if candidate is not None:
@@ -441,69 +512,195 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                 metrics["writer_calls"][label] += 1
                 if round_number == 2:
                     metrics["second_round_writer_calls"] += 1
+                segment_budget = a._segment_butcesi_olustur(target, minimum, maximum, mode)
+                cand_meta = {"candidate_id": c["id"], "round": round_number, "mode": mode}
+                a._stage(log, "writer", "running", f"Aday {c['id']}",
+                         meta={"call_status": "running", **cand_meta})
+                writer_call_started = time.perf_counter()
                 try:
                     script, model = a._script_writer_calistir(
-                        router, hook, detective, fact, editorial, video, duration, log,
+                        router, hook, detective, fact, editorial, video, duration, writer_log,
                         feedback=diagnosis, hedef_kelime_bilgisi=f"Hedef {target} kelime. Kesin aralık {minimum}-{maximum} kelime.",
                         mod=mode, qa_geri_bildirimi=qa_feedback, hedef_kelime=target,
-                        segment_butcesi=a._segment_butcesi_olustur(target, minimum, maximum, mode),
+                        segment_butcesi=segment_budget,
                         production_notes=production_notes, independent_candidate=True,
                     )
+                except Exception as exc:
+                    writer_call_seconds = round(max(0.0, time.perf_counter() - writer_call_started), 6)
+                    c["writer_call_seconds"] = writer_call_seconds
+                    c["writer_validation_seconds"] = None
+                    wres = "schema_error" if isinstance(exc, StructuredOutputValidationError) else "api_error"
+                    c.update(rejection_reason="writer_unverified", writer_result=wres, error_type=type(exc).__name__)
+                    a._stage(log, "writer", "failed" if wres == "api_error" else "warning",
+                             f"Aday {c['id']}: {wres}",
+                             meta={"call_status": "failed" if wres == "api_error" else "completed",
+                                   "outcome": wres, "error_type": type(exc).__name__,
+                                   "call_seconds": writer_call_seconds, **cand_meta})
+                    continue
+                writer_call_seconds = round(max(0.0, time.perf_counter() - writer_call_started), 6)
+                c["writer_call_seconds"] = writer_call_seconds
+                a._stage(log, "writer", "done", f"Aday {c['id']}: model çağrısı tamamlandı",
+                         meta={"call_status": "completed", "call_seconds": writer_call_seconds, **cand_meta})
+                validation_started = time.perf_counter()
+
+                def _finish_validation(status, detail, **extra):
+                    val_sec = round(max(0.0, time.perf_counter() - validation_started), 6)
+                    c["writer_validation_seconds"] = val_sec
+                    a._stage(log, "writer", status, detail,
+                             meta={"call_status": "completed", "call_seconds": writer_call_seconds,
+                                   "validation_seconds": val_sec, **cand_meta, **extra})
+
+                try:
                     validate_structured_output(script, a.SCRIPT_WRITER_SCHEMA, "Writer")
                     script = a._scripti_tts_icin_hazirla(a._kapanis_sorusunu_ayristir(script, log), fact, log, mode)
                     if not script.get("segments"):
                         raise ValueError("Boş senaryo")
-                    c.update(script=script, writer_model=model)
+                    c.update(script=script, writer_model=model, writer_result="received")
                 except Exception as exc:
-                    c.update(rejection_reason="writer_unverified", error_type=type(exc).__name__)
+                    if isinstance(exc, StructuredOutputValidationError):
+                        wres = "schema_error"
+                    elif "Boş senaryo" in str(exc):
+                        wres = "empty_response"
+                    else:
+                        wres = "validation_error"
+                    c.update(rejection_reason="writer_unverified", writer_result=wres, error_type=type(exc).__name__)
+                    _finish_validation("warning", f"Aday {c['id']}: {wres}",
+                                       outcome=wres, error_type=type(exc).__name__)
                     continue
                 words = a._kelime_sayisi(a._senaryo_metni(script))
                 c["word_count"] = words
                 if (words < minimum or words > maximum) and abs(words - target) / float(target or 1) > a.VOICE_WORD_TOLERANCE_RATIO:
                     c["rejection_reason"] = "word_count_outside_tolerance"
+                    _finish_validation("warning", f"Aday {c['id']}: çağrı tamamlandı; kelime toleransı dışında",
+                                       outcome="validation_failed", reason="word_count_outside_tolerance")
                     continue
                 if mode == "DUO":
                     rhythm = a._duo_ritim_kontrolu(script)
                     c["rhythm_check"] = rhythm
                     if not rhythm["passed"]:
                         c["rejection_reason"] = "rhythm_gate_failed"
+                        _finish_validation("warning", f"Aday {c['id']}: çağrı tamamlandı; ritim kapısı reddi",
+                                           outcome="validation_failed", reason="rhythm_gate_failed")
                         continue
                     if {str(s.get("speaker", "")).lower() for s in script["segments"]} != {"female", "male"}:
                         c["rejection_reason"] = "duo_speakers_invalid"
+                        _finish_validation("warning", f"Aday {c['id']}: çağrı tamamlandı; DUO konuşmacı geçersiz",
+                                           outcome="validation_failed", reason="duo_speakers_invalid")
                         continue
+                _finish_validation("done", f"Aday {c['id']}: çağrı tamamlandı; doğrulandı", outcome="validated")
                 critic = None
+                first_critic_error = None
+                c["critic_attempts"] = 0
+                c["critic_retry_called"] = False
                 for attempt in range(2):
                     metrics["critic_calls"][label] += 1
+                    c["critic_attempts"] += 1
                     if attempt:
                         metrics["critic_retries"] += 1
+                        c["critic_retry_called"] = True
                     try:
-                        a._stage(log, "critic", "running", f"Aday {c['id']}")
-                        critic = _critic(router, c, video, fact, hook, log)
-                        a._stage(log, "critic", "done", f"Aday {c['id']} değerlendirildi")
+                        a._stage(log, "critic", "running", f"Aday {c['id']}",
+                                 meta={"call_status": "running", **cand_meta})
+                        critic = a._run_timed(
+                            log, f"Aday Critic ({c['id']})",
+                            lambda: _critic(router, c, video, fact, hook, log),
+                        )
+                        if first_critic_error:
+                            c["critic_first_error"] = first_critic_error
+                        c.pop("error_type", None)
+                        c.pop("critic_error_reason", None)
                         break
                     except Exception as exc:
-                        a._stage(log, "critic", "failed", f"Aday {c['id']} doğrulanamadı")
-                        c.update(rejection_reason="critic_unverified", error_type=type(exc).__name__)
+                        reason = a._critic_hata_nedeni(exc)
+                        if not first_critic_error:
+                            first_critic_error = f"{reason}:{type(exc).__name__}"
+                        c.update(rejection_reason="critic_unverified", critic_error_reason=reason, error_type=type(exc).__name__)
+                        a._stage(log, "critic", "failed" if reason == "api_error" else "unverified",
+                                 f"Aday {c['id']}: doğrulanamadı ({reason})",
+                                 meta={"call_status": "failed" if reason == "api_error" else "completed",
+                                       "outcome": reason, "error_type": type(exc).__name__, **cand_meta})
                 if critic is None:
                     continue
                 c["critic"] = critic
                 if _fact_lock_contradiction(script, fact):
                     c.update(approved=False, rejection_reason="fact_lock_contradiction")
+                    a._stage(log, "critic", "done", f"Aday {c['id']}: Fact Lock çelişkisi (red)",
+                             meta={"call_status": "completed", "outcome": "fact_lock_contradiction", **cand_meta})
                     continue
                 c["approved"] = critic["approved"]
                 c["rejection_reason"] = "" if c["approved"] else (
                     "unsafe" if critic["safety"] == "UNSAFE" else
                     "safety_unverified" if critic["safety"] == "UNKNOWN" else "quality_rejected")
+                if c["approved"]:
+                    a._stage(log, "critic", "done", f"Aday {c['id']}: onaylandı (skor {critic.get('score', '?')})",
+                             meta={"call_status": "completed", "outcome": "approved", **cand_meta})
+                elif c["rejection_reason"] == "safety_unverified":
+                    a._stage(log, "critic", "unverified", f"Aday {c['id']}: güvenlik doğrulanamadı (red)",
+                             meta={"call_status": "completed", "outcome": "safety_unverified", **cand_meta})
+                else:
+                    a._stage(log, "critic", "done",
+                             f"Aday {c['id']}: reddedildi ({c['rejection_reason']}, skor {critic.get('score', '?')})",
+                             meta={"call_status": "completed", "outcome": c["rejection_reason"], **cand_meta})
+
+    total_candidates = len(candidates)
+    writer_api_failed = sum(1 for c in candidates if c.get("writer_result") == "api_error")
+    writer_validated = sum(1 for c in candidates if c.get("writer_result") == "received"
+                           and c.get("rejection_reason") not in {"word_count_outside_tolerance", "rhythm_gate_failed", "duo_speakers_invalid"})
+    writer_rejected = total_candidates - writer_api_failed - writer_validated
+    writer_call_samples = [c["writer_call_seconds"] for c in candidates if isinstance(c.get("writer_call_seconds"), (int, float))]
+    writer_val_samples = [c["writer_validation_seconds"] for c in candidates if isinstance(c.get("writer_validation_seconds"), (int, float))]
+    metrics["writer_call_seconds"] = round(sum(writer_call_samples), 6) if writer_call_samples else None
+    metrics["writer_validation_seconds"] = round(sum(writer_val_samples), 6) if writer_val_samples else None
+    if total_candidates:
+        writer_status = (
+            "failed" if writer_api_failed == total_candidates
+            else "warning" if (writer_api_failed > 0 or writer_validated == 0)
+            else "done"
+        )
+        writer_summary_meta = {
+            "outcome": "summary",
+            "candidate_count": total_candidates,
+            "eligible_count": writer_validated,
+        }
+        if metrics["writer_call_seconds"] is not None:
+            writer_summary_meta["call_seconds"] = metrics["writer_call_seconds"]
+        if metrics["writer_validation_seconds"] is not None:
+            writer_summary_meta["validation_seconds"] = metrics["writer_validation_seconds"]
+        a._stage(log, "writer", writer_status,
+                 f"{total_candidates - writer_api_failed}/{total_candidates} çağrı tamamlandı; "
+                 f"{writer_validated} doğrulandı, {writer_rejected} teknik red",
+                 meta=writer_summary_meta)
+    critic_attempted = [c for c in candidates if c.get("critic_attempts")]
+    critic_evaluated = [c for c in critic_attempted if isinstance(c.get("critic"), dict)]
+    critic_approved = sum(1 for c in critic_evaluated if c.get("approved"))
+    critic_unverified = len(critic_attempted) - len(critic_evaluated)
+    critic_api_failed = sum(1 for c in critic_attempted if c.get("critic") is None and c.get("critic_error_reason") == "api_error")
+    if not critic_attempted:
+        a._stage(log, "critic", "skipped", "Geçerli aday olmadığı için çağrılmadı",
+                 meta={"call_status": "skipped", "outcome": "not_run", "candidate_count": 0})
+    else:
+        critic_parts = [f"{len(critic_evaluated)} değerlendirildi ({critic_approved} onay, {len(critic_evaluated) - critic_approved} red)"]
+        if critic_unverified:
+            critic_parts.append(f"{critic_unverified} doğrulanamadı")
+        critic_summary_status = (
+            "done" if (critic_approved > 0 and critic_unverified == 0)
+            else "warning" if len(critic_evaluated) > 0
+            else "failed" if critic_api_failed == len(critic_attempted)
+            else "unverified"
+        )
+        a._stage(log, "critic", critic_summary_status, ", ".join(critic_parts),
+                 meta={"outcome": "summary", "candidate_count": len(critic_attempted), "eligible_count": critic_approved})
+
     finalists = [c for c in candidates if c["approved"]]
     for candidate in candidates:
         if not candidate.get("approved"):
             candidate["rejection_category"] = _rejection_category(candidate)
     if finalists:
-        decision = _selector(router, finalists, video, fact, log, metrics)
+        decision = _selector(router, finalists, video, fact, log, metrics, trigger="initial")
         selected = next(c for c in finalists if c["id"] == decision["winner_id"])
         status = "approved"
     else:
-        decision = _recover(router, candidates, video, fact, log, metrics)
+        decision = _recover(router, candidates, video, fact, log, metrics, trigger="final_fallback")
         for verdict in decision.get("assessments", []):
             candidate = next((c for c in candidates if c["id"] == verdict["id"]), None)
             if candidate is not None:
@@ -511,7 +708,7 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
         selected = next((c for c in candidates if c["id"] == decision.get("winner_id")), None)
         status = "fallback_selected" if selected is not None else "no_safe_candidate"
     metrics["api_retries"] = sum(max(0, count - 1) for count in attempts.values())
-    metrics["duration_seconds"] = round(time.monotonic() - started, 3)
+    metrics["duration_seconds"] = round(time.perf_counter() - started, 3)
     return {"status": status, "selected": selected, "decision": decision, "candidates": candidates, "metrics": metrics}
 
 
@@ -521,6 +718,10 @@ def select_remaining(router, previous, video, fact, log, qa_feedback):
     No new Writer candidates are created: the two rounds are a per-video budget,
     not a per-QA-pass budget. Final QA must assess the replacement independently.
     """
+    from core import agentic as a
+    started = time.perf_counter()
+    attempts = {}
+    log = _wrap_tracked_log(log, attempts)
     old = previous.get("selected") or {}
     old_id = old.get("id")
     rejected_ids = set(previous.get("qa_rejected_ids") or []) | ({old_id} if old_id else set())
@@ -529,14 +730,37 @@ def select_remaining(router, previous, video, fact, log, qa_feedback):
         return hashlib.sha256(_spoken_key(script).encode("utf-8")).hexdigest()
     if _spoken_key(old.get("script")):
         rejected_hashes.add(text_hash(old.get("script")))
-    previous = {**previous, "qa_rejected_ids": sorted(rejected_ids), "qa_rejected_hashes": sorted(rejected_hashes)}
+    decision_history = list(previous.get("decision_history") or [])
+    if isinstance(previous.get("decision"), dict):
+        decision_history.append(dict(previous["decision"]))
+    previous = {**previous, "qa_rejected_ids": sorted(rejected_ids),
+                "qa_rejected_hashes": sorted(rejected_hashes), "decision_history": decision_history}
     finalists = [c for c in previous.get("candidates", []) if c.get("approved")
                  and c.get("id") not in rejected_ids and text_hash(c.get("script")) not in rejected_hashes]
     metrics = dict(previous.get("metrics") or {})
+    metrics["reselection_calls"] = int(metrics.get("reselection_calls") or 0) + 1
+
+    def _finish_metrics():
+        elapsed = round(time.perf_counter() - started, 3)
+        metrics["reselection_duration_seconds"] = round(float(metrics.get("reselection_duration_seconds") or 0.0) + elapsed, 3)
+        if isinstance(metrics.get("duration_seconds"), (int, float)):
+            metrics["duration_seconds"] = round(float(metrics["duration_seconds"]) + elapsed, 3)
+        new_retries = sum(max(0, count - 1) for count in attempts.values())
+        if isinstance(metrics.get("api_retries"), int):
+            metrics["api_retries"] += new_retries
+        elif attempts:
+            metrics["api_retries"] = new_retries
+
     if not finalists:
+        a._stage(log, "selector", "failed", "QA reddi sonrası alternatif finalist yok",
+                 meta={"call_status": "skipped", "trigger": "qa_reselection",
+                       "outcome": "no_alternative", "candidate_count": 0})
+        _finish_metrics()
         return {**previous, "status": "qa_rejected_no_alternative", "selected": None,
-                "decision": {"source": "none", "reason": "Final QA reddi sonrası başka onaylı aday yok."},
+                "decision": {"source": "none", "trigger": "qa_reselection", "candidate_count": 0,
+                             "reason": "Final QA reddi sonrası başka onaylı aday yok."},
                 "metrics": metrics}
-    decision = _selector(router, finalists, video, fact, log, metrics, qa_feedback=qa_feedback)
+    decision = _selector(router, finalists, video, fact, log, metrics, qa_feedback=qa_feedback, trigger="qa_reselection")
+    _finish_metrics()
     return {**previous, "selected": next(c for c in finalists if c["id"] == decision["winner_id"]),
             "decision": decision, "metrics": metrics, "status": "approved"}
