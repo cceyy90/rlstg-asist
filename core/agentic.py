@@ -40,7 +40,6 @@ from core.config import KAPAK_MODELLERI
 from core.anlati_ekseni import anlati_ekseni_talimati, gozlem_ayrim_bloku
 from core.fiyat_kilidi import fiyat_talimati
 from core.duo_audio import duo_ses_uret
-from core.gemini_observation import observe_agent
 from core.production_metrics import diagnostic, diagnostic_context, tts_invocation, tts_measurement, tts_result, wav_duration
 from core.tts_delivery import (
     dusunce_bloklarini_birlestir, replik_tts_hazirla,
@@ -55,116 +54,11 @@ from core.otv_kilidi import (
 )
 
 
-def _ajan_gozlemi(router, log, agent, call_kind, outcome, **extra):
-    """Agent outcome observation. Does not call a model or change a decision."""
-    try:
-        observe_agent(router, log, agent, call_kind, outcome, **extra)
-    except Exception:
-        return
-
-
-def _stage(log, name, status, detail="", meta=None):
+def _stage(log, name, status, detail=""):
     """Optional best-effort UI observation, never part of production decisions."""
     callback = diagnostic(getattr, log, "stage", None)
     if callable(callback):
-        if meta is not None and diagnostic(getattr, callback, "accepts_meta", False):
-            diagnostic(callback, name, status, detail, meta=meta)
-        else:
-            diagnostic(callback, name, status, detail)
-
-
-def _selection_duo_candidate_diagnostics(selection):
-    """Build script-free DUO candidate diagnostics from dual-format selection."""
-    if not isinstance(selection, dict):
-        return []
-    raw_candidates = selection.get("candidates")
-    if not isinstance(raw_candidates, list):
-        return []
-    selected = selection.get("selected") if isinstance(selection.get("selected"), dict) else {}
-    winner_id = selection.get("winner_id") or selected.get("id")
-    selection_status = str(selection.get("status") or "")
-    diagnostics = []
-    for item in raw_candidates:
-        if not isinstance(item, dict):
-            continue
-        cid = str(item.get("id") or "")
-        fmt = str(item.get("format") or item.get("mode") or "").strip().upper()
-        if fmt != "DUO" and not cid.upper().startswith("DUO-"):
-            continue
-        rejection = str(item.get("rejection_reason") or "")
-        writer_result = item.get("writer_result")
-        if not writer_result:
-            if rejection == "writer_unverified":
-                err = str(item.get("error_type") or "")
-                writer_result = "schema_error" if ("Schema" in err or "Validation" in err) else "api_error"
-            else:
-                writer_result = "received"
-        critic = item.get("critic") if isinstance(item.get("critic"), dict) else None
-        critic_status = str((critic or {}).get("status") or "").strip().lower()
-        critic_attempts = item.get("critic_attempts")
-        if not isinstance(critic_attempts, int):
-            critic_attempts = 1 if (critic is not None or rejection == "critic_unverified") else 0
-        critic_called = bool(critic is not None or critic_attempts > 0 or rejection == "critic_unverified")
-        critic_evaluated = critic_called and critic_status in {"approved", "rejected"}
-        critic_not_called_reason = "" if critic_called else (rejection or "not_called")
-        if cid and cid == winner_id and selection_status in {"approved", "fallback_selected"}:
-            decision = "accepted"
-        elif item.get("approved"):
-            decision = "approved_not_selected"
-        else:
-            decision = "rejected"
-        entry = {
-            "candidate_number": len(diagnostics) + 1,
-            "candidate_id": cid or f"DUO-{len(diagnostics) + 1}",
-            "round": item.get("round"),
-            "mode": item.get("mode") or "DUO",
-            "writer_model": item.get("writer_model"),
-            "writer_result": writer_result,
-            "writer_error_type": item.get("error_type") if writer_result != "received" else None,
-            "word_count": item.get("word_count"),
-            "rhythm_check": dict(item["rhythm_check"]) if isinstance(item.get("rhythm_check"), dict) else None,
-            "critic_called": critic_called,
-            "critic_attempted": critic_attempts,
-            "critic_api_calls": critic_attempts,
-            "critic_evaluated": critic_evaluated,
-            "critic_unverified": critic_called and not critic_evaluated,
-            "critic_retry_called": bool(item.get("critic_retry_called") or critic_attempts > 1),
-            "critic_skipped_attempts": int(item.get("critic_skipped_attempts") or 0),
-            "critic_not_called_reason": critic_not_called_reason,
-            "decision": decision,
-            "rejection_reason": rejection,
-            "rejection_category": item.get("rejection_category"),
-        }
-        if selection_status == "fallback_selected" and decision == "accepted":
-            entry["selected_via"] = "fallback_recovery"
-        if critic is not None:
-            entry["critic"] = {k: v for k, v in critic.items() if k != "script"}
-        elif critic_called:
-            entry["critic"] = {
-                "status": "unverified",
-                "reason": item.get("critic_error_reason") or "critic_unverified",
-            }
-        if item.get("critic_first_error"):
-            entry["critic_first_error"] = item.get("critic_first_error")
-        if isinstance(item.get("round_one_assessment"), dict):
-            entry["round_one_assessment"] = dict(item["round_one_assessment"])
-        if isinstance(item.get("recovery_assessment"), dict):
-            entry["recovery_assessment"] = dict(item["recovery_assessment"])
-        diagnostics.append(entry)
-    return diagnostics
-
-
-def _selection_duo_bundle(selection_summary, secim, tts_attempts):
-    diag = _selection_duo_candidate_diagnostics(selection_summary)
-    secim_metrics = secim.get("metrics") if isinstance(secim.get("metrics"), dict) else {}
-    duo_wc = (secim_metrics.get("writer_calls") or {}).get("DUO")
-    wc = int(duo_wc) if isinstance(duo_wc, int) and duo_wc > 0 else (len(diag) if diag else None)
-    return diag, {
-        "writer_calls": wc,
-        "candidate_budget": 6 if diag else None,
-        "candidate_count": len(diag) if diag else None,
-        "tts_attempts": tts_attempts,
-    }
+        diagnostic(callback, name, status, detail)
 
 
 def _metni_kilide_cek(metin, fact_state):
@@ -262,27 +156,23 @@ def _safe_result_summary(value):
 
 def _run_timed(log, label, callback):
     """Actions loguna başlangıç/bitiş/hata süresi yazan ortak ölçüm katmanı."""
-    observed = (
-        "writer" if "Script Writer Ajan" in label else
-        "critic" if "Critic Ajan" in label else None
-    )
+    observed = ("writer" if "Script Writer Ajan" in label else
+                "critic" if "Critic Ajan" in label else None)
     if observed:
-        _stage(log, observed, "running", "Model çağrısı", meta={"call_status": "running"})
+        _stage(log, observed, "running", "Model çağrısı")
     started = time.perf_counter()
     log(f"⏱️ START | {label}")
     try:
         result = callback()
     except Exception as exc:
         if observed:
-            _stage(log, observed, "failed", "Model çağrısı başarısız",
-                   meta={"call_status": "failed", "error_type": type(exc).__name__})
+            _stage(log, observed, "failed", "Model çağrısı başarısız")
         elapsed = time.perf_counter() - started
         log(f"⏱️ FAIL  | {label} | {elapsed:.2f}s ({elapsed/60:.2f} dk) | {type(exc).__name__}: {str(exc)[:180]}")
         raise
     elapsed = time.perf_counter() - started
     if observed:
-        _stage(log, observed, "done", "Çağrı tamamlandı; kalite kararı ayrı",
-               meta={"call_status": "completed"})
+        _stage(log, observed, "done", "Çağrı tamamlandı; kalite kararı ayrı")
     log(f"⏱️ END   | {label} | {elapsed:.2f}s ({elapsed/60:.2f} dk) | {_safe_result_summary(result)}")
     return result
 
@@ -1225,14 +1115,7 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
             "text'te yalnız izleyicinin duyması gereken kelimeler olsun.\n"
             f"{final_kurali}"
             f"🚨 SÜRE SÖZLEŞMESİ: Video {float(sure_saniye or 0):.0f} saniye. {hedef_kelime_bilgisi or 'Seslendirme video süresine uygun uzunlukta olmalı.'} "
-            "Kısa senaryo YASAK: bu hedefin belirgin şekilde altında kalan senaryo otomatik REDDEDİLİR ve yeniden yazdırılır. "
-            "HEDEF ARALIK HER İKİ YÖNDEN ZORUNLU: verilen minimum ve maksimum kelime sınırlarının İKİSİ de bağlayıcıdır; "
-            "metni hedefe yakın uzunlukta üret. Maksimumu aşan metin, minimumun altında kalan metin kadar geçersizdir: "
-            "aynı şekilde otomatik REDDEDİLİR ve yeniden yazdırılır. "
-            "Hedefi geçmek için gereksiz açıklama ekleme, aynı fikri farklı cümlelerle tekrarlama veya uzun diyalog "
-            "turlarıyla metni şişirme; dolgu cümle, tekrar ve keyfi uzun turlar geçerli kelime üretimi sayılmaz. "
-            "Uzunluk ayarı yaparken DUO düşünce bloklarını, konuşmacı karşılıklılığını ve doğal diyalog kurallarını bozma; "
-            "anlatı akışı ve Fact Lock sadakati korunur.\n"
+            "Kısa senaryo YASAK: bu hedefin belirgin şekilde altında kalan senaryo otomatik REDDEDİLİR ve yeniden yazdırılır.\n"
             f"{segment_butcesi}\n"
         )
     if independent_candidate:
@@ -1263,21 +1146,10 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
         kullanici_notu_icerik(kullanici_notu),
         f"VIDEO SÜRESİ: {sure_saniye} saniye"
     )
-    try:
-        result = _run_timed(
-            log, "📝 Script Writer Ajan (Senaryo Yazımı)" if mevcut_script is None else "📝 Script Writer Ajan (Senaryo Uzatma)",
-            lambda: router.metin_uret(content, prompt, SCRIPT_WRITER_SCHEMA, log, arama_kullan=False),
-        )
-    except Exception as exc:
-        outcome = "schema_error" if isinstance(exc, StructuredOutputValidationError) else "api_error"
-        _ajan_gozlemi(router, log, "writer", "called", outcome, error_type=type(exc).__name__)
-        raise
-    state = result[0] if isinstance(result, tuple) and result else result
-    if isinstance(state, dict) and not state.get("segments"):
-        _ajan_gozlemi(router, log, "writer", "called", "empty_response")
-    else:
-        _ajan_gozlemi(router, log, "writer", "called", "valid_response")
-    return result
+    return _run_timed(
+        log, "📝 Script Writer Ajan (Senaryo Yazımı)" if mevcut_script is None else "📝 Script Writer Ajan (Senaryo Uzatma)",
+        lambda: router.metin_uret(content, prompt, SCRIPT_WRITER_SCHEMA, log, arama_kullan=False),
+    )
 
 
 def _critic_calistir(router, script_state, hook_state, log, qa_geri_bildirimi="", mod="DUO", video_state=None, fact_state=None, ritim_sonucu=None):
@@ -1622,9 +1494,6 @@ def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, e
     """Critic'i mevcut isteğe bağlı-ajan yük politikasıyla çalıştırır; sonuç asla fail-open değildir."""
     if _asiri_yukte_atla_mi(router, atlanabilir=True):
         log("⏭️ 🔥 Critic Ajan atlandı: API yakın zamanda aşırı yük verdi; senaryo onaylanmadı.")
-        _stage(log, "critic", "skipped", "Aşırı yük nedeniyle atlandı (onaylanmadı)",
-               meta={"call_status": "skipped", "outcome": "overload_skip"})
-        _ajan_gozlemi(router, log, "critic", "skipped", "overload_skip", skip_reason="overload_skip")
         return {"status": "skipped", "reason": "overload_skip", "evaluations": 0}
     try:
         with _istege_bagli_router_baglami(router):
@@ -1640,18 +1509,11 @@ def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, e
             f"⚠️ 🔥 Critic Ajan kullanılamadı ({reason}); senaryo onaylanmadı: "
             f"{type(exc).__name__}: {str(exc)[:160]}"
         )
-        _stage(log, "critic", "failed" if reason == "api_error" else "unverified",
-               f"Doğrulanamadı ({reason}); onaylanmadı",
-               meta={"call_status": "failed" if reason == "api_error" else "completed",
-                     "outcome": reason, "error_type": type(exc).__name__})
-        _ajan_gozlemi(router, log, "critic", "called", reason, error_type=type(exc).__name__)
         return {"status": "unverified", "reason": reason, "evaluations": evaluation}
 
     state, reason = _critic_yanitini_dogrula(raw_state, mod=mod)
     if reason is not None:
         log(f"⚠️ Critic yanıtı geçersiz ({reason}); senaryo onaylanmadı.")
-        _stage(log, "critic", "unverified", f"Çağrı tamamlandı; yanıt geçersiz ({reason}), onaylanmadı",
-               meta={"call_status": "completed", "outcome": reason})
         return {"status": "unverified", "reason": reason, "evaluations": evaluation}
     if state["approved"]:
         reason = ""
@@ -1661,10 +1523,6 @@ def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, e
         reason = "score_below_threshold"
     else:
         reason = "critic_rejected"
-    _stage(log, "critic", "done" if state["approved"] else "warning",
-           f"Onaylandı (skor {state['score']})" if state["approved"] else f"Reddedildi ({reason}, skor {state['score']})",
-           meta={"call_status": "completed", "outcome": "approved" if state["approved"] else "rejected", "reason": reason})
-    _ajan_gozlemi(router, log, "critic", "called", "valid_response")
     result = {
         "status": "approved" if state["approved"] else "rejected",
         "reason": reason,
@@ -1965,35 +1823,15 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
         from core.candidate_selection import select_candidates, select_remaining
         solo_mode = "SOLO_MALE" if str(legacy_voice).strip().lower() == "charon" else "SOLO_FEMALE"
         onceki_secim = baglam.get("candidate_selection")
-        is_reselection = bool(qa_geri_bildirimi and isinstance(onceki_secim, dict))
-        _stage(log, "candidates", "running",
-               "QA reddi sonrası alternatif finalist seçimi" if is_reselection else "Aday üretimi ve seçimi",
-               meta={"trigger": "qa_reselection" if is_reselection else "initial"})
-        if is_reselection:
+        _stage(log, "candidates", "running", "Aday üretimi ve seçimi")
+        if qa_geri_bildirimi and isinstance(onceki_secim, dict):
             secim = select_remaining(router, onceki_secim, video_state, fact_state, log, qa_geri_bildirimi)
         else:
             secim = select_candidates(router, video_state, fact_state, editorial_state,
                                        hook_state, detective_state, sure_saniye, solo_mode, log,
                                        production_notes=kullanici_notu, qa_feedback=qa_geri_bildirimi)
-        secim_status = str(secim.get("status") or "Bilinmiyor")
-        secim_decision = secim.get("decision") if isinstance(secim.get("decision"), dict) else {}
-        secim_source = str(secim_decision.get("source") or "")
-        kazanan_id = ((secim.get("selected") or {}).get("id") if isinstance(secim.get("selected"), dict) else None) or ""
-        if secim_status == "approved" and secim_source == "deterministic_fallback":
-            _stage(log, "candidates", "warning",
-                   f"Onaylandı (deterministik seçici yedek{': ' + kazanan_id if kazanan_id else ''})",
-                   meta={"outcome": "approved_deterministic_selector", "source": secim_source, "candidate_id": kazanan_id})
-        elif secim_status == "approved":
-            _stage(log, "candidates", "done",
-                   f"Onaylandı{': ' + kazanan_id if kazanan_id else ''}",
-                   meta={"outcome": "approved", "source": secim_source or "ai", "candidate_id": kazanan_id})
-        elif secim_status == "fallback_selected":
-            _stage(log, "candidates", "warning",
-                   f"Güvenli fallback seçildi{': ' + kazanan_id if kazanan_id else ''}",
-                   meta={"outcome": "fallback_selected", "source": secim_source, "candidate_id": kazanan_id})
-        else:
-            _stage(log, "candidates", "failed", secim_status,
-                   meta={"outcome": secim_status, "source": secim_source})
+        _stage(log, "candidates", "done" if secim.get("status") == "approved" else
+               "warning" if secim.get("status") == "fallback_selected" else "failed", str(secim.get("status") or "Bilinmiyor"))
         baglam["candidate_selection"] = secim
         kazanan = secim.get("selected")
         if secim["status"] not in {"approved", "fallback_selected"}:
@@ -2003,19 +1841,12 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             fallback_mode = (kazanan or {}).get("mode") or "SOLO_FEMALE"
             summary = {k: v for k, v in secim.items() if k != "selected"}
             summary["winner_id"] = (kazanan or {}).get("id")
-            duo_diag, duo_metrics = _selection_duo_bundle(summary, secim, len(tts_history))
-            failed_script = {
-                "status": "quality_failed", "contract": {"mode": fallback_mode},
-                "segments": fallback_script.get("segments") or [], "selection": summary,
-                "tts_measurements": list(tts_history), "tts_selected_index": None,
-                "quality_failure": {"reason": secim["status"], "target": "VOICEOVER_FAIL"},
-            }
-            if duo_diag:
-                failed_script["candidate_diagnostics"] = duo_diag
-                failed_script["production_metrics"] = duo_metrics
             return ({"seslendirme_metni": fallback_text}, "agentic",
                     {"mode": fallback_mode},
-                    failed_script,
+                    {"status": "quality_failed", "contract": {"mode": fallback_mode},
+                     "segments": fallback_script.get("segments") or [], "selection": summary,
+                     "tts_measurements": list(tts_history), "tts_selected_index": None,
+                     "quality_failure": {"reason": secim["status"], "target": "VOICEOVER_FAIL"}},
                     False, None, fallback_mode, "", {})
         mod = kazanan["mode"]
     else:
@@ -2106,7 +1937,6 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     f"❌ DUO Writer aday bütçesi tükendi ({duo_writer_cagri_sayisi}/{DUO_MAKS_ADAY}); "
                     "ek replik yazımı yapılmıyor."
                 )
-                _ajan_gozlemi(router, log, "writer", "skipped", "not_called", skip_reason="writer_budget")
                 break
             eski_script = _kapanis_sorusunu_ayristir(dict(script_state), log)
             eski_segments = [seg for seg in (eski_script.get("segments") or []) if isinstance(seg, dict) and str(seg.get("text") or "").strip()]
@@ -2152,7 +1982,6 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     f"❌ DUO Writer aday bütçesi tükendi ({duo_writer_cagri_sayisi}/{DUO_MAKS_ADAY}); "
                     "yeni senaryo yazılmıyor."
                 )
-                _ajan_gozlemi(router, log, "writer", "skipped", "not_called", skip_reason="writer_budget")
                 break
             try:
                 script_state, model_script = _script_writer_calistir(
@@ -2214,8 +2043,6 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     "critic_not_called_reason": "writer_api_error" if writer_error else "",
                 }
                 if writer_error:
-                    _stage(log, "writer", "failed", f"Model çağrısı başarısız ({type(writer_error).__name__})",
-                           meta={"call_status": "failed", "outcome": "api_error", "error_type": type(writer_error).__name__})
                     critic_durumu = {
                         "status": "unverified", "reason": "writer_api_error",
                         "evaluations": critic_cagri_sayisi,
@@ -2225,8 +2052,6 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     break
                 script_state = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
                 if not script_state.get("segments"):
-                    _stage(log, "writer", "warning", "Çağrı tamamlandı; boş senaryo döndü",
-                           meta={"call_status": "completed", "outcome": "empty_response"})
                     candidate["writer_result"] = "empty_response"
                     candidate["critic_not_called_reason"] = "writer_empty_response"
                     critic_durumu = {
@@ -2240,8 +2065,6 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 candidate["rhythm_check"] = dict(rhythm_check)
                 rhythm_failed = not rhythm_check["passed"]
                 if rhythm_failed:
-                    _stage(log, "writer", "warning", "Çağrı tamamlandı; ritim kapısında reddedildi",
-                           meta={"call_status": "completed", "outcome": "validation_failed", "reason": "rhythm_gate_failed"})
                     candidate["critic_not_called_reason"] = "rhythm_gate_failed"
                     # AYNI YAPI TEKRARI: önceki aday(lar) da aynı ritim
                     # imzasıyla (aynı blok/tümü tek cümle) reddedildiyse Writer'a
@@ -2422,7 +2245,6 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                         f"❌ DUO Writer aday bütçesi tükendi ({duo_writer_cagri_sayisi}/{DUO_MAKS_ADAY}); "
                         "yeni aday yazılmıyor."
                     )
-                    _ajan_gozlemi(router, log, "writer", "skipped", "not_called", skip_reason="writer_budget")
                     break
                 try:
                     yeni, model_script = _script_writer_calistir(
@@ -2666,24 +2488,6 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 "tts_tag": "[vurgulu]",
             })
 
-        selection_summary = None
-        if secim is not None:
-            selection_summary = {k: v for k, v in secim.items() if k != "selected"}
-            selection_summary["winner_id"] = secim["selected"]["id"]
-        if secim is not None and mod == "DUO":
-            resolved_duo_diagnostics, resolved_metrics = _selection_duo_bundle(selection_summary, secim, tts_deneme_sayisi)
-        elif mod == "DUO":
-            resolved_duo_diagnostics = duo_candidate_diagnostics
-            resolved_metrics = {
-                "writer_calls": duo_writer_cagri_sayisi,
-                "candidate_budget": DUO_MAKS_ADAY,
-                "candidate_count": len(duo_candidate_diagnostics),
-                "tts_attempts": tts_deneme_sayisi,
-            }
-        else:
-            resolved_duo_diagnostics = []
-            resolved_metrics = {"writer_calls": None, "candidate_budget": None, "candidate_count": None, "tts_attempts": tts_deneme_sayisi}
-
         duo_script = {
             "status": "ready" if tts_segments else "fallback",
             "segments": tts_segments,
@@ -2691,15 +2495,21 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             "conversation_design": {},
             "critic": dict(critic_durumu) if mod == "DUO" else {k: v for k, v in critic_durumu.items() if k != "feedback"},
             "rhythm_check": rhythm_check,
-            "candidate_diagnostics": resolved_duo_diagnostics,
+            "candidate_diagnostics": duo_candidate_diagnostics if mod == "DUO" else [],
             "tts_measurements": list(tts_history), "tts_selected_index": None,
             # BULGU D teşhisi: Writer çağrısı, gerçek aday sayısı ve TTS denemesi
             # AYRI raporlanır. TTS yeniden denemesi yeni aday değildir.
-            "production_metrics": resolved_metrics,
+            "production_metrics": {
+                "writer_calls": duo_writer_cagri_sayisi if mod == "DUO" else None,
+                "candidate_budget": DUO_MAKS_ADAY if mod == "DUO" else None,
+                "candidate_count": len(duo_candidate_diagnostics) if mod == "DUO" else None,
+                "tts_attempts": tts_deneme_sayisi,
+            },
             "model": "agentic"
         }
-        if selection_summary is not None:
-            duo_script["selection"] = selection_summary
+        if secim is not None:
+            duo_script["selection"] = {k: v for k, v in secim.items() if k != "selected"}
+            duo_script["selection"]["winner_id"] = secim["selected"]["id"]
         if rhythm_failed:
             duo_script["quality_failure"] = {
                 "reason": "duo_rhythm_revision_failed",
@@ -2831,19 +2641,11 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             measurement = {"status": "unknown", "agentic_invocation": len(tts_history) + 1, "format": mod}
         tts_history.append(measurement)
         duo_script["tts_measurements"] = list(tts_history)
-        _stage(log, "tts", "running", meta={"call_status": "running", "mode": mod})
+        _stage(log, "tts", "running")
         with diagnostic_context(tts_invocation, measurement):
             ok, info, mod_tts = _duo_ses_veya_legacy_uret(router, duo_script, full_text, legacy_voice, log, ses_dosyasi)
+        _stage(log, "tts", "done" if ok else "failed")
         diagnostic(tts_result, measurement, ok, info)
-        tts_fallback_used = ok and isinstance(measurement.get("fallback"), dict) and measurement["fallback"].get("status") == "succeeded"
-        if tts_fallback_used:
-            _stage(log, "tts", "warning", f"Yedek TTS ile üretildi ({info})",
-                   meta={"call_status": "completed", "outcome": "legacy_fallback", "mode": mod_tts or mod})
-        elif ok:
-            _stage(log, "tts", "done", "", meta={"call_status": "completed", "outcome": "modern_ok", "mode": mod_tts or mod})
-        else:
-            _stage(log, "tts", "failed", str(info or "")[:120],
-                   meta={"call_status": "failed", "outcome": "failed", "mode": mod})
         if isinstance(duo_script.get("production_metrics"), dict):
             # TTS denemesi sayacı çağrıdan SONRA yazılır: rapor gerçek deneme
             # sayısını gösterir (Writer adayı değildir).
@@ -2870,16 +2672,8 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
 
         _stage(log, "wav", "running")
         uyumlu, ses_suresi, oran = _ses_sure_uyumlu_mu(ses_dosyasi, sure_saniye)
-        if ses_suresi and ses_suresi > 0:
-            wav_status = "done" if uyumlu else "warning"
-            wav_detail = (
-                f"{ses_suresi:.2f} sn (uyumlu, {oran:.2f}x)" if uyumlu
-                else f"{ses_suresi:.2f} sn (oran {oran:.2f}x; tolerans dışı)"
-            )
-            wav_outcome = "within_tolerance" if uyumlu else "ratio_out_of_tolerance"
-        else:
-            wav_status, wav_detail, wav_outcome = "warning", "Süre ölçülemedi", "unavailable"
-        _stage(log, "wav", wav_status, wav_detail, meta={"outcome": wav_outcome})
+        _stage(log, "wav", "done" if ses_suresi and ses_suresi > 0 else "warning",
+               f"{ses_suresi:.2f} sn" if ses_suresi and ses_suresi > 0 else "Süre ölçülemedi")
         diagnostic(wav_duration, measurement, ses_suresi)
         diagnostic(measurement.update, wav_validation="measured" if ses_suresi and ses_suresi > 0 else "unavailable")
         if not ses_suresi or ses_suresi <= 0:

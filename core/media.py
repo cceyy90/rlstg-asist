@@ -41,12 +41,6 @@ except Exception:
     TELEGRAM_VIDEO_MAX_BYTES = 45 * 1024 * 1024
     TELEGRAM_SAFE_MARGIN_MB = 2
 TELEGRAM_AUDIO_BITRATE_LADDER = ["128k", "96k", "64k"]
-# İlk render'ın Telegram limiti altında kalması için VBV tavanı (PR #2).
-# Tavan yalnız içerik CRF'de bütçeyi aşacak kadar ağırsa etkili olur; bu eşiğin
-# üstündeki tavanlar zaten bağlayıcı değildir (-maxrate eklenmez, davranış aynı).
-RENDER_ENCODE_TAVANI_MAKS_KBPS = 12000
-# VBV/mux payı: hedef bütçenin %90'ı (kalan %10 + TELEGRAM_SAFE_MARGIN_MB emniyet).
-RENDER_ENCODE_GUVENLIK_CARPANI = 0.90
 
 def _ffmpeg_yolu_bul() -> str:
     try:
@@ -227,74 +221,6 @@ def medya_raporu(dosya_yolu: str, etiket: str, log_ekle) -> dict:
 def video_suresini_al(video_yolu: str) -> float:
     return float(_ffprobe_bilgi_al(video_yolu).get("duration",0.0))
 
-
-def _bitrate_kbps(deger) -> int:
-    """Bitrate metnini ('192k' / '192000' / 192) kbps tam sayısına çevirir; geçersizse 0.
-
-    Ham bit/s (≥10000) değerleri kbps'ye bölünür: '192000' → 192.
-    """
-    try:
-        metin = str(deger).strip().lower()
-        if metin.endswith("k"):
-            return max(0, int(metin.rstrip("k")))
-        sayi = int(metin)
-        return max(0, sayi // 1000 if sayi >= 10000 else sayi)
-    except Exception:
-        return 0
-
-
-def telegram_video_limit_mb() -> float:
-    """Gönderim limiti (env > core.config > 45 MB); worker ile aynı kaynak."""
-    try:
-        from core.config import TELEGRAM_VIDEO_MAX_MB as varsayilan
-    except Exception:
-        varsayilan = 45
-    try:
-        return float(os.environ.get("TELEGRAM_VIDEO_MAX_MB", str(varsayilan)))
-    except Exception:
-        return float(varsayilan)
-
-
-def render_boyut_plani(hedef_sure: float, limit_mb: float = None) -> dict:
-    """İlk render için Telegram limitine göre video bitrate tavanı (VBV) planı.
-
-    Amaç: CRF VIDEO_CRF ile yapılan İLK encode'un çıktısı limit altında kalsın;
-    ağır videoda ikinci bir CRF sıkıştırma encode'u (CPU + nesil kaybı) çoğu
-    zaman gerekmesin. Kalite CRF ile belirlenir; tavan (maxrate/bufsize) yalnız
-    içerik bütçeyi aşacak kadar ağırsa bağlayıcı olur. Tavan etkisizse
-    (kısa video) maxrate_kbps None döner ve komut mevcut davranışla aynı kalır.
-    """
-    bilgi = {"limit_mb": 0.0, "butce_mb": 0.0, "maxrate_kbps": None, "bufsize_kbps": 0}
-    try:
-        sure = float(hedef_sure or 0.0)
-    except Exception:
-        sure = 0.0
-    limit = float(limit_mb) if limit_mb is not None else telegram_video_limit_mb()
-    bilgi["limit_mb"] = round(limit, 2)
-    if sure <= 0 or limit <= 0:
-        return bilgi
-    butce_mb = min(limit, max(0.5, limit - float(TELEGRAM_SAFE_MARGIN_MB)))
-    bilgi["butce_mb"] = round(butce_mb, 2)
-    toplam_kbps = int(butce_mb * 8192.0 / sure * RENDER_ENCODE_GUVENLIK_CARPANI)
-    video_kbps = toplam_kbps - _bitrate_kbps(FINAL_AUDIO_BITRATE)
-    if video_kbps <= 0:
-        video_kbps = 250
-    if video_kbps >= RENDER_ENCODE_TAVANI_MAKS_KBPS:
-        return bilgi
-    bilgi["maxrate_kbps"] = int(video_kbps)
-    bilgi["bufsize_kbps"] = int(video_kbps * 2)
-    return bilgi
-
-
-def _boyut_plani_argumanlari(boyut_plani) -> list:
-    plan = boyut_plani if isinstance(boyut_plani, dict) else {}
-    kbps = plan.get("maxrate_kbps")
-    if not kbps:
-        return []
-    buf = plan.get("bufsize_kbps") or int(kbps) * 2
-    return ["-maxrate", f"{int(kbps)}k", "-bufsize", f"{int(buf)}k"]
-
-
 def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log_ekle, kapak=None, dikey_filtre=None, altyazi_filtre=None) -> bool:
     if not ses_yolu or not os.path.exists(ses_yolu): return False
     input_bilgi = medya_raporu(video_yolu, "INPUT", log_ekle)
@@ -359,23 +285,15 @@ def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log
         video_filtresi = f"{video_filtresi},{dikey_filtre}"
 
     output_fps = input_bilgi.get("fps") or 30.0
-    # İlk render Telegram limitini dikkate alır: bütçeye sığacak VBV tavanı
-    # (maxrate/bufsize). Etkisizse (kısa video) plan boştur ve komut değişmez.
-    boyut_plani = render_boyut_plani(hedef_sure)
-    if boyut_plani.get("maxrate_kbps"):
-        log_ekle(
-            f"📏 Render boyut planı: hedef ≤ {boyut_plani['limit_mb']:.0f} MB (bütçe {boyut_plani['butce_mb']:.1f} MB), "
-            f"video tavanı {boyut_plani['maxrate_kbps']} kbps (CRF {VIDEO_CRF}, {VIDEO_PRESET})."
-        )
     if kapak:
-        komut = _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps, kapak, altyazi_filtre=altyazi_filtre, boyut_plani=boyut_plani)
+        komut = _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps, kapak, altyazi_filtre=altyazi_filtre)
         log_ekle(f"🎬 Kapak sekansı: {KAPAK_DONUK_SANIYE:.1f}s donuk kapak → {KAPAK_GECIS_SANIYE:.1f}s '{KAPAK_GECIS_EFEKTI}' geçişi → video; başlık {KAPAK_YAZI_SANIYE:.1f}s'ye kadar ekranda.")
     else:
         if altyazi_filtre:
             # Altyazı zamanları nihai çıktı zaman çizelgesindedir (ses t=0'da başlar);
             # filtre hız/dikey kompozisyondan SONRA, zincirin sonunda uygulanır.
             video_filtresi = f"{video_filtresi},{altyazi_filtre}"
-        komut = _senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps, boyut_plani=boyut_plani)
+        komut = _senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps)
     if altyazi_filtre:
         log_ekle("🔤 Altyazı filtresi render'a eklendi.")
     render_baslangic = time.perf_counter()
@@ -389,17 +307,7 @@ def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log
             return False
         log_ekle(f"🎬 FFmpeg render süresi: {render_suresi:.2f}s")
         medya_raporu(cikti_yolu, "OUTPUT", log_ekle)
-        if os.path.exists(cikti_yolu) and os.path.getsize(cikti_yolu) > 0:
-            cikti_mb = dosya_boyutu_mb(cikti_yolu)
-            if boyut_plani.get("maxrate_kbps") and cikti_mb > boyut_plani["limit_mb"]:
-                log_ekle(
-                    f"📦 İlk render {cikti_mb:.1f} MB > Telegram {boyut_plani['limit_mb']:.0f} MB limiti; "
-                    "boyut sıkıştırması uygulanacak."
-                )
-            elif boyut_plani.get("maxrate_kbps"):
-                log_ekle(f"✅ İlk render limit altında: {cikti_mb:.1f} MB ≤ {boyut_plani['limit_mb']:.0f} MB (ek sıkıştırma gerekmiyor).")
-            return True
-        return False
+        return os.path.exists(cikti_yolu) and os.path.getsize(cikti_yolu) > 0
     except Exception as e:
         render_bitis = time.perf_counter()
         render_suresi = render_bitis - render_baslangic
@@ -506,7 +414,6 @@ def telegram_limitine_sigdir(video_yolu: str, log_ekle, limit_mb: float = None) 
         return video_yolu
     if callable(log_ekle):
         log_ekle(f"\u26a0\ufe0f Video {orig_size/1024/1024:.1f} MB > Telegram {limit_mb:.0f} MB limiti; otomatik s\u0131k\u0131\u015ft\u0131rma ba\u015fl\u0131yor...")
-    # Kademeler zincirlidir: her deneme bir önceki başarılı çıktıyı girdi alır.
     kademeler = [
         {"crf": 26, "max_dim": None, "fps": None, "audio": "128k", "aciklama": "CRF 26 (hafif)"},
         {"crf": 28, "max_dim": 1280, "fps": None, "audio": "128k", "aciklama": "720p + CRF 28"},
@@ -545,12 +452,12 @@ def telegram_limitine_sigdir(video_yolu: str, log_ekle, limit_mb: float = None) 
     return en_iyi_cikti
 
 
-def _senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps, boyut_plani=None):
+def _senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps):
     """Video+TTS birleştirme ffmpeg komutunu kurar (test edilebilirlik için ayrı)."""
-    return [FFMPEG_BIN, "-y", "-i", video_yolu, "-i", ses_yolu, "-filter:v", video_filtresi, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", VIDEO_PRESET, "-crf", str(VIDEO_CRF), *_boyut_plani_argumanlari(boyut_plani), "-pix_fmt", "yuv420p", "-r", f"{output_fps:.6f}", "-af", "apad", "-c:a", "aac", "-ar", str(FINAL_AUDIO_SAMPLE_RATE), "-ac", str(SES_KANAL), "-b:a", FINAL_AUDIO_BITRATE, "-t", f"{hedef_sure:.6f}", cikti_yolu]
+    return [FFMPEG_BIN, "-y", "-i", video_yolu, "-i", ses_yolu, "-filter:v", video_filtresi, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-preset", VIDEO_PRESET, "-crf", str(VIDEO_CRF), "-pix_fmt", "yuv420p", "-r", f"{output_fps:.6f}", "-af", "apad", "-c:a", "aac", "-ar", str(FINAL_AUDIO_SAMPLE_RATE), "-ac", str(SES_KANAL), "-b:a", FINAL_AUDIO_BITRATE, "-t", f"{hedef_sure:.6f}", cikti_yolu]
 
 
-def _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps, kapak, altyazi_filtre=None, boyut_plani=None):
+def _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps, kapak, altyazi_filtre=None):
     """Kapaklı render komutu.
 
     Girdiler: 0=video, 1=ses, 2=kapak JPG (donuk), 3=şeffaf başlık katmanı (PNG).
@@ -576,7 +483,7 @@ def _kapakli_senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, he
         "-loop", "1", "-framerate", fps, "-t", f"{donuk_uzunluk:.3f}", "-i", str(kapak["kapak_jpg"]),
         "-loop", "1", "-framerate", fps, "-t", f"{katman_uzunluk:.3f}", "-i", str(kapak["katman_png"]),
         "-filter_complex", filtre, "-map", "[vout]", "-map", "1:a:0",
-        "-c:v", "libx264", "-preset", VIDEO_PRESET, "-crf", str(VIDEO_CRF), *_boyut_plani_argumanlari(boyut_plani), "-pix_fmt", "yuv420p", "-r", fps,
+        "-c:v", "libx264", "-preset", VIDEO_PRESET, "-crf", str(VIDEO_CRF), "-pix_fmt", "yuv420p", "-r", fps,
         "-af", "apad", "-c:a", "aac", "-ar", str(FINAL_AUDIO_SAMPLE_RATE), "-ac", str(SES_KANAL), "-b:a", FINAL_AUDIO_BITRATE,
         "-t", f"{hedef_sure:.6f}", cikti_yolu,
     ]
