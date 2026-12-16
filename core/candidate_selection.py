@@ -9,6 +9,7 @@ import json
 import re
 import time
 
+from core.gemini_observation import observe_agent
 from core.prompts import durumu_metne_donustur, girdi_birlestir
 from core.schema_validation import StructuredOutputValidationError, validate_structured_output
 
@@ -144,6 +145,14 @@ def _quality_only_candidate(candidate):
         return False
 
 
+def _agent_obs(router, log, agent, call_kind, outcome, **extra):
+    """Selection diagnostics only. Does not authorize TTS or add a model call."""
+    try:
+        observe_agent(router, log, agent, call_kind, outcome, **extra)
+    except Exception:
+        return
+
+
 def _rejection_category(candidate):
     reason = candidate.get("rejection_reason")
     if reason in ("unsafe", "fact_lock_contradiction"):
@@ -223,6 +232,7 @@ def _recover(router, candidates, video, fact, log, metrics, trigger="final_fallb
     if not readable:
         a._stage(log, "recovery", "warning" if trigger == "round_one_triage" else "failed",
                  "Değerlendirilebilir aday yok", meta={**counts, "call_status": "skipped", "outcome": "not_available"})
+        _agent_obs(router, log, "recovery", "skipped", "not_called", skip_reason="not_available")
         return {"winner_id": "", "source": "not_available", "reason": "Bağımsız güvenlik ve teknik koşulları sağlayan aday yok.", "assessments": [], **counts}
     ids = {c["id"] for c in readable}
     allowed_ids = {c["id"] for c in eligible}
@@ -261,15 +271,22 @@ def _recover(router, candidates, video, fact, log, metrics, trigger="final_fallb
             else:
                 a._stage(log, "recovery", "warning", f"Güvenli fallback adayı yok ({len(eligible)}/{len(readable)} uygun)",
                          meta={**counts, "call_status": "completed", "outcome": "no_safe_candidate", "retries": attempt})
+            _agent_obs(router, log, "recovery", "called", "valid_response", attempt=attempt + 1)
             return {**result, "source": "independent_ai", "model": model, **counts}
         except Exception as exc:
             log(f"⚠️ Kurtarma değerlendirmesi doğrulanamadı ({type(exc).__name__}); "
                 f"{'tekrar deneniyor' if not attempt else 'TTS izni verilmiyor'}.")
+            _agent_obs(router, log, "recovery", "called", "api_error", error_type=type(exc).__name__, attempt=attempt + 1)
     # Deterministic diagnostic only: do not replace a missing independent safety
     # review with a score-based guess or send an unverified script to TTS.
     diagnostic = min(eligible, key=lambda c: hashlib.sha256(c["id"].encode()).hexdigest()) if eligible else None
     a._stage(log, "recovery", "unverified", "Bağımsız kurtarma doğrulanamadı; TTS yetkisi yok",
              meta={**counts, "call_status": "completed", "outcome": "deterministic_diagnostic", "retries": 1})
+    _agent_obs(
+        router, log, "recovery", "deterministic", "deterministic_fallback",
+        source="deterministic_diagnostic", tts_authorized=False,
+        candidate_id=diagnostic["id"] if diagnostic else None,
+    )
     return {"winner_id": "", "source": "deterministic_diagnostic", "diagnostic_id": diagnostic["id"] if diagnostic else "",
             "reason": "Bağımsız kurtarma doğrulanamadı; aday yalnız teşhis amaçlıdır, TTS yetkisi yok.",
             "assessments": [], **counts}
@@ -415,10 +432,12 @@ def _selector(router, finalists, video, fact, log, metrics, qa_feedback="", trig
                      meta={"call_status": "completed", "outcome": "ai_selected", "source": "ai",
                            "trigger": trigger, "candidate_count": len(finalists),
                            "candidate_id": result["winner_id"], "retries": attempt})
+            _agent_obs(router, log, "selector", "called", "valid_response", candidate_id=result["winner_id"], attempt=attempt + 1)
             return {**result, "model": model, "source": "ai", "trigger": trigger,
                     "candidate_count": len(finalists), "evaluated_candidate_ids": evaluated_ids}
         except Exception as exc:
             log(f"⚠️ Son seçici doğrulanamadı ({type(exc).__name__}); {'tekrar deneniyor' if not attempt else 'deterministik yedek kullanılıyor'}.")
+            _agent_obs(router, log, "selector", "called", "api_error", error_type=type(exc).__name__, attempt=attempt + 1)
     # A shared text-only repetition measure is independent of format, number
     # of finalists and uncalibrated format-specific Critic scores.
     def order_key(c):
@@ -443,6 +462,10 @@ def _selector(router, finalists, video, fact, log, metrics, qa_feedback="", trig
              meta={"call_status": "completed", "outcome": "deterministic_fallback",
                    "source": "deterministic_fallback", "trigger": trigger,
                    "candidate_count": len(finalists), "candidate_id": winner["id"], "retries": 1})
+    _agent_obs(
+        router, log, "selector", "deterministic", "deterministic_fallback",
+        source="deterministic_fallback", candidate_id=winner["id"],
+    )
     return {"winner_id": winner["id"], "reason": "Son seçici kullanılamadı; ortak tekrar ölçümü ve kararlı eşitlik bozmayla deterministik yedek.",
             "weakness": "Karşılaştırmalı AI değerlendirmesi alınamadı.", "source": "deterministic_fallback",
             "trigger": trigger, "candidate_count": len(finalists), "evaluated_candidate_ids": evaluated_ids,
@@ -536,6 +559,7 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                              meta={"call_status": "failed" if wres == "api_error" else "completed",
                                    "outcome": wres, "error_type": type(exc).__name__,
                                    "call_seconds": writer_call_seconds, **cand_meta})
+                    _agent_obs(router, log, "critic", "skipped", "not_called", candidate_id=c["id"], skip_reason="writer_unverified")
                     continue
                 writer_call_seconds = round(max(0.0, time.perf_counter() - writer_call_started), 6)
                 c["writer_call_seconds"] = writer_call_seconds
@@ -566,6 +590,7 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                     c.update(rejection_reason="writer_unverified", writer_result=wres, error_type=type(exc).__name__)
                     _finish_validation("warning", f"Aday {c['id']}: {wres}",
                                        outcome=wres, error_type=type(exc).__name__)
+                    _agent_obs(router, log, "critic", "skipped", "not_called", candidate_id=c["id"], skip_reason="writer_unverified")
                     continue
                 words = a._kelime_sayisi(a._senaryo_metni(script))
                 c["word_count"] = words
@@ -573,6 +598,7 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                     c["rejection_reason"] = "word_count_outside_tolerance"
                     _finish_validation("warning", f"Aday {c['id']}: çağrı tamamlandı; kelime toleransı dışında",
                                        outcome="validation_failed", reason="word_count_outside_tolerance")
+                    _agent_obs(router, log, "critic", "skipped", "not_called", candidate_id=c["id"], skip_reason="word_count_outside_tolerance")
                     continue
                 if mode == "DUO":
                     rhythm = a._duo_ritim_kontrolu(script)
@@ -581,11 +607,13 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                         c["rejection_reason"] = "rhythm_gate_failed"
                         _finish_validation("warning", f"Aday {c['id']}: çağrı tamamlandı; ritim kapısı reddi",
                                            outcome="validation_failed", reason="rhythm_gate_failed")
+                        _agent_obs(router, log, "critic", "skipped", "not_called", candidate_id=c["id"], skip_reason="rhythm_gate_failed")
                         continue
                     if {str(s.get("speaker", "")).lower() for s in script["segments"]} != {"female", "male"}:
                         c["rejection_reason"] = "duo_speakers_invalid"
                         _finish_validation("warning", f"Aday {c['id']}: çağrı tamamlandı; DUO konuşmacı geçersiz",
                                            outcome="validation_failed", reason="duo_speakers_invalid")
+                        _agent_obs(router, log, "critic", "skipped", "not_called", candidate_id=c["id"], skip_reason="duo_speakers_invalid")
                         continue
                 _finish_validation("done", f"Aday {c['id']}: çağrı tamamlandı; doğrulandı", outcome="validated")
                 critic = None
@@ -609,6 +637,7 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                             c["critic_first_error"] = first_critic_error
                         c.pop("error_type", None)
                         c.pop("critic_error_reason", None)
+                        _agent_obs(router, log, "critic", "called", "valid_response", candidate_id=c["id"], attempt=c["critic_attempts"])
                         break
                     except Exception as exc:
                         reason = a._critic_hata_nedeni(exc)
@@ -619,6 +648,10 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                                  f"Aday {c['id']}: doğrulanamadı ({reason})",
                                  meta={"call_status": "failed" if reason == "api_error" else "completed",
                                        "outcome": reason, "error_type": type(exc).__name__, **cand_meta})
+                        _agent_obs(
+                            router, log, "critic", "called", reason, candidate_id=c["id"],
+                            error_type=type(exc).__name__, attempt=c["critic_attempts"],
+                        )
                 if critic is None:
                     continue
                 c["critic"] = critic

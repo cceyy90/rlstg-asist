@@ -66,6 +66,7 @@ from core.dikey import HEDEF_H, HEDEF_W, dikey_filtresi, gorunen_boyut
 from core.altyazi import altyazi_filtresi, altyazi_hazirla
 from core.kapak_baslik import basliklari_sirala, kapak_basligini_sec
 from core.narration_mode import anlatim_modu_karar_ver
+from core.gemini_observation import observe_stage_attempt, observe_stage_result, observe_stage_wait
 from core.production_metrics import (
     attach_tts_history, diagnostic, editorial_trace, legacy_editorial_audit, production_metrics, usage_snapshot,
 )
@@ -330,6 +331,14 @@ def _gecici_hata_mi(exc) -> bool:
     return code in GECICI_HTTP_KODLARI
 
 
+def _asama_gozlemi(fn, *args, **kwargs):
+    """Stage-retry observation must not change the retry decision or the exception."""
+    try:
+        fn(*args, **kwargs)
+    except Exception:
+        return
+
+
 def _gecici_hatada_tekrar_dene(
     islev,
     log,
@@ -337,6 +346,8 @@ def _gecici_hatada_tekrar_dene(
     ek_deneme=FORENSIC_STAGE_EK_DENEME,
     bekleme_saniye=FORENSIC_STAGE_BEKLEME_SANIYE,
     toplam_sinir_saniye=FORENSIC_STAGE_TOPLAM_SINIR_SANIYE,
+    *,
+    router=None,
 ):
     """Zorunlu aşamalar için geçici-hata kurtarması.
 
@@ -348,15 +359,28 @@ def _gecici_hatada_tekrar_dene(
     baslangic = time.perf_counter()
     for deneme in range(ek_deneme + 1):
         try:
-            return islev()
+            sonuc = islev()
         except Exception as exc:
             gecen = time.perf_counter() - baslangic
+            _asama_gozlemi(
+                observe_stage_attempt, router, log, label=etiket, attempt=deneme + 1,
+                outcome="exception", exc=exc,
+            )
             if deneme >= ek_deneme or not _gecici_hata_mi(exc):
+                _asama_gozlemi(
+                    observe_stage_result, router, log, label=etiket, attempt=deneme + 1,
+                    outcome="generation_failed",
+                    failure_kind="permanent" if not _gecici_hata_mi(exc) else "exhausted",
+                )
                 raise
             if gecen + bekleme_saniye >= toplam_sinir_saniye:
                 log(
                     f"⏳ {etiket}: aşama süre sınırı ({toplam_sinir_saniye}s); "
                     f"yeniden deneme yapılmıyor. | {gecen:.2f}s"
+                )
+                _asama_gozlemi(
+                    observe_stage_result, router, log, label=etiket, attempt=deneme + 1,
+                    outcome="generation_failed", failure_kind="stage_budget",
                 )
                 raise
             log(
@@ -364,7 +388,21 @@ def _gecici_hatada_tekrar_dene(
                 f"{bekleme_saniye}s beklenip aşama tekrar deneniyor "
                 f"({deneme + 1}/{ek_deneme}) | {gecen:.2f}s | {type(exc).__name__}"
             )
+            _asama_gozlemi(
+                observe_stage_wait, router, log, label=etiket, attempt=deneme + 1,
+                wait_seconds=bekleme_saniye,
+            )
             _sleep(bekleme_saniye)
+        else:
+            _asama_gozlemi(
+                observe_stage_attempt, router, log, label=etiket, attempt=deneme + 1,
+                outcome="response",
+            )
+            _asama_gozlemi(
+                observe_stage_result, router, log, label=etiket, attempt=deneme + 1,
+                outcome="fallback_succeeded" if deneme else "succeeded",
+            )
+            return sonuc
 
 
 def _forensic_analiz_calistir(router, video_bytes, mime_type, analiz_notlari, sure_saniye, log, dosya_yolu=None):
@@ -384,7 +422,7 @@ def _forensic_analiz_calistir(router, video_bytes, mime_type, analiz_notlari, su
 
     return _run_timed(
         log, "Forensic video analizi (Gemini)",
-        lambda: _gecici_hatada_tekrar_dene(_tek_deneme, log, "Forensic video analizi"),
+        lambda: _gecici_hatada_tekrar_dene(_tek_deneme, log, "Forensic video analizi", router=router),
     )
 
 

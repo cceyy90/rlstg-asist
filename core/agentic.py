@@ -40,6 +40,7 @@ from core.config import KAPAK_MODELLERI
 from core.anlati_ekseni import anlati_ekseni_talimati, gozlem_ayrim_bloku
 from core.fiyat_kilidi import fiyat_talimati
 from core.duo_audio import duo_ses_uret
+from core.gemini_observation import observe_agent
 from core.production_metrics import diagnostic, diagnostic_context, tts_invocation, tts_measurement, tts_result, wav_duration
 from core.tts_delivery import (
     dusunce_bloklarini_birlestir, replik_tts_hazirla,
@@ -52,6 +53,14 @@ from core.otv_kilidi import (
     sosyal_metni_otv_kilidine_cek,
     vergi_kilidi_talimati,
 )
+
+
+def _ajan_gozlemi(router, log, agent, call_kind, outcome, **extra):
+    """Agent outcome observation. Does not call a model or change a decision."""
+    try:
+        observe_agent(router, log, agent, call_kind, outcome, **extra)
+    except Exception:
+        return
 
 
 def _stage(log, name, status, detail="", meta=None):
@@ -1247,10 +1256,21 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
         kullanici_notu_icerik(kullanici_notu),
         f"VIDEO SÜRESİ: {sure_saniye} saniye"
     )
-    return _run_timed(
-        log, "📝 Script Writer Ajan (Senaryo Yazımı)" if mevcut_script is None else "📝 Script Writer Ajan (Senaryo Uzatma)",
-        lambda: router.metin_uret(content, prompt, SCRIPT_WRITER_SCHEMA, log, arama_kullan=False),
-    )
+    try:
+        result = _run_timed(
+            log, "📝 Script Writer Ajan (Senaryo Yazımı)" if mevcut_script is None else "📝 Script Writer Ajan (Senaryo Uzatma)",
+            lambda: router.metin_uret(content, prompt, SCRIPT_WRITER_SCHEMA, log, arama_kullan=False),
+        )
+    except Exception as exc:
+        outcome = "schema_error" if isinstance(exc, StructuredOutputValidationError) else "api_error"
+        _ajan_gozlemi(router, log, "writer", "called", outcome, error_type=type(exc).__name__)
+        raise
+    state = result[0] if isinstance(result, tuple) and result else result
+    if isinstance(state, dict) and not state.get("segments"):
+        _ajan_gozlemi(router, log, "writer", "called", "empty_response")
+    else:
+        _ajan_gozlemi(router, log, "writer", "called", "valid_response")
+    return result
 
 
 def _critic_calistir(router, script_state, hook_state, log, qa_geri_bildirimi="", mod="DUO", video_state=None, fact_state=None, ritim_sonucu=None):
@@ -1597,6 +1617,7 @@ def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, e
         log("⏭️ 🔥 Critic Ajan atlandı: API yakın zamanda aşırı yük verdi; senaryo onaylanmadı.")
         _stage(log, "critic", "skipped", "Aşırı yük nedeniyle atlandı (onaylanmadı)",
                meta={"call_status": "skipped", "outcome": "overload_skip"})
+        _ajan_gozlemi(router, log, "critic", "skipped", "overload_skip", skip_reason="overload_skip")
         return {"status": "skipped", "reason": "overload_skip", "evaluations": 0}
     try:
         with _istege_bagli_router_baglami(router):
@@ -1616,6 +1637,7 @@ def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, e
                f"Doğrulanamadı ({reason}); onaylanmadı",
                meta={"call_status": "failed" if reason == "api_error" else "completed",
                      "outcome": reason, "error_type": type(exc).__name__})
+        _ajan_gozlemi(router, log, "critic", "called", reason, error_type=type(exc).__name__)
         return {"status": "unverified", "reason": reason, "evaluations": evaluation}
 
     state, reason = _critic_yanitini_dogrula(raw_state, mod=mod)
@@ -1635,6 +1657,7 @@ def _critic_kontrolu(router, script_state, hook_state, log, qa_geri_bildirimi, e
     _stage(log, "critic", "done" if state["approved"] else "warning",
            f"Onaylandı (skor {state['score']})" if state["approved"] else f"Reddedildi ({reason}, skor {state['score']})",
            meta={"call_status": "completed", "outcome": "approved" if state["approved"] else "rejected", "reason": reason})
+    _ajan_gozlemi(router, log, "critic", "called", "valid_response")
     result = {
         "status": "approved" if state["approved"] else "rejected",
         "reason": reason,
@@ -2076,6 +2099,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     f"❌ DUO Writer aday bütçesi tükendi ({duo_writer_cagri_sayisi}/{DUO_MAKS_ADAY}); "
                     "ek replik yazımı yapılmıyor."
                 )
+                _ajan_gozlemi(router, log, "writer", "skipped", "not_called", skip_reason="writer_budget")
                 break
             eski_script = _kapanis_sorusunu_ayristir(dict(script_state), log)
             eski_segments = [seg for seg in (eski_script.get("segments") or []) if isinstance(seg, dict) and str(seg.get("text") or "").strip()]
@@ -2121,6 +2145,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                     f"❌ DUO Writer aday bütçesi tükendi ({duo_writer_cagri_sayisi}/{DUO_MAKS_ADAY}); "
                     "yeni senaryo yazılmıyor."
                 )
+                _ajan_gozlemi(router, log, "writer", "skipped", "not_called", skip_reason="writer_budget")
                 break
             try:
                 script_state, model_script = _script_writer_calistir(
@@ -2390,6 +2415,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                         f"❌ DUO Writer aday bütçesi tükendi ({duo_writer_cagri_sayisi}/{DUO_MAKS_ADAY}); "
                         "yeni aday yazılmıyor."
                     )
+                    _ajan_gozlemi(router, log, "writer", "skipped", "not_called", skip_reason="writer_budget")
                     break
                 try:
                     yeni, model_script = _script_writer_calistir(
