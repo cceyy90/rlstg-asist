@@ -518,6 +518,32 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                     last = rhythm_failures[-1]
                     repeats = sum(signature(r) == signature(last) for r in rhythm_failures[:-1])
                     reasons.append(a._duo_ritim_geri_bildirimi(last, hedef_kelime=target, tekrar_sayisi=repeats))
+                # word_count_outside_tolerance: ilk tur adaylarının GERÇEK kelime
+                # sayıları ve hesaplanmış hedef aralık tek kısa geri bildirimde
+                # taşınır. Aday metinleri birbirine karıştırılmaz; tur başına aday
+                # ve API çağrısı bütçesi değişmez.
+                word_failures = [c for c in previous
+                                 if c.get("rejection_reason") == "word_count_outside_tolerance"]
+                if word_failures:
+                    sayimlar = ", ".join(f"{c['id']}={c['word_count']}" for c in previous
+                                         if isinstance(c.get("word_count"), int))
+                    if sayimlar:
+                        reasons.append(f"1. tur kelime sayıları: {sayimlar}; hedef {target}, "
+                                       f"kabul aralığı {minimum}-{maximum} kelime.")
+                    for c in word_failures:
+                        words = c.get("word_count")
+                        if not isinstance(words, int):
+                            continue
+                        if words > maximum:
+                            reasons.append(
+                                f"{c['id']} {words} kelime yazdı (üst sınır {maximum}): metni {target} kelime "
+                                "hedefine KISALT; gereksiz açıklama, aynı fikrin tekrarı ve uzun diyalog "
+                                "turlarını çıkar; DUO düşünce bloklarını ve karşılıklılığı bozma.")
+                        elif words < minimum:
+                            reasons.append(
+                                f"{c['id']} {words} kelime yazdı (alt sınır {minimum}): metni {target} kelime "
+                                "hedefine KONTROLLÜ GENİŞLET; Fact Lock'tan yeni somut ayrıntı ekle, "
+                                "aynı fikri tekrarlama ve dolgu yapma.")
                 for c in previous:
                     crit = c.get("critic") or {}
                     classification = (c.get("round_one_assessment") or {}).get("classification")
