@@ -229,9 +229,16 @@ def video_suresini_al(video_yolu: str) -> float:
 
 
 def _bitrate_kbps(deger) -> int:
-    """'192k' / '192000' / 192 → kbps tam sayısı (geçersizse 0)."""
+    """Bitrate metnini ('192k' / '192000' / 192) kbps tam sayısına çevirir; geçersizse 0.
+
+    Ham bit/s (≥10000) değerleri kbps'ye bölünür: '192000' → 192.
+    """
     try:
-        return max(0, int(str(deger).strip().lower().rstrip("k")))
+        metin = str(deger).strip().lower()
+        if metin.endswith("k"):
+            return max(0, int(metin.rstrip("k")))
+        sayi = int(metin)
+        return max(0, sayi // 1000 if sayi >= 10000 else sayi)
     except Exception:
         return 0
 

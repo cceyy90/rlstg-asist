@@ -336,7 +336,7 @@ kesin Türkiye fiyatı/ÖTV UYDURMAZ; `turkiye_satis_durumu` mutlaka taşınır.
 - Final: 48kHz mono AAC 192k; video H.264 `veryfast` CRF20 `yuv420p`, kaynak FPS korunur.
 - **Boyut planı (PR #2):** ilk render, `render_boyut_plani(hedef_sure)` ile Telegram
   limitinden türetilen VBV tavanını (`-maxrate`/`-bufsize`, bütçe = `limit − 2 MB`,
-  %90 güvenlik payı, video = toplam − 192k ses) yalnız CAĞLAYICI olduğunda ekler
+  %90 güvenlik payı, video = toplam − 192k ses) yalnız BAĞLAYICI olduğunda ekler
   (tavan ≥ 12 Mbps ise `-maxrate` eklenmez, komut eskisiyle birebir aynıdır).
   Amaç: CRF20 ilk encode'u zaten limit altında bitirip ikinci CRF sıkıştırma
   encode'unu (CPU + nesil kaybı) ortadan kaldırmak; kalite kararı yine CRF'dedir.
