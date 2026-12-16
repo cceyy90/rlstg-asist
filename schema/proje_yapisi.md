@@ -334,6 +334,14 @@ kesin Türkiye fiyatı/ÖTV UYDURMAZ; `turkiye_satis_durumu` mutlaka taşınır.
   Telegram raporundaki `⚡ TTS hız` satırı da aynı sabiti okur
   (`worker._tts_hiz_etiketi`) — rapora sabit değer YAZILMAZ.
 - Final: 48kHz mono AAC 192k; video H.264 `veryfast` CRF20 `yuv420p`, kaynak FPS korunur.
+- **Boyut planı (PR #2):** ilk render, `render_boyut_plani(hedef_sure)` ile Telegram
+  limitinden türetilen VBV tavanını (`-maxrate`/`-bufsize`, bütçe = `limit − 2 MB`,
+  %90 güvenlik payı, video = toplam − 192k ses) yalnız BAĞLAYICI olduğunda ekler
+  (tavan ≥ 12 Mbps ise `-maxrate` eklenmez, komut eskisiyle birebir aynıdır).
+  Amaç: CRF20 ilk encode'u zaten limit altında bitirip ikinci CRF sıkıştırma
+  encode'unu (CPU + nesil kaybı) ortadan kaldırmak; kalite kararı yine CRF'dedir.
+  Render sonrası `✅ İlk render limit altında` / `📦 İlk render ... sıkıştırması uygulanacak`
+  loglanır; timing'de render süresi PR #1 satırlarında kalır.
 - Senkron: `hedef = ceil(ses_suresi)`; `video_hiz = video_sure / hedef`
   **0.50×–1.50×** aralığa kırpılır; süre oranı (0.85–1.15) yalnız log, WAV'i korur.
 - Render timeout 600sn. Kalite (unsharp/lanczos) filtresi kasıtlı olarak YOK.
@@ -345,8 +353,9 @@ kesin Türkiye fiyatı/ÖTV UYDURMAZ; `turkiye_satis_durumu` mutlaka taşınır.
 
 **Çözüm (hiçbir üretimi bozmadan):**
 - `core/config.py:TELEGRAM_VIDEO_MAX_MB` (varsayılan 45) tek kaynak; env `TELEGRAM_VIDEO_MAX_MB` ile ezilebilir.
-- `core/media.py:telegram_limitine_sigdir()` final videoyu kontrol eder: aşılırsa 4 kademeli `CRF26 → 720p+CRF28 → 720p+30fps+CRF28 → 720p+30fps+CRF30` sıkıştırması, her adım `medya_raporu` ile loglanır; limit altı yakalanır yakalanmaz durur.
-- `telegram/telegram_pipeline_worker.py:_telegram_video_boyutunu_dogrula_ve_sikistir()` render sonrası otomatik çağırılır; küçük videolarda passthrough (ek süre yok). `sendVideo` yine 413 döndürürse 38 MB hedefle bir ek deneme.
+- `core/media.py:telegram_limitine_sigdir()` final videoyu kontrol eder: aşılırsa 4 kademeli `CRF26 → 720p+CRF28 → 720p+30fps+CRF28 → 720p+30fps+CRF30` sıkıştırması, her adım `medya_raporu` ile loglanır; limit altı yakalanır yakalanmaz durur. Kademeler zincirlidir: her deneme bir önceki başarılı çıktıyı girdi alır.
+- İlk render zaten limit-farkındalıklı planlandığından (bkz. §8 boyut planı) bu kademelere normalde nadiren düşülür; 413 güvenli yolu korunur.
+- `telegram/telegram_pipeline_worker.py:_telegram_video_boyutunu_dogrula_ve_sikistir()` render sonrası otomatik çağırılır; küçük videolarda passthrough (ek süre yok). `sendVideo` 413 döndürürse yapılandırılmış limit (45 MB) hedefiyle bir ek deneme.
 - `_giris_videosu_uyarisi()` 20 MB üstü girişlerde erken uyarı verir (yavaşlama ve büyük çıkış riski).
 - Rapor satırı `📦 Final video: X.Y MB (limit 45 MB)` eklenir; medyada `SIKIŞTIRMA N` çizgileri görünür.
 - Workflow `telegram-video-optimized.yml` artık final video artifact'ını da yükler (`final-video-*`, 7 gün) — e-posta entegrasyonu gelene kadar mail alternatifi yerine geçer; kullanıcı Actions artifact'tan indirebilir.
