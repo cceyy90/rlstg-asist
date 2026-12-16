@@ -1225,7 +1225,14 @@ def _script_writer_calistir(router, hook_state, detective_state, fact_state, edi
             "text'te yalnız izleyicinin duyması gereken kelimeler olsun.\n"
             f"{final_kurali}"
             f"🚨 SÜRE SÖZLEŞMESİ: Video {float(sure_saniye or 0):.0f} saniye. {hedef_kelime_bilgisi or 'Seslendirme video süresine uygun uzunlukta olmalı.'} "
-            "Kısa senaryo YASAK: bu hedefin belirgin şekilde altında kalan senaryo otomatik REDDEDİLİR ve yeniden yazdırılır.\n"
+            "Kısa senaryo YASAK: bu hedefin belirgin şekilde altında kalan senaryo otomatik REDDEDİLİR ve yeniden yazdırılır. "
+            "HEDEF ARALIK HER İKİ YÖNDEN ZORUNLU: verilen minimum ve maksimum kelime sınırlarının İKİSİ de bağlayıcıdır; "
+            "metni hedefe yakın uzunlukta üret. Maksimumu aşan metin, minimumun altında kalan metin kadar geçersizdir: "
+            "aynı şekilde otomatik REDDEDİLİR ve yeniden yazdırılır. "
+            "Hedefi geçmek için gereksiz açıklama ekleme, aynı fikri farklı cümlelerle tekrarlama veya uzun diyalog "
+            "turlarıyla metni şişirme; dolgu cümle, tekrar ve keyfi uzun turlar geçerli kelime üretimi sayılmaz. "
+            "Uzunluk ayarı yaparken DUO düşünce bloklarını, konuşmacı karşılıklılığını ve doğal diyalog kurallarını bozma; "
+            "anlatı akışı ve Fact Lock sadakati korunur.\n"
             f"{segment_butcesi}\n"
         )
     if independent_candidate:
