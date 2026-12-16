@@ -158,10 +158,13 @@ class TelegramKademeTests(unittest.TestCase):
         self.assertEqual([26, 28, 28, 30], [c["crf"] for c in cagrilar])
         self.assertTrue(os.path.basename(sonuc).startswith("telegram_sikistir_4"),
                         f"limit altına inen (4. kademe) çıktı dönmeli: {sonuc}")
-        # Agresif kademe limit bütçeli VBV tavanı da alır; ilk kademeler almaz.
-        self.assertIsNotNone(cagrilar[-1].get("boyut_plani"))
-        self.assertIsNotNone(cagrilar[-1]["boyut_plani"].get("maxrate_kbps"))
-        self.assertIsNone(cagrilar[0].get("boyut_plani"))
+        # Kademeler ek encode ayarı ALMAZ (VBV tavanı yalnız ilk render'da):
+        # ölçümde CRF30 kademesine VBV eklemek kaliteyi bozuyordu
+        # (PSNR 36.76 → 33.09 dB, 2 MB aşırı limit senaryosu).
+        self.assertTrue(all(c.get("boyut_plani") is None for c in cagrilar))
+        # Eski davranışla aynı kademe parametreleri korunur (boyut/kalite güvencesi).
+        self.assertEqual([None, 1280, 1280, 1280], [c.get("max_dimension") for c in cagrilar])
+        self.assertEqual([None, None, 30, 30], [c.get("fps_limit") for c in cagrilar])
 
     def test_ilke_sigamiyorsa_en_kucuk_dosya_ve_uyari_doner(self):
         """Güvenli fallback: hiçbir kademe sığmazsa en küçük dosya + 413 uyarısı."""

@@ -353,7 +353,10 @@ kesin Türkiye fiyatı/ÖTV UYDURMAZ; `turkiye_satis_durumu` mutlaka taşınır.
 
 **Çözüm (hiçbir üretimi bozmadan):**
 - `core/config.py:TELEGRAM_VIDEO_MAX_MB` (varsayılan 45) tek kaynak; env `TELEGRAM_VIDEO_MAX_MB` ile ezilebilir.
-- `core/media.py:telegram_limitine_sigdir()` final videoyu kontrol eder: aşılırsa 4 kademeli `CRF26 → 720p+CRF28 → 720p+30fps+CRF28 → 720p+30fps+CRF30` sıkıştırması, her adım `medya_raporu` ile loglanır; limit altı yakalanır yakalanmaz durur. Kademeler **zincirlemez**: her deneme orijinal dosyayı girdi alır (nesil kaybı + kademe başı ek CPU yok); agresif CRF30 kademesi ayrıca limit bütçeli VBV tavanı alır.
+- `core/media.py:telegram_limitine_sigdir()` final videoyu kontrol eder: aşılırsa 4 kademeli `CRF26 → 720p+CRF28 → 720p+30fps+CRF28 → 720p+30fps+CRF30` sıkıştırması, her adım `medya_raporu` ile loglanır; limit altı yakalanır yakalanmaz durur. Kademeler **zincirlemez**: her deneme orijinal dosyayı girdi alır; kazanç **nesil kaybı yokluğudur**. Ölçüm (75s 1080x1920 yüksek hareketli kaynak, 2 CPU, ffmpeg 7.0.2; girdi 133 MB CRF20 ilk render):
+  - Limit 10 MB (2 kademe): zincirli 68.2s / SSIM 0.9669 / PSNR 38.61 dB → zincirsiz 74.5s (+9%) / SSIM 0.9674 / PSNR 38.91 dB.
+  - Limit 2 MB (4 kademe): zincirli 91.3s / SSIM 0.9591 / PSNR 36.76 dB → zincirsiz 135.1s (+48%) / SSIM 0.9647 / PSNR 38.23 dB.
+  - Yani **süre bedeli vardır** (orijinali çözmek kademe başına daha pahalı), kalite kazancı ~+0.3–1.5 dB PSNR'dir; kademelere VBV tavanı EKLENMEZ (CRF30 kademesinde 250 kbps tabanına düşüp kaliteyi PSNR 36.76 → 33.09 dB'ye bozuyordu, ölçüldü). Normal akışta ilk render limit-farkındalıklı planlandığı için bu kademelere zaten düşülmez.
 - İlk render zaten limit-farkındalıklı planlandığından (bkz. §8 boyut planı) bu kademelere normalde nadiren düşülür; 413 güvenli yolu korunur.
 - `telegram/telegram_pipeline_worker.py:_telegram_video_boyutunu_dogrula_ve_sikistir()` render sonrası otomatik çağırılır; küçük videolarda passthrough (ek süre yok). `sendVideo` 413 döndürürse yapılandırılmış limit (45 MB) hedefiyle bir ek deneme.
 - `_giris_videosu_uyarisi()` 20 MB üstü girişlerde erken uyarı verir (yavaşlama ve büyük çıkış riski).

@@ -450,7 +450,6 @@ def videoyu_telegram_icin_sikistir(
     max_dimension: int = None,
     fps_limit: float = None,
     audio_bitrate: str = "128k",
-    boyut_plani: dict = None,
 ) -> bool:
     if preset is None:
         preset = VIDEO_PRESET
@@ -463,7 +462,7 @@ def videoyu_telegram_icin_sikistir(
     cmd = [FFMPEG_BIN, "-y", "-i", giris_yolu]
     if vf_filtreler:
         cmd += ["-vf", ",".join(vf_filtreler)]
-    cmd += ["-c:v", "libx264", "-preset", str(preset), "-crf", str(int(crf)), *_boyut_plani_argumanlari(boyut_plani), "-pix_fmt", "yuv420p"]
+    cmd += ["-c:v", "libx264", "-preset", str(preset), "-crf", str(int(crf)), "-pix_fmt", "yuv420p"]
     if fps_limit:
         cmd += ["-r", f"{float(fps_limit):.3f}"]
     cmd += ["-c:a", "aac", "-b:a", str(audio_bitrate), "-ac", str(SES_KANAL), "-ar", str(FINAL_AUDIO_SAMPLE_RATE), "-movflags", "+faststart", cikti_yolu]
@@ -501,8 +500,15 @@ def telegram_limitine_sigdir(video_yolu: str, log_ekle, limit_mb: float = None) 
     if callable(log_ekle):
         log_ekle(f"\u26a0\ufe0f Video {orig_size/1024/1024:.1f} MB > Telegram {limit_mb:.0f} MB limiti; otomatik s\u0131k\u0131\u015ft\u0131rma ba\u015fl\u0131yor...")
     # Kademeler HER ZAMAN orijinal dosyayı girdi alır: zincirleme encode
-    # (önceki denemenin çıktısını yeniden kodlamak) nesil kaybı + ek CPU
-    # getiriyordu; ölçülen boyut yine kademeyi seçmeye yeter.
+    # (önceki denemenin çıktısını yeniden kodlamak) nesil kaybı ekliyordu.
+    # Ölçüm (75s 1080x1920 yüksek hareketli, 2 CPU, girdi 133 MB CRF20):
+    #  limit 10 MB (2 kademe): zincirli 68.2s SSIM 0.9669/38.61 dB →
+    #                          zincirsiz 74.5s (+9%) SSIM 0.9674/38.91 dB
+    #  limit  2 MB (4 kademe): zincirli 91.3s SSIM 0.9591/36.76 dB →
+    #                          zincirsiz 135.1s (+48%) SSIM 0.9647/38.23 dB
+    # Yani bu değişikliğin kazancı nesil kaybı yokluğu (kalite), bedeli süre.
+    # Kademelere VBV tavanı EKLENMEZ: CRF30 kademesinde 250 kbps tabanına
+    # düşüp kaliteyi bozuyordu (PSNR 36.76 → 33.09 dB, ölçüldü).
     kademeler = [
         {"crf": 26, "max_dim": None, "fps": None, "audio": "128k", "aciklama": "CRF 26 (hafif)"},
         {"crf": 28, "max_dim": 1280, "fps": None, "audio": "128k", "aciklama": "720p + CRF 28"},
@@ -511,15 +517,12 @@ def telegram_limitine_sigdir(video_yolu: str, log_ekle, limit_mb: float = None) 
     ]
     en_iyi_cikti = video_yolu
     en_kucuk_boyut = orig_size
-    sure = float(_ffprobe_bilgi_al(video_yolu).get("duration") or 0.0)
     for idx, kademe in enumerate(kademeler, 1):
         cikti = gecici_dosya_yolu(f"telegram_sikistir_{idx}", "mp4")
-        plan = render_boyut_plani(sure, limit_mb) if kademe["crf"] >= 30 else None
         ok = videoyu_telegram_icin_sikistir(
             video_yolu, cikti, log_ekle,
             crf=kademe["crf"], max_dimension=kademe["max_dim"],
             fps_limit=kademe["fps"], audio_bitrate=kademe["audio"],
-            boyut_plani=plan,
         )
         if not ok or not os.path.exists(cikti):
             if callable(log_ekle):
