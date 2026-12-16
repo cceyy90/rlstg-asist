@@ -87,239 +87,6 @@ TELEGRAM_TEXT_LIMIT = 4096
 TELEGRAM_VIDEO_CAPTION_LIMIT = 1024
 
 
-_STAGE_SYMBOLS = {
-    "not_started": "⚪ Başlamadı",
-    "pending": "⏳ Bekliyor",
-    "running": "🔄 Çalışıyor",
-    "done": "✅ Tamamlandı",
-    "warning": "⚠️ Uyarıyla tamamlandı",
-    "skipped": "⏭️ Atlandı",
-    "unverified": "❓ Doğrulanamadı",
-    "failed": "❌ Başarısız",
-}
-_STEP_STATUS_ICONS = {
-    "not_started": "⚪",
-    "running": "🔄",
-    "done": "🟢",
-    "warning": "⚠️",
-    "skipped": "⏭️",
-    "unverified": "❓",
-    "failed": "🔴",
-}
-_ICON_TO_STEP_STATE = {icon: name for name, icon in _STEP_STATUS_ICONS.items()}
-_DELIVERY_STATUS_LABELS = {
-    "not_started": "⚪ Başlatılmadı",
-    "pending": "⏳ Bekliyor",
-    "sending": "📤 Bu rapor gönderiliyor (kesin durum pipeline_result.json'da)",
-    "delivered": "✅ Gönderildi",
-    "failed": "❌ Gönderilemedi",
-    "not_available": "⏭️ Üretilmedi",
-    "quarantined": "⛔ Karantinada; gönderilmedi",
-}
-# (key, label, parent_step_index_or_None, optional, parallel, modes)
-_STAGE_SPECS = (
-    ("analysis_copy", "Gemini analiz kopyası", None, True, False, ("video",)),
-    ("forensic", "Forensic video analizi", 0, False, False, ("video",)),
-    ("text_input", "Metin girdisi", 0, False, False, ("text",)),
-    ("research", "Research / Fact Lock", 1, False, False, ("video", "text")),
-    ("editorial", "Editorial Brain", 2, False, False, ("video", "text")),
-    ("candidates", "Aday üretimi ve seçimi", 3, True, False, ("video",)),
-    ("writer", "Writer", 3, False, False, ("video", "text")),
-    ("critic", "Critic", 3, False, False, ("video", "text")),
-    ("selector", "Final seçici", 3, True, False, ("video",)),
-    ("recovery", "Bağımsız kurtarma", 3, True, False, ("video",)),
-    ("caption", "Caption üretimi", 4, False, True, ("video", "text")),
-    ("threads", "Threads metni üretimi", 5, False, True, ("video", "text")),
-    ("qa", "Final QA", 6, False, False, ("video", "text")),
-    ("tts", "TTS üretimi", 7, False, False, ("video", "text")),
-    ("wav", "WAV süre kontrolü", 7, False, False, ("video", "text")),
-    ("vertical", "Dikey kompozisyon", 8, False, False, ("video",)),
-    ("cover", "Kapak seçimi ve sekansı", 8, False, False, ("video",)),
-    ("subtitles", "Altyazı zamanlama ve ASS", 8, False, False, ("video",)),
-    ("render", "FFmpeg video + ses render", 8, False, False, ("video",)),
-    ("fallback", "Yedek render", 8, True, False, ("video",)),
-    ("media", "Son medya kontrolü", 8, False, False, ("video",)),
-    ("compression", "Telegram boyut kontrolü", None, False, False, ("video",)),
-    ("delivery", "Telegram teslimatı", None, False, False, ("video", "text")),
-)
-_SAFE_META_KEYS = frozenset({
-    "candidate_id", "round", "mode", "trigger", "source", "candidate_count",
-    "readable_count", "eligible_count", "retries", "error_type", "reason",
-    "qa_round", "fallback_kind", "call_seconds", "validation_seconds",
-})
-_ERROR_WORD_RE = re.compile(
-    r"\b(?:error|errors|hata|hatası|hatasi|hatalar|hataları|hatalari|hatalı|hatali)\b",
-    re.IGNORECASE,
-)
-_WARNING_WORD_RE = re.compile(
-    r"\b(?:warning|warnings|uyarı|uyari|uyarılar|uyarilar)\b",
-    re.IGNORECASE,
-)
-
-
-def _utc_iso():
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
-def _merged_intervals_seconds(intervals):
-    """Return total duration of the union of (start, end) intervals without double-counting."""
-    cleaned = sorted((float(s), float(e)) for s, e in intervals if e is not None and s is not None and e >= s)
-    if not cleaned:
-        return 0.0
-    total = 0.0
-    cur_s, cur_e = cleaned[0]
-    for s, e in cleaned[1:]:
-        if s <= cur_e:
-            if e > cur_e:
-                cur_e = e
-        else:
-            total += cur_e - cur_s
-            cur_s, cur_e = s, e
-    return total + (cur_e - cur_s)
-
-
-def _merged_or_none(intervals):
-    return round(_merged_intervals_seconds(intervals), 6) if intervals else None
-
-
-def _is_unused_optional(optional, status, runs=0):
-    return optional and status in {"pending", "not_started"} and not runs
-
-
-def _filter_meta(meta, extra_keys=()):
-    return {
-        k: (_scrub(v)[:200] if isinstance(v, str) else v)
-        for k, v in meta.items() if k in _SAFE_META_KEYS or k in extra_keys
-    }
-
-
-def _step_children(idx, specs, stages):
-    children = []
-    for key, _label, parent, optional, _par, _modes in specs:
-        if parent != idx:
-            continue
-        info = stages.get(key)
-        st = info.get("status") if isinstance(info, dict) else "not_started"
-        runs = info.get("runs", 0) if isinstance(info, dict) else 0
-        if _is_unused_optional(optional, st, runs):
-            continue
-        children.append((key, st))
-    return children
-
-
-def _derive_step_state(step_idx, child_states):
-    """Derive a top-level step state from its child stage (key, status) pairs."""
-    by_key = {k: ("not_started" if s == "pending" else s) for k, s in child_states}
-    if not by_key or all(s == "not_started" for s in by_key.values()):
-        return "not_started"
-    if step_idx == 8 and by_key.get("render") == "failed" and by_key.get("fallback") == "done":
-        by_key["render"] = "warning"
-    if step_idx == 3 and by_key.get("candidates") in {"done", "warning", "failed"}:
-        cand = by_key["candidates"]
-        if cand == "done" and by_key.get("selector") != "warning":
-            return "done"
-        if cand == "warning":
-            return "warning"
-        return "failed"
-    states = set(by_key.values())
-    for candidate in ("failed", "running", "unverified", "warning", "done", "skipped"):
-        if candidate in states:
-            return candidate
-    return "not_started"
-
-
-def _resolve_step_status(step_status, result, steps):
-    """Return step icon mapping, filling missing entries from result['stage_results']."""
-    resolved = dict(step_status or {})
-    stages = result.get("stage_results") if isinstance(result, dict) and isinstance(result.get("stage_results"), dict) else {}
-    if not stages or (steps != PIPELINE_STEPS and steps != TEXT_PIPELINE_STEPS):
-        return resolved
-    mode = "text" if steps == TEXT_PIPELINE_STEPS else "video"
-    specs = tuple(spec for spec in _STAGE_SPECS if mode in spec[5])
-    for idx in range(len(steps)):
-        if resolved.get(idx) not in (None, "⚪"):
-            continue
-        children = _step_children(idx, specs, stages)
-        if children:
-            resolved[idx] = _STEP_STATUS_ICONS.get(_derive_step_state(idx, children), "⚪")
-    return resolved
-
-
-def _sanitize_stage_results(stages):
-    """Return a scrubbed, script-free copy of stage_results for pipeline_result.json."""
-    clean = {}
-    for key, data in stages.items():
-        if not isinstance(data, dict):
-            continue
-        entry = {
-            "label": _scrub(data.get("label") or key),
-            "parent_step": data.get("parent_step"),
-            "parallel": bool(data.get("parallel")),
-            "status": str(data.get("status") or "not_started"),
-            "detail": _scrub(data.get("detail") or "")[:300],
-            "seconds": data.get("seconds"),
-            "runs": int(data.get("runs") or 0),
-        }
-        if data.get("call_status"):
-            entry["call_status"] = str(data["call_status"])
-        if data.get("outcome"):
-            entry["outcome"] = str(data["outcome"])
-        if isinstance(data.get("validation_seconds"), (int, float)) and not isinstance(data.get("validation_seconds"), bool):
-            entry["validation_seconds"] = round(float(data["validation_seconds"]), 6)
-        if isinstance(data.get("attempts"), list) and data["attempts"]:
-            safe_attempts = []
-            for att in data["attempts"][:64]:
-                if not isinstance(att, dict):
-                    continue
-                item = _filter_meta(att, {"index", "status", "call_status", "outcome", "detail", "seconds"})
-                safe_attempts.append(item)
-            if safe_attempts:
-                entry["attempts"] = safe_attempts
-        clean[str(key)] = entry
-    return clean
-
-
-def _log_and_ensure(log, bucket, message):
-    """Log message and append to bucket only if log did not already record it."""
-    before = len(bucket)
-    if callable(log):
-        log(message)
-    if len(bucket) == before:
-        bucket.append(_scrub(message))
-
-
-def _infer_no_video_reason(result):
-    result = result if isinstance(result, dict) else {}
-    pstate = result.get("pipeline_state") if isinstance(result.get("pipeline_state"), dict) else {}
-    qa = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
-    if pstate.get("duration_error") == "video_duration_unavailable" or qa.get("reason") == "video_duration_unavailable":
-        return "video_duration_unavailable"
-    if qa.get("qa_unavailable"):
-        return "qa_unverified"
-    if qa.get("qa_skipped"):
-        return "qa_skipped"
-    if result.get("qa_pass") is False:
-        return "qa_failed"
-    if not result.get("ses_basarili"):
-        return "tts_unavailable"
-    return "render_failed"
-
-
-def _delivery_stage_status(delivery_status, exclude=()):
-    """Aggregate Telegram delivery status across attempted assets."""
-    if not isinstance(delivery_status, dict):
-        return "skipped", "Teslimat kaydı yok"
-    attempted = [v for k, v in delivery_status.items() if k not in exclude and v in {"delivered", "failed"}]
-    if not attempted:
-        return "skipped", "Gönderilecek varlık yok"
-    failed = sum(1 for v in attempted if v == "failed")
-    if failed == len(attempted):
-        return "failed", f"Tüm teslimatlar başarısız ({failed}/{len(attempted)})"
-    if failed > 0:
-        return "warning", f"Kısmi teslimat ({len(attempted) - failed}/{len(attempted)} gönderildi, {failed} başarısız)"
-    return "done", f"Tüm uygun varlıklar gönderildi ({len(attempted)}/{len(attempted)})"
-
-
 def _timed_action(log, label, callback):
     started = time.perf_counter()
     log(f"⏱️ START | {label}")
@@ -334,42 +101,38 @@ def _timed_action(log, label, callback):
     return result
 
 
-def _log_call(log, name, *args):
-    fn = diagnostic(getattr, log, name, None)
-    return diagnostic(fn, *args) if callable(fn) else None
-
-
-def _worker_stage(log, name, status, detail="", meta=None):
+def _worker_stage(log, name, status, detail=""):
     callback = getattr(log, "stage", None)
     if callable(callback):
-        if meta is not None and getattr(callback, "accepts_meta", False):
-            diagnostic(callback, name, status, detail, meta=meta)
-        else:
-            diagnostic(callback, name, status, detail)
+        diagnostic(callback, name, status, detail)
 
 
 def _worker_finish_details(log):
-    _log_call(log, "finish_details")
+    callback = getattr(log, "finish_details", None)
+    if callable(callback):
+        diagnostic(callback)
 
 
 def _worker_detail_snapshot(log):
-    snap = _log_call(log, "detail_snapshot")
-    return snap if isinstance(snap, dict) else {}
+    callback = getattr(log, "detail_snapshot", None)
+    return diagnostic(callback) if callable(callback) else {}
 
 
 def _worker_timing(log):
-    return _log_call(log, "timing_snapshot")
+    getter = diagnostic(getattr, log, "timing_snapshot", None)
+    return diagnostic(getter) if callable(getter) else None
 
 
 def _mark_production_end(log):
-    _log_call(log, "mark_production_end")
+    marker = diagnostic(getattr, log, "mark_production_end", None)
+    if callable(marker):
+        diagnostic(marker)
 
 
 def _pipeline_result_document(source, tone_key, result=None, warnings=None, errors=None,
                               run_status="success", video_note="", caption=None,
                               caption_telegram=None, threads=None,
-                              telegram_delivery_status=None, telegram_update_id=None, timing=None, router=None,
-                              failure_reason=None):
+                              telegram_delivery_status=None, telegram_update_id=None, timing=None, router=None):
     """Success and failure runs share one downloadable diagnostics format."""
     result = result if isinstance(result, dict) else {}
     editorial = result.get("editorial_brief") if isinstance(result.get("editorial_brief"), dict) else {}
@@ -445,13 +208,8 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
     document["production_metrics"] = metrics
     selection = duo_script.get("selection")
     if isinstance(selection, dict):
-        sel_clean = {k: v for k, v in selection.items() if k not in {"candidates", "selected"}}
-        if isinstance(selection.get("selected"), dict):
-            sel_clean["selected"] = {k: v for k, v in selection["selected"].items() if k != "script"}
-        elif "selected" in selection:
-            sel_clean["selected"] = selection["selected"]
         document["candidate_selection"] = {
-            **sel_clean,
+            **{k: v for k, v in selection.items() if k != "candidates"},
             "counter_scope": "logical agent invocations; not network/API call counts or SDK-internal retries",
             "candidates": [
                 {k: v for k, v in candidate.items() if k != "script"}
@@ -461,25 +219,14 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
     contract = duo_script.get("contract") if isinstance(duo_script.get("contract"), dict) else {}
     plan = result.get("duo_plan") if isinstance(result.get("duo_plan"), dict) else {}
     duo_mode = str(contract.get("mode") or plan.get("mode") or "").upper() == "DUO"
-    raw_diag = duo_script.get("candidate_diagnostics") if isinstance(duo_script.get("candidate_diagnostics"), list) else []
-    candidate_summary = _duo_aday_ozeti(result)
-    emit_duo_diag = (
-        (duo_mode and bool(raw_diag or candidate_summary is not None or (duo_script.get("quality_failure") and not isinstance(selection, dict))))
-        or (duo_script.get("status") == "quality_failed" and bool(raw_diag))
-    )
-    if emit_duo_diag:
+    if duo_mode and (duo_script.get("candidate_diagnostics") or duo_script.get("critic") or duo_script.get("quality_failure")):
         document["duo_quality_diagnostics"] = {
             "counter_scope": "logical agent invocations; not network/API call counts or SDK-internal retries",
-            "candidates": raw_diag,
-            "candidate_summary": candidate_summary,
+            "candidates": duo_script.get("candidate_diagnostics", []),
+            "candidate_summary": _duo_aday_ozeti(result),
             "final_critic": duo_script.get("critic", {}),
             "quality_failure": duo_script.get("quality_failure", {}),
         }
-    stage_results = result.get("stage_results") if isinstance(result.get("stage_results"), dict) else None
-    if stage_results:
-        document["stage_results"] = _sanitize_stage_results(stage_results)
-    if failure_reason:
-        document["failure_reason"] = str(failure_reason)
     if source == "text":
         document.update({
             "caption": caption if caption is not None else result.get("reels_aciklamasi", ""),
@@ -679,7 +426,7 @@ def _duo_aday_ozeti(result):
     candidates = [c for c in (script.get("candidate_diagnostics") or []) if isinstance(c, dict)]
     if not candidates:
         return None
-    writer_only = sum(1 for c in candidates if c.get("writer_result") in {"api_error", "empty_response", "schema_error"})
+    writer_only = sum(1 for c in candidates if c.get("writer_result") in {"api_error", "empty_response"})
     # ÇAĞRI GİRİŞİMİ ≠ GEÇERLİ DEĞERLENDİRME. `critic_called` yalnız "istek
     # atıldı" demektir; API hatası veya şema doğrulama hatasında sonuç
     # `status="unverified"` olur ve adayın puanı YOKTUR. Kök neden (Ocak 2026
@@ -698,17 +445,16 @@ def _duo_aday_ozeti(result):
 
     # Ek deneme: ikinci API çağrısı gerçekten yapıldıysa (retry_called) sayılır.
     retried = [c for c in attempted if _api_calls(c) > 1 or c.get("critic_retry_called")]
-    accepted = [c.get("candidate_id") or c.get("candidate_number") for c in candidates if c.get("decision") == "accepted"]
+    accepted = [c.get("candidate_number") for c in candidates if c.get("decision") == "accepted"]
     # BULGU D: Writer çağrısı, GERÇEK aday sayısı ve TTS denemesi ayrı alanlardır.
     # TTS yeniden denemesi yeni aday üretmez; dış döngü bütçeyi sıfırlamaz.
     metrik = script.get("production_metrics") if isinstance(script.get("production_metrics"), dict) else {}
     writer_calls = metrik.get("writer_calls")
-    candidate_budget = metrik.get("candidate_budget")
     tts_attempts = metrik.get("tts_attempts")
     return {
         "total": len(candidates),
         "writer_calls": int(writer_calls) if isinstance(writer_calls, int) else len(candidates),
-        "candidate_budget": candidate_budget,
+        "candidate_budget": metrik.get("candidate_budget"),
         "tts_attempts": int(tts_attempts) if isinstance(tts_attempts, int) else None,
         "writer_failed": writer_only,
         "critic_attempted": len(attempted),
@@ -726,8 +472,7 @@ def _duo_aday_satiri(result):
     ozet = _duo_aday_ozeti(result)
     if not ozet:
         return ""
-    budget = ozet.get("candidate_budget") or 3
-    parcalar = [f"{ozet['total']} aday (en fazla {budget})", f"Writer çağrısı: {ozet['writer_calls']}",
+    parcalar = [f"{ozet['total']} aday (en fazla 3)", f"Writer çağrısı: {ozet['writer_calls']}",
                 f"Critic değerlendirdi: {ozet['critic_evaluated']}"]
     if ozet.get("tts_attempts") is not None:
         # TTS tekrarı aynı onaylı metinle yapılır; yeni Writer adayı değildir.
@@ -766,35 +511,24 @@ def _social_quarantined(result, asset):
     return isinstance(state, dict) and state.get("status") == "QUARANTINE_ASSET"
 
 
-def _qa_final_status(result):
+def _qa_final_label(result):
     qa = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
-    quarantined = [asset for asset in ("caption", "threads") if _social_quarantined(result, asset)]
     if qa.get("qa_unavailable"):
         if qa.get("core_qa_from_previous_round") and result.get("qa_pass"):
-            return "⚠️", f"KISMİ (son QA doğrulanamadı; {', '.join(quarantined)} karantinada, gönderilmedi)"
-        return "❓", f"FAIL (QA doğrulanamadı: {qa.get('qa_error_type') or 'unknown'})"
-    if qa.get("qa_skipped"):
-        return "⏭️", f"FAIL (QA atlandı: {qa.get('reason') or 'önceki aşama'})"
-    if not qa and result.get("qa_pass") is None:
-        return "⚪", "Çalıştırılmadı"
+            quarantined = [asset for asset in ("caption", "threads") if _social_quarantined(result, asset)]
+            return f"KISMİ (son QA doğrulanamadı; {', '.join(quarantined)} karantinada, gönderilmedi)"
+        return f"FAIL (QA doğrulanamadı: {qa.get('qa_error_type') or 'unknown'})"
     if not result.get("qa_pass"):
-        return "❌", "FAIL"
+        return "FAIL"
+    quarantined = [asset for asset in ("caption", "threads") if _social_quarantined(result, asset)]
     if quarantined:
-        return "⚠️", f"KISMİ (çekirdek devam; {', '.join(quarantined)} karantinada, gönderilmedi)"
+        return f"KISMİ (çekirdek devam; {', '.join(quarantined)} karantinada, gönderilmedi)"
     if qa.get("narration_quality_status") == "fallback_selected":
-        return "⚠️", "PASS (uyarılı: normal Critic kalite eşiği geçilmedi; güvenli fallback)"
+        return "PASS (uyarılı: normal Critic kalite eşiği geçilmedi; güvenli fallback)"
     nonblocking = qa.get("nonblocking_targets") or []
     if nonblocking:
-        return "⚠️", f"PASS (uyarılı: {', '.join(str(x) for x in nonblocking)})"
-    return "✅", "PASS"
-
-
-def _qa_final_icon(result):
-    return _qa_final_status(result)[0]
-
-
-def _qa_final_label(result):
-    return _qa_final_status(result)[1]
+        return f"PASS (uyarılı: {', '.join(str(x) for x in nonblocking)})"
+    return "PASS"
 
 
 def _social_provenance_lines(result):
@@ -935,10 +669,10 @@ def _duo_quality_lines(result):
     if not candidates:
         return []
     lines = ["🎭 DUO ADAY TEŞHİSİ"]
-    for candidate in candidates:
+    for candidate in candidates[:3]:
         if not isinstance(candidate, dict):
             continue
-        number = candidate.get("candidate_id") or candidate.get("candidate_number", "?")
+        number = candidate.get("candidate_number", "?")
         writer_result = candidate.get("writer_result", "unknown")
         rhythm = candidate.get("rhythm_check")
         if isinstance(rhythm, dict):
@@ -1036,22 +770,9 @@ def _production_metric_lines(result, timing=None):
     lines = [
         f"⏱️ Üretim: {seconds(production)} | duvar: {seconds(measured_timing.get('wall_time_seconds'))} | "
         f"format: {shown(metrics.get('selected_format'))} | segment: {shown(metrics.get('segment_count'))} | TTS Part: {shown(tts.get('tts_part_count'))}",
-    ]
-    phase_parts = []
-    if measured_timing.get("compression_seconds") is not None:
-        phase_parts.append(f"sıkıştırma: {seconds(measured_timing['compression_seconds'])}")
-    if measured_timing.get("compression_413_seconds") is not None:
-        phase_parts.append(f"413 sıkıştırma: {seconds(measured_timing['compression_413_seconds'])}")
-    if measured_timing.get("delivery_seconds") is not None:
-        phase_parts.append(f"teslimat: {seconds(measured_timing['delivery_seconds'])}")
-    if measured_timing.get("final_report_seconds") is not None:
-        phase_parts.append(f"final rapor: {seconds(measured_timing['final_report_seconds'])}")
-    if phase_parts:
-        lines.append("⏱️ Ayrı fazlar: " + " | ".join(phase_parts) + " (çift sayılmaz)")
-    lines.append(
         f"🎙️ TTS: {shown(tts.get('status'))} | model: {shown(tts.get('model'))} | fallback: {shown(fallback.get('status'))} | "
         f"API: {seconds(tts.get('api_seconds'))} | WAV hazırlık: {seconds(tts.get('wav_preparation_seconds'))} | WAV: {seconds(tts.get('wav_duration_seconds'))}",
-    )
+    ]
     if silence:
         lines.append(f"🔇 WAV sessizlik: {shown(silence.get('internal_count'))} iç | {seconds(silence.get('internal_total_seconds'))} | token: {shown(usage.get('status'))} | maliyet: {shown(cost.get('status'))}")
     else:
@@ -1104,13 +825,7 @@ def _candidate_selection_lines(result):
     ]
     if selection.get("status") == "fallback_selected":
         lines.append("⚠️ Normal Critic kalite eşiği geçilmedi; bağımsız güvenlik kontrolüyle fallback seçildi.")
-    recovery_parts = [f"Kurtarma çağrısı: {metrics.get('recovery_calls', 0)}"]
-    if metrics.get("triage_calls") or metrics.get("final_recovery_calls"):
-        recovery_parts.append(f"triyaj: {metrics.get('triage_calls', 0)}, final: {metrics.get('final_recovery_calls', 0)}")
-    recovery_parts.append(f"retry: {metrics.get('recovery_retries', 0)}")
-    if metrics.get("reselection_calls"):
-        recovery_parts.append(f"QA yeniden seçim: {metrics.get('reselection_calls', 0)}")
-    lines.append("• " + " | ".join(recovery_parts))
+    lines.append(f"• Kurtarma çağrısı: {metrics.get('recovery_calls', 0)} | retry: {metrics.get('recovery_retries', 0)}")
     for item in selection.get("candidates") or []:
         if isinstance(item, dict):
             verdict = item.get("recovery_assessment") or item.get("round_one_assessment") or {}
@@ -1141,22 +856,19 @@ def _content_report_lines(result):
 
 
 def _stage_report_lines(result):
+    labels = {"candidates": "Aday üretimi ve seçimi", "writer": "Writer", "critic": "Critic", "caption": "Caption üretimi", "threads": "Threads metni üretimi", "qa": "QA", "tts": "TTS", "wav": "WAV süre kontrolü", "vertical": "Dikey kompozisyon",
+              "cover": "Kapak", "subtitles": "Altyazı", "render": "FFmpeg render",
+              "fallback": "Yedek render", "media": "Medya kontrolü",
+              "compression": "Telegram boyut kontrolü", "delivery": "Telegram teslimatı"}
+    states = {"pending": "⏳ Bekliyor", "running": "🔄 Çalışıyor", "done": "✅ Tamamlandı",
+              "warning": "⚠️ Uyarıyla tamamlandı", "skipped": "⏭️ Atlandı", "failed": "❌ Başarısız"}
     stages = result.get("stage_results") if isinstance(result.get("stage_results"), dict) else {}
     lines = []
-    for key, label, _parent, optional, default_parallel, _modes in _STAGE_SPECS:
+    for key, label in labels.items():
         data = stages.get(key)
-        if not isinstance(data, dict):
-            continue
-        status = data.get("status")
-        if status not in _STAGE_SYMBOLS:
-            continue
-        if _is_unused_optional(optional, status, data.get("runs")):
-            continue
-        secs = data.get("seconds")
-        dur = f" ({secs:.2f}s)" if isinstance(secs, (int, float)) and not isinstance(secs, bool) else ""
-        par = " [paralel]" if data.get("parallel", default_parallel) and dur else ""
-        note = f" — {_scrub(data['detail'])}" if data.get("detail") else ""
-        lines.append(f"• {label}: {_STAGE_SYMBOLS[status]}{dur}{par}{note}")
+        if isinstance(data, dict) and data.get("status") in states:
+            note = f" — {_scrub(data['detail'])}" if data.get("detail") else ""
+            lines.append(f"• {label}: {states[data['status']]}{note}")
     return lines
 
 
@@ -1164,16 +876,17 @@ def _video_delivery_lines(delivery):
     if not isinstance(delivery, dict):
         return []
     labels = {"video": "Video", "caption": "Caption", "threads": "Threads metni (Telegram)", "final_report": "Final rapor"}
-    return [f"• {label}: {_DELIVERY_STATUS_LABELS.get(delivery.get(key), 'Bilinmiyor')}" for key, label in labels.items()]
+    states = {"pending": "⏳ Bekliyor", "delivered": "✅ Gönderildi", "failed": "❌ Gönderilemedi",
+              "not_available": "⏭️ Üretilmedi", "quarantined": "⛔ Karantinada; gönderilmedi"}
+    return [f"• {label}: {states.get(delivery.get(key), 'Bilinmiyor')}" for key, label in labels.items()]
 
 
 def _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu="", timing=None):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
-    resolved_steps = _resolve_step_status(step_status, result, PIPELINE_STEPS)
     lines = ["📊 PIPELINE RAPORU", "📌 ÜRETİM ÖZETİ", ""]
     for i, name in enumerate(PIPELINE_STEPS):
-        lines.append(f"{resolved_steps.get(i, '⚪')} {i+1}/{len(PIPELINE_STEPS)} {name}")
+        lines.append(f"{step_status.get(i, '⚪')} {i+1}/{len(PIPELINE_STEPS)} {name}")
     input_media = result.get("input_media") or {}
     output_media = result.get("output_media") or {}
     editorial = result.get("editorial_brief") if isinstance(result.get("editorial_brief"), dict) else {}
@@ -1194,8 +907,7 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
         _tts_hiz_etiketi(),
         f"🔁 QA regeneration: {result.get('qa_regeneration_rounds', 0)} / {MAX_QA_REGEN}"
         + (f" (+{SOCIAL_QA_EXTRA_REGEN} sosyal, ayrı sayaç)" if SOCIAL_QA_EXTRA_REGEN else ""),
-        f"{_qa_final_icon(result)} QA final: {_qa_final_label(result)}",
-        *([f"🚫 Durma nedeni: {_scrub(result['failure_reason'])}"] if result.get("failure_reason") else []),
+        f"✅ QA final: {_qa_final_label(result)}",
         *_social_provenance_lines(result),
         *([_duo_aday_satiri(result)] if _duo_aday_satiri(result) else []),
         f"🎚️ Senkron: {result.get('sync_note') or _senkron_varsayilani(result)}",
@@ -1321,23 +1033,17 @@ def _text_voiceover_message(result):
 def _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=None):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
-    delivery_status = delivery_status if isinstance(delivery_status, dict) else {}
-    resolved_steps = _resolve_step_status(step_status, result, TEXT_PIPELINE_STEPS)
     lines = ["📊 TEXT-ONLY PIPELINE RAPORU", "📌 ÜRETİM ÖZETİ", ""]
     for index, name in enumerate(TEXT_PIPELINE_STEPS):
-        lines.append(f"{resolved_steps.get(index, '⚪')} {index + 1}/{len(TEXT_PIPELINE_STEPS)} {name}")
+        lines.append(f"{step_status.get(index, '⚪')} {index + 1}/8 {name}")
     lines += [
         "",
         f"🎯 İçerik tonu: {TON_LABELS.get(tone_key, tone_key)}",
         f"📝 Reels metadata başlığı: {str(result.get('reels_baslik') or 'Üretilmedi')[:120]}",
         f"🗣️ Gerçek voice mode: {result.get('ses_modu') or 'Bilinmiyor'}",
         f"🎙️ Gerçek TTS sesi: {result.get('ses_modu_sesi') or result.get('kullanilan_ses_modeli') or result.get('secilen_ses_ingilizce') or 'Bilinmiyor'}",
-        f"🔁 QA regeneration: {result.get('qa_regeneration_rounds', 0)} / {MAX_QA_REGEN}"
-        + (f" (+{SOCIAL_QA_EXTRA_REGEN} sosyal, ayrı sayaç)" if SOCIAL_QA_EXTRA_REGEN else ""),
-        f"{_qa_final_icon(result)} QA final: {_qa_final_label(result)}",
-        *([f"🚫 Durma nedeni: {_scrub(result['failure_reason'])}"] if result.get("failure_reason") else []),
+        f"✅ QA final: {_qa_final_label(result)}",
         *_social_provenance_lines(result),
-        *([_duo_aday_satiri(result)] if _duo_aday_satiri(result) else []),
         _secilen_kapak_etiketi(result),
         f"🎧 WAV hazır: {'Evet' if delivery_status.get('tts_wave') != 'not_available' and result.get('ses_basarili') else 'Hayır'}",
         "",
@@ -1347,16 +1053,13 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
     qa_lines = _qa_issue_lines(result.get("qa_result"))
     if qa_lines:
         lines += ["", "🔍 QA BULGULARI"] + qa_lines
-    selection_lines = _candidate_selection_lines(result)
-    if selection_lines:
-        lines += ["", *selection_lines]
     duo_lines = _duo_quality_lines(result)
     if duo_lines:
         lines += ["", *duo_lines]
     editorial_lines = _editorial_trace_lines(result)
     if editorial_lines:
         lines += ["", *editorial_lines]
-    lines += ["", "📋 AŞAMALAR VE TESLİMAT", *_stage_report_lines(result), "📦 TELEGRAM TESLİMAT DURUMU"]
+    lines += ["", "🎬 MEDYA VE TESLİMAT", *_stage_report_lines(result), "📦 TELEGRAM TESLİMAT DURUMU"]
     delivery_labels = {
         "caption": "Caption + hashtag",
         "title_options": "Kapak başlığı alternatifleri",
@@ -1365,8 +1068,15 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
         "tts_wave": "TTS WAV dosyası",
         "final_report": "Final rapor",
     }
+    display_status = {
+        "delivered": "✅ Gönderildi",
+        "failed": "❌ Gönderilemedi",
+        "not_available": "— Üretilmedi / yok",
+        "quarantined": "⛔ Karantinada; gönderilmedi",
+        "pending": "⏳ Bekliyor",
+    }
     for key, label in delivery_labels.items():
-        lines.append(f"• {label}: {_DELIVERY_STATUS_LABELS.get(delivery_status.get(key), 'Bilinmiyor')}")
+        lines.append(f"• {label}: {display_status.get(delivery_status.get(key), 'Bilinmiyor')}")
     lines += [f"⚠️ Uyarı: {len(warnings)}", f"❌ Hata: {len(errors)}"]
     metric_lines = _production_metric_lines(result, timing)
     if metric_lines:
@@ -1379,7 +1089,6 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
 
 
 def _deliver_text_asset(key, label, callback, delivery_status, delivery_errors, log):
-    started = time.perf_counter()
     try:
         callback()
         delivery_status[key] = "delivered"
@@ -1389,10 +1098,6 @@ def _deliver_text_asset(key, label, callback, delivery_status, delivery_errors, 
         detail = f"{label}: {type(exc).__name__}: {str(exc)[:180]}"
         delivery_errors.append(detail)
         log(f"⚠️ Telegram teslimat başarısız ({label}): {type(exc).__name__}: {str(exc)[:180]}")
-    finally:
-        ended = time.perf_counter()
-        if not _log_call(log, "has_delivery_asset", key):
-            _log_call(log, "record_delivery", key, started, ended)
 
 
 def _qa_text(qa_result):
@@ -1472,78 +1177,39 @@ def _setup_env(steps, loading_id):
     tone_key = os.environ.get("CONTENT_TONE", "dengeli").strip().lower()
     tone_key = tone_key if tone_key in TON_MAP else "dengeli"
     selected_tone = TON_MAP[tone_key]
-    is_video_steps = (steps == PIPELINE_STEPS)
-    is_text_steps = (steps == TEXT_PIPELINE_STEPS)
-    is_known_steps = is_video_steps or is_text_steps
-    mode = "text" if is_text_steps else "video"
-    capture_diagnostics = is_video_steps  # video path medya teşhisi satırlarını warnings'e ekler
+    capture_diagnostics = steps is PIPELINE_STEPS  # video path medya teşhisi satırlarını warnings'e ekler
     process_started = time.perf_counter()
-    timing_utc = {"started_at": _utc_iso(), "production_ended_at": None, "finalized_at": None}
     active_stage = {"index": None, "started": None}
-    stage_intervals = {}
-    state = {"production_end": None, "finalized_at": None, "live_locked": False, "current_label": "", "delivered_video": None}
-    delivery_intervals = {}
-    compression_413_intervals = []
-    active_specs = tuple(spec for spec in _STAGE_SPECS if mode in spec[5])
-    detail_records = {
-        key: {
-            "label": label,
-            "parent_step": parent,
-            "optional": optional,
-            "parallel": parallel,
-            "status": "pending",
-            "detail": "",
-            "call_status": "",
-            "outcome": "",
-            "runs": 0,
-            "active_count": 0,
-            "open_started": None,
-            "intervals": [],
-            "attempts": [],
-            "validation_seconds": None,
-        }
-        for key, label, parent, optional, parallel, _modes in active_specs
+    stage_durations = {}
+    production_end = {"value": None}
+    detailed_steps = {
+        "candidates": "Aday üretimi ve seçimi",
+        "writer": "Writer çağrısı",
+        "critic": "Critic değerlendirmesi",
+        "caption": "Caption üretimi",
+        "threads": "Threads metni üretimi",
+        "qa": "Final QA",
+        "tts": "TTS üretimi (WAV hazırlığı dahil)",
+        "wav": "WAV süre kontrolü",
+        "vertical": "Dikey kompozisyon hazırlığı",
+        "cover": "Kapak seçimi ve sekansı",
+        "subtitles": "Altyazı zamanlama ve ASS",
+        "render": "FFmpeg video + ses render",
+        "fallback": "Yedek render",
+        "media": "Son medya kontrolü",
+        "compression": "Telegram boyut kontrolü",
+        "delivery": "Telegram teslimatı",
     }
+    if steps is TEXT_PIPELINE_STEPS:
+        detailed_steps = {k: v for k, v in detailed_steps.items() if k in {"candidates", "writer", "critic", "caption", "threads", "qa", "tts", "wav", "delivery"}}
+    detail_status = {key: ("pending", "") for key in detailed_steps}
     detail_lock = threading.RLock()
+    symbols = {"pending": "⏳ Bekliyor", "running": "🔄 Çalışıyor", "done": "✅ Tamamlandı",
+               "warning": "⚠️ Uyarıyla tamamlandı", "skipped": "⏭️ Atlandı", "failed": "❌ Başarısız"}
     editor = _LoadingEditor(
         loading_id,
         on_error=lambda exc: log(f"⚠️ Loading mesajı güncellenemedi: {type(exc).__name__}: {str(exc)[:160]}"),
     )
-
-    def _sync_step_status_locked():
-        if not is_known_steps:
-            return
-        for idx in range(len(steps)):
-            step_status[idx] = _STEP_STATUS_ICONS.get(_derive_step_state(idx, _step_children(idx, active_specs, detail_records)), "⚪")
-
-    def _render_live_card_locked():
-        completed = sum(1 for i in range(len(steps)) if step_status.get(i) in {"🟢", "⚠️"})
-        lines = [f"⏳ İLERLEME ({completed}/{len(steps)})", ""]
-        if state["current_label"]:
-            lines.append(f"Şu an: {state['current_label']}")
-            lines.append("")
-        for idx, name in enumerate(steps):
-            lines.append(f"{step_status.get(idx, '⚪')} {idx + 1}/{len(steps)} {name}")
-        lines += ["", "📋 AŞAMA DETAYI"]
-        for key, label, _parent, optional, _par, _modes in active_specs:
-            rec = detail_records[key]
-            st = rec["status"]
-            if _is_unused_optional(optional, st, rec["runs"]):
-                continue
-            dur = ""
-            if rec["intervals"] and rec["active_count"] == 0:
-                dur = f" ({_merged_intervals_seconds(rec['intervals']):.1f}s)"
-            note = f" — {_scrub(rec['detail'])[:120]}" if rec["detail"] else ""
-            lines.append(f"{_STAGE_SYMBOLS[st]} · {label}{dur}{note}")
-        lines += ["", f"⚠️ Uyarı: {len(warnings)} | ❌ Hata: {len(errors)}"]
-        card = "\n".join(lines)
-        if len(card) > TELEGRAM_TEXT_LIMIT - 32:
-            card = card[:TELEGRAM_TEXT_LIMIT - 40] + "\n…"
-        return card
-
-    def _submit_card(card):
-        if card is not None:
-            editor.submit(card)
 
     def log(msg):
         # Actions satırlarında UTC duvar saati + job başlangıcından itibaren süre.
@@ -1551,368 +1217,96 @@ def _setup_env(steps, loading_id):
         # prompt veya tam model çıktısı hiçbir zaman yazdırılmaz.
         text = _scrub(str(msg).strip())
         elapsed = time.perf_counter() - process_started
-        stamp = _utc_iso()
+        stamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         print(f"[{stamp}] [+{elapsed:8.2f}s] {text}", flush=True)
-        with detail_lock:
-            if "❌" in text:
-                errors.append(text)
-            elif "⚠️" in text:
-                warnings.append(text)
-            elif _ERROR_WORD_RE.search(text):
-                errors.append(text)
-            elif _WARNING_WORD_RE.search(text):
-                warnings.append(text)
-            elif capture_diagnostics and (text.startswith("📐 ") or text.startswith("🎚️ ")):
-                warnings.append(text)
+        lower = text.lower()
+        if "⚠️" in text or "uyarı" in lower or "warning" in lower:
+            warnings.append(text)
+        if "❌" in text or "hata" in lower or "error" in lower:
+            errors.append(text)
+        if capture_diagnostics and (text.startswith("📐 ") or text.startswith("🎚️ ")):
+            warnings.append(text)
 
-    def stage(name, status, detail="", meta=None):
-        if name not in detail_records or status not in _STAGE_SYMBOLS:
+    def stage(name, status, detail=""):
+        if name not in detail_status or status not in symbols:
             return
-        now = time.perf_counter()
-        card = None
-        safe_meta = meta if isinstance(meta, dict) else {}
-        filtered_meta = _filter_meta(safe_meta)
-        detail_text = str(detail or "")
         with detail_lock:
-            rec = detail_records[name]
-            rec["status"] = status
-            rec["detail"] = detail_text
-            if safe_meta.get("call_status"):
-                rec["call_status"] = str(safe_meta["call_status"])
-            if safe_meta.get("outcome"):
-                rec["outcome"] = str(safe_meta["outcome"])
-            if safe_meta.get("outcome") == "summary":
-                val_sec = safe_meta.get("validation_seconds")
-                if isinstance(val_sec, (int, float)) and not isinstance(val_sec, bool):
-                    rec["validation_seconds"] = round(float(val_sec), 6)
-            if status == "running":
-                rec["active_count"] += 1
-                if rec["open_started"] is None:
-                    rec["open_started"] = now
-                rec["runs"] += 1
-                if len(rec["attempts"]) < 64:
-                    att = {
-                        "index": rec["runs"],
-                        "status": "running",
-                        "call_status": str(safe_meta.get("call_status") or "running"),
-                        "detail": _scrub(detail_text)[:200],
-                        "seconds": None,
-                        **filtered_meta,
-                    }
-                    rec["attempts"].append(att)
-                state["current_label"] = rec["label"]
-            elif status in {"done", "warning", "failed", "unverified", "skipped"}:
-                just_closed = False
-                closed_seconds = None
-                if rec["active_count"] > 0:
-                    rec["active_count"] -= 1
-                    if rec["active_count"] == 0 and rec["open_started"] is not None:
-                        closed_seconds = max(0.0, now - rec["open_started"])
-                        rec["intervals"].append((rec["open_started"], now))
-                        rec["open_started"] = None
-                        just_closed = True
-                if safe_meta.get("outcome") != "summary":
-                    if rec["attempts"] and (
-                        just_closed
-                        or rec["attempts"][-1].get("status") == "running"
-                        or (not rec["attempts"][-1].get("outcome") and (
-                            not filtered_meta.get("candidate_id")
-                            or not rec["attempts"][-1].get("candidate_id")
-                            or rec["attempts"][-1].get("candidate_id") == filtered_meta.get("candidate_id")
-                        ))
-                    ):
-                        att = rec["attempts"][-1]
-                        att["status"] = status
-                        att["detail"] = _scrub(detail_text)[:200]
-                        if safe_meta.get("call_status"):
-                            att["call_status"] = str(safe_meta["call_status"])
-                        if safe_meta.get("outcome"):
-                            att["outcome"] = str(safe_meta["outcome"])
-                        if closed_seconds is not None:
-                            att["seconds"] = round(closed_seconds, 6)
-                        att.update(filtered_meta)
-                    elif len(rec["attempts"]) < 64 and (
-                        filtered_meta.get("candidate_id")
-                        or filtered_meta.get("fallback_kind")
-                        or (status == "skipped" and filtered_meta.get("reason"))
-                    ):
-                        rec["attempts"].append({
-                            "index": len(rec["attempts"]) + 1,
-                            "status": status,
-                            "call_status": str(safe_meta.get("call_status") or ""),
-                            "outcome": str(safe_meta.get("outcome") or ""),
-                            "detail": _scrub(detail_text)[:200],
-                            "seconds": None,
-                            **filtered_meta,
-                        })
-            _sync_step_status_locked()
-            if is_known_steps and not state["live_locked"]:
-                card = _render_live_card_locked()
-        _submit_card(card)
-
-    stage.accepts_meta = True
+            detail_status[name] = (status, str(detail or ""))
+            lines = ["⏳ ÜRETİM AŞAMALARI", ""]
+            lines.extend(f"{symbols[state]} · {label}" + (f" — {note}" if note else "")
+                         for key, label in detailed_steps.items()
+                         for state, note in [detail_status[key]])
+            editor.submit("\n".join(lines))
 
     def finish_details():
-        now = time.perf_counter()
-        card = None
         with detail_lock:
-            changed = False
-            for rec in detail_records.values():
-                if rec["status"] == "running":
-                    if rec["open_started"] is not None:
-                        closed = max(0.0, now - rec["open_started"])
-                        rec["intervals"].append((rec["open_started"], now))
-                        rec["open_started"] = None
-                        if rec["attempts"] and rec["attempts"][-1].get("status") == "running":
-                            rec["attempts"][-1]["status"] = "failed"
-                            rec["attempts"][-1]["seconds"] = round(closed, 6)
-                    rec["active_count"] = 0
-                    rec["status"] = "failed"
-                    changed = True
-                elif rec["status"] == "pending":
-                    rec["status"] = "not_started"
-                    changed = True
-            _sync_step_status_locked()
-            if changed and is_known_steps and not state["live_locked"]:
-                card = _render_live_card_locked()
-        _submit_card(card)
-
-    def _rec_intervals_locked(rec, now):
-        ivs = list(rec["intervals"])
-        if rec["open_started"] is not None:
-            ivs.append((rec["open_started"], now))
-        return ivs
-
-    def _step_intervals_locked(idx, now):
-        ivs = list(stage_intervals.get(idx, ()))
-        if active_stage["index"] == idx and active_stage["started"] is not None and now >= active_stage["started"]:
-            ivs.append((active_stage["started"], now))
-        return ivs
+            for name, (status, detail) in list(detail_status.items()):
+                if status in {"pending", "running"}:
+                    stage(name, "skipped" if status == "pending" else "failed", detail)
 
     def detail_snapshot():
-        now = time.perf_counter()
         with detail_lock:
-            end_ts = state["finalized_at"] if state["finalized_at"] is not None else now
-            snap = {}
-            for key, rec in detail_records.items():
-                if _is_unused_optional(rec["optional"], rec["status"], rec["runs"]):
-                    continue
-                if key == "delivery" and delivery_intervals:
-                    secs = _merged_or_none([iv for ivs in delivery_intervals.values() for iv in ivs])
-                else:
-                    intervals = _rec_intervals_locked(rec, end_ts)
-                    if key == "compression" and compression_413_intervals:
-                        intervals.extend(compression_413_intervals)
-                    secs = _merged_or_none(intervals)
-                entry = {
-                    "label": rec["label"],
-                    "parent_step": (rec["parent_step"] + 1) if rec["parent_step"] is not None else None,
-                    "parallel": rec["parallel"],
-                    "status": rec["status"],
-                    "detail": rec["detail"],
-                    "seconds": secs,
-                    "runs": rec["runs"],
-                }
-                if rec["call_status"]:
-                    entry["call_status"] = rec["call_status"]
-                if rec["outcome"]:
-                    entry["outcome"] = rec["outcome"]
-                if rec["validation_seconds"] is not None:
-                    entry["validation_seconds"] = rec["validation_seconds"]
-                if rec["attempts"]:
-                    entry["attempts"] = [dict(a) for a in rec["attempts"]]
-                snap[key] = entry
-            return snap
+            return {name: {"status": status, "detail": detail} for name, (status, detail) in detail_status.items()}
 
     def _close_active_stage(end=None):
-        with detail_lock:
-            idx = active_stage["index"]
-            started = active_stage["started"]
-            if idx is None or started is None:
-                return
-            stop = end if end is not None else time.perf_counter()
-            elapsed = stop - started
-            if stop >= started:
-                stage_intervals.setdefault(idx, []).append((float(started), float(stop)))
-            active_stage["index"] = None
-            active_stage["started"] = None
+        idx = active_stage["index"]
+        started = active_stage["started"]
+        if idx is None or started is None:
+            return
+        elapsed = (end if end is not None else time.perf_counter()) - started
+        stage_durations[idx] = stage_durations.get(idx, 0.0) + elapsed
         log(f"📊 STAGE END   | {idx+1}/{len(steps)} {steps[idx]} | {elapsed:.2f}s ({elapsed/60:.2f} dk)")
+        active_stage["index"] = None
+        active_stage["started"] = None
 
     def progress(n, total, msg):
         done = max(0, min(n - 1, len(steps)))
         idx = n - 1 if 0 < n <= min(4, len(steps)) else None
-        started_msg = None
         if idx != active_stage["index"]:
             _close_active_stage()
             if idx is not None:
-                with detail_lock:
-                    active_stage["index"] = idx
-                    active_stage["started"] = time.perf_counter()
-                started_msg = f"📊 STAGE START | {idx+1}/{len(steps)} {steps[idx]}"
-        if started_msg:
-            log(started_msg)
-        card = None
-        with detail_lock:
-            if not is_known_steps:
-                if 0 < done <= 3:
-                    step_status[done - 1] = "🟢"
-                if n <= 4:
-                    current = steps[idx] if idx is not None else str(msg)
-                    card = _loading_text(done, current, len(warnings), len(errors), steps=steps)
-            else:
-                if 0 < n <= len(steps):
-                    state["current_label"] = steps[n - 1]
-                elif msg:
-                    state["current_label"] = str(msg)
-                _sync_step_status_locked()
-                if not state["live_locked"]:
-                    card = _render_live_card_locked()
-        _submit_card(card)
+                active_stage["index"] = idx
+                active_stage["started"] = time.perf_counter()
+                log(f"📊 STAGE START | {idx+1}/{len(steps)} {steps[idx]}")
+        # The later legacy callbacks are emitted after the agentic/QA loop,
+        # not at actual Caption, Threads, QA or TTS boundaries.
+        if 0 < done <= 3:
+            step_status[done - 1] = "🟢"
+        if n <= 4:
+            current = steps[idx] if idx is not None else str(msg)
+            editor.submit(_loading_text(done, current, len(warnings), len(errors), steps=steps))
 
     def mark_production_end():
-        end_to_close = None
-        with detail_lock:
-            if state["production_end"] is None:
-                end = time.perf_counter()
-                state["production_end"] = end
-                timing_utc["production_ended_at"] = _utc_iso()
-                end_to_close = end
-        if end_to_close is not None:
-            _close_active_stage(end_to_close)
-
-    def mark_finalized():
-        with detail_lock:
-            if state["finalized_at"] is None:
-                state["finalized_at"] = time.perf_counter()
-                timing_utc["finalized_at"] = _utc_iso()
-
-    def lock_live():
-        with detail_lock:
-            state["live_locked"] = True
-        editor.flush()
-
-    def record_stage_interval(name, start, end):
-        with detail_lock:
-            rec = detail_records.get(name)
-            if rec is not None and end >= start:
-                rec["intervals"].append((float(start), float(end)))
-                rec["runs"] = max(rec["runs"], 1)
-
-    def record_delivery(asset, start, end):
-        with detail_lock:
-            delivery_intervals.setdefault(str(asset), []).append((float(start), float(end)))
-
-    def record_compression_413(start, end):
-        with detail_lock:
-            compression_413_intervals.append((float(start), float(end)))
-
-    def has_delivery_asset(asset):
-        with detail_lock:
-            return bool(delivery_intervals.get(str(asset)))
-
-    def set_delivered_video(video_path):
-        with detail_lock:
-            state["delivered_video"] = str(video_path) if video_path else None
-
-    def get_delivered_video():
-        with detail_lock:
-            return state["delivered_video"]
-
-    def _stage_seconds_locked(key, now):
-        rec = detail_records.get(key)
-        return _merged_or_none(_rec_intervals_locked(rec, now)) if rec else None
+        if production_end["value"] is None:
+            end = time.perf_counter()
+            production_end["value"] = end
+            _close_active_stage(end)
 
     def timing_snapshot():
-        with detail_lock:
-            now = state["finalized_at"] if state["finalized_at"] is not None else time.perf_counter()
-            prod_end = state["production_end"] if state["production_end"] is not None else now
-            if not is_known_steps:
-                active_idx = {active_stage["index"]} if active_stage["index"] is not None else set()
-                stages_out = []
-                for idx in sorted(set(stage_intervals) | active_idx):
-                    secs = _merged_or_none(_step_intervals_locked(idx, now))
-                    if secs is not None:
-                        stages_out.append({"index": idx + 1, "name": steps[idx], "seconds": secs})
-                return {
-                    "production_seconds": round(max(0.0, prod_end - process_started), 6),
-                    "wall_time_seconds": round(max(0.0, now - process_started), 6),
-                    "stages": stages_out,
-                    "production_scope": "worker setup to pipeline return; excludes Telegram delivery",
-                    "wall_scope": "worker setup to result document; may include Telegram delivery",
-                }
-            _sync_step_status_locked()
-            loop_intervals = _step_intervals_locked(3, now)
-            stage_list = []
-            for idx, name in enumerate(steps):
-                intervals = [
-                    iv for key, _l, parent, _o, _p, _m in active_specs if parent == idx
-                    for iv in _rec_intervals_locked(detail_records[key], now)
-                ]
-                if idx == 3:
-                    intervals.extend(loop_intervals)
-                elif not intervals and idx in (0, 1, 2):
-                    intervals = _step_intervals_locked(idx, now)
-                stage_list.append({
-                    "index": idx + 1,
-                    "name": name,
-                    "status": _ICON_TO_STEP_STATE.get(step_status.get(idx), "not_started"),
-                    "seconds": _merged_or_none(intervals),
-                })
-            delivery_assets = {k: _merged_or_none(ivs) for k, ivs in delivery_intervals.items() if ivs}
-            all_delivery = [iv for ivs in delivery_intervals.values() for iv in ivs]
-            delivery_secs = _merged_or_none(all_delivery)
-            if delivery_secs is None:
-                delivery_secs = _stage_seconds_locked("delivery", now)
-            return {
-                "production_seconds": round(max(0.0, prod_end - process_started), 6),
-                "compression_seconds": _stage_seconds_locked("compression", now) if is_video_steps else None,
-                "compression_413_seconds": _merged_or_none(compression_413_intervals),
-                "delivery_seconds": delivery_secs,
-                "delivery_assets": delivery_assets,
-                "final_report_seconds": delivery_assets.get("final_report"),
-                "wall_time_seconds": round(max(0.0, now - process_started), 6),
-                "setup_and_analysis_copy_seconds": _stage_seconds_locked("analysis_copy", now) if is_video_steps else None,
-                "agentic_loop_wall_seconds": _merged_or_none(loop_intervals),
-                "stages": stage_list,
-                "parallel_steps": [5, 6],
-                "timing_utc": dict(timing_utc),
-                "production_scope": "worker setup to pipeline return; excludes Telegram compression and delivery (includes analysis_copy)",
-                "wall_scope": "worker setup to finalized result; disjoint phases are production, compression, compression_413, delivery",
-                "double_counting_note": (
-                    "Composite steps merge overlapping child intervals. Step 4 merges the full Agentic loop span "
-                    "(progress 4 to 5) with its child stages without double-counting. Steps 4-8 overlap in wall time "
-                    "(Caption/Threads run in parallel with Agentic/QA/TTS), so summing per-step seconds "
-                    "can exceed production_seconds. HTTP 413 retry compression is excluded from video delivery."
-                ),
-            }
+        now = time.perf_counter()
+        stages = dict(stage_durations)
+        if active_stage["index"] is not None and active_stage["started"] is not None:
+            idx = active_stage["index"]
+            stages[idx] = stages.get(idx, 0.0) + now - active_stage["started"]
+        return {
+            "production_seconds": round((production_end["value"] if production_end["value"] is not None else now) - process_started, 6),
+            "wall_time_seconds": round(now - process_started, 6),
+            "stages": [{"index": idx + 1, "name": steps[idx], "seconds": round(seconds, 6)} for idx, seconds in sorted(stages.items())],
+            "production_scope": "worker setup to pipeline return; excludes Telegram delivery",
+            "wall_scope": "worker setup to result document; may include Telegram delivery",
+        }
 
     def finish_timing(status="SUCCESS"):
         mark_production_end()
-        mark_finalized()
         _close_active_stage()
         editor.flush()
-        snap = timing_snapshot()
-        total_elapsed = snap["wall_time_seconds"]
+        total_elapsed = time.perf_counter() - process_started
         log("=" * 72)
         log(f"📈 PIPELINE TIMING SUMMARY | status={status}")
-        if is_known_steps:
-            for item in snap["stages"]:
-                secs = item["seconds"]
-                if secs is not None:
-                    log(f"📈 {item['index']}/{len(steps)} {item['name']} [{item['status']}]: {secs:.2f}s ({secs/60:.2f} dk)")
-                else:
-                    log(f"📈 {item['index']}/{len(steps)} {item['name']} [{item['status']}]: —")
-            log(f"📈 Faz — Üretim: {snap['production_seconds']:.2f}s")
-            if snap.get("compression_seconds") is not None:
-                log(f"📈 Faz — Sıkıştırma: {snap['compression_seconds']:.2f}s")
-            if snap.get("compression_413_seconds") is not None:
-                log(f"📈 Faz — 413 ek sıkıştırma: {snap['compression_413_seconds']:.2f}s")
-            if snap.get("delivery_seconds") is not None:
-                log(f"📈 Faz — Telegram teslimatı: {snap['delivery_seconds']:.2f}s")
-        else:
-            for item in snap["stages"]:
-                seconds = item["seconds"]
-                log(f"📈 {item['index']}/{len(steps)} {item['name']}: {seconds:.2f}s ({seconds/60:.2f} dk)")
+        for idx, name in enumerate(steps):
+            if idx in stage_durations:
+                seconds = stage_durations[idx]
+                log(f"📈 {idx+1}/{len(steps)} {name}: {seconds:.2f}s ({seconds/60:.2f} dk)")
         log(f"🏁 PIPELINE WALL TIME: {total_elapsed:.2f}s ({total_elapsed/60:.2f} dk)")
         log("=" * 72)
 
@@ -1923,14 +1317,6 @@ def _setup_env(steps, loading_id):
     log.close_stage = _close_active_stage
     log.flush_progress = editor.flush
     log.mark_production_end = mark_production_end
-    log.mark_finalized = mark_finalized
-    log.lock_live = lock_live
-    log.record_stage_interval = record_stage_interval
-    log.record_delivery = record_delivery
-    log.record_compression_413 = record_compression_413
-    log.has_delivery_asset = has_delivery_asset
-    log.set_delivered_video = set_delivered_video
-    log.get_delivered_video = get_delivered_video
     log.timing_snapshot = timing_snapshot
     return step_status, warnings, errors, tone_key, selected_tone, log, progress
 
@@ -2014,46 +1400,26 @@ def _telegram_video_boyutunu_dogrula_ve_sikistir(final_path: str, log, warnings:
             if yeni_mb > limit_mb:
                 warnings.append(f"⚠️ Sıkıştırma sonrası hâlâ {yeni_mb:.1f} MB > {limit_mb:.0f} MB; Telegram 413 riski sürüyor — kullanıcı bilgilendirilecek.")
             else:
-                log(f"✅ Video sıkıştırılarak {yeni_mb:.1f} MB'e indirildi (limit {limit_mb:.0f} MB).")
+                warnings.append(f"✅ Video sıkıştırılarak {yeni_mb:.1f} MB'e indirildi (limit {limit_mb:.0f} MB).")
             return yeni_yol
     return final_path
 
 
 def _send_video_with_fallback(final_path: str, caption: str, log, warnings: list):
-    t0 = time.perf_counter()
     try:
-        resp = send_video(final_path, caption)
-        _log_call(log, "record_delivery", "video", t0, time.perf_counter())
-        return resp
+        return send_video(final_path, caption)
     except RuntimeError as exc:
-        _log_call(log, "record_delivery", "video", t0, time.perf_counter())
         msg = str(exc)
         if "413" in msg or "Too Large" in msg or "Entity Too Large" in msg:
-            _log_and_ensure(log, warnings, f"⚠️ Telegram 413 (dosya çok büyük) alındı; ek sıkıştırma deneniyor: {msg[:180]}")
+            log(f"⚠️ Telegram 413 (dosya çok büyük) alındı; ek sıkıştırma deneniyor: {msg[:180]}")
+            warnings.append("⚠️ Telegram 413: gönderilen video limiti aştı; ek sıkıştırma deneniyor.")
             try:
                 # Hedef, yapılandırılmış limitin kendisidir (varsayılan 45 MB; resmî
                 # sendVideo sınırı 50 MB ve multipart başlık payı bu tamponun içinde).
-                c0 = time.perf_counter()
-                fallback_path = _timed_action(
-                    log, "Telegram 413 ek sıkıştırma",
-                    lambda: telegram_limitine_sigdir(final_path, log, limit_mb=_telegram_video_limit_mb()),
-                )
-                _log_call(log, "record_compression_413", c0, time.perf_counter())
+                fallback_path = telegram_limitine_sigdir(final_path, log, limit_mb=_telegram_video_limit_mb())
                 if fallback_path and Path(fallback_path).exists() and fallback_path != final_path:
-                    new_mb = dosya_boyutu_mb(fallback_path)
-                    log(f"🔁 Fallback sıkıştırma sonrası yeniden gönderiliyor: {new_mb:.1f} MB")
-                    t2 = time.perf_counter()
-                    try:
-                        resp = send_video(fallback_path, caption)
-                    finally:
-                        _log_call(log, "record_delivery", "video", t2, time.perf_counter())
-                    _log_call(log, "set_delivered_video", fallback_path)
-                    _worker_stage(log, "compression", "done" if new_mb <= _telegram_video_limit_mb() else "warning",
-                                  f"413 sonrası ek sıkıştırma: {new_mb:.1f} MB",
-                                  meta={"outcome": "413_retry_succeeded"})
-                    return resp
-                _worker_stage(log, "compression", "failed", "413 sonrası ek sıkıştırma küçültemedi",
-                              meta={"outcome": "413_retry_no_reduction"})
+                    log(f"🔁 Fallback sıkıştırma sonrası yeniden gönderiliyor: {dosya_boyutu_mb(fallback_path):.1f} MB")
+                    return send_video(fallback_path, caption)
             except Exception as exc2:
                 log(f"⚠️ Fallback sıkıştırma gönderimi de başarısız: {exc2}")
         raise
@@ -2063,10 +1429,8 @@ def _giris_videosu_uyarisi(path, log, warnings: list):
     try:
         size_mb = Path(path).stat().st_size / (1024 * 1024)
         if size_mb > float(TELEGRAM_INPUT_WARN_MB):
-            _log_and_ensure(
-                log, warnings,
-                f"⚠️ Giriş videosu {size_mb:.1f} MB > {TELEGRAM_INPUT_WARN_MB} MB uyarı eşiği; çıkış videosu da büyük olma riski yüksek (kaynak: yüksek çözünürlük/uzun süre). Sıkıştırma gerekebilir.",
-            )
+            warnings.append(f"⚠️ Giriş videosu {size_mb:.1f} MB > {TELEGRAM_INPUT_WARN_MB} MB uyarı eşiği; çıkış videosu da büyük olma riski yüksek (kaynak: yüksek çözünürlük/uzun süre). Sıkıştırma gerekebilir.")
+            log(f"⚠️ Büyük giriş videosu: {size_mb:.1f} MB — çıkışın da büyük olması beklenebilir; gerekirse otomatik sıkıştırma uygulanacak.")
     except Exception:
         pass
 
@@ -2083,51 +1447,6 @@ def _gemini_analiz_girdisi(path, log):
     )
 
 
-def _adopt_output_video(result, current, candidate, label, log):
-    if candidate and candidate != current and Path(candidate).exists():
-        result["final_video"] = candidate
-        try:
-            from core.media import medya_raporu as _medya_raporu
-            result["output_media"] = _medya_raporu(candidate, label, log)
-        except Exception:
-            pass
-        return candidate
-    return current
-
-
-def _finalize_report_delivery(loading_id, log, result, delivery_status, build_report, *,
-                              timed_label=None, error_prefix="Final rapor gönderilemedi",
-                              error_buckets=()):
-    if callable(diagnostic(getattr, log, "lock_live", None)):
-        _log_call(log, "lock_live")
-    else:
-        _log_call(log, "flush_progress")
-    delivery_status["final_report"] = "sending"
-    result["stage_results"] = _worker_detail_snapshot(log)
-    result["telegram_delivery_status"] = dict(delivery_status)
-    fr_start = time.perf_counter()
-    try:
-        report_text = build_report()
-        if timed_label:
-            _timed_action(log, timed_label, lambda: _send_final_report(loading_id, report_text))
-        else:
-            _send_final_report(loading_id, report_text)
-        delivery_status["final_report"] = "delivered"
-    except Exception as exc:
-        delivery_status["final_report"] = "failed"
-        detail = f"Final rapor: {type(exc).__name__}: {str(exc)[:180]}"
-        for bucket in error_buckets:
-            bucket.append(detail)
-        log(f"⚠️ {error_prefix}: {type(exc).__name__}: {str(exc)[:180]}")
-    finally:
-        _log_call(log, "record_delivery", "final_report", fr_start, time.perf_counter())
-    result["telegram_delivery_status"] = dict(delivery_status)
-    del_st, del_det = _delivery_stage_status(delivery_status)
-    _worker_stage(log, "delivery", del_st, del_det)
-    result["stage_results"] = _worker_detail_snapshot(log)
-    _log_call(log, "mark_finalized")
-
-
 def process(path):
     initial = send_message(_loading_text(0, "Video alındı, pipeline başlatılıyor..."))
     loading_id = initial["result"]["message_id"]
@@ -2137,76 +1456,64 @@ def process(path):
     # orijinal  : render + kapak + süre + medya raporu (asla yeniden kodlanmaz)
     # analiz    : yalnızca Gemini'ye giden baytlar (gerekirse küçültülür)
     orijinal = Path(path)
+    analiz_yolu, analiz_bilgi = _gemini_analiz_girdisi(orijinal, log)
+    gemini_kaynagi = Path(analiz_yolu) if analiz_yolu else orijinal
+    dikey_kompozisyon = bool(analiz_bilgi.get("dikey"))
+    raw = gemini_kaynagi.read_bytes()
+    duration = video_duration(orijinal)
+    mime = mimetypes.guess_type(gemini_kaynagi.name)[0] or "video/mp4"
     user_video_note = kullanici_notu_temizle(os.environ.get("VIDEO_ANALYSIS_NOTE", ""))
-    router = None
-    try:
-        ac_started = time.perf_counter()
-        analiz_yolu, analiz_bilgi = _gemini_analiz_girdisi(orijinal, log)
-        analiz_bilgi = analiz_bilgi if isinstance(analiz_bilgi, dict) else {}
-        if analiz_bilgi.get("gerekli"):
-            ac_ended = time.perf_counter()
-            _log_call(log, "record_stage_interval", "analysis_copy", ac_started, ac_ended)
-            _worker_stage(log, "analysis_copy", "done" if analiz_yolu else "warning",
-                          f"{dosya_boyutu_mb(analiz_yolu):.1f} MB ({ac_ended - ac_started:.1f}s)" if analiz_yolu else "Üretilemedi; orijinal kullanılacak",
-                          meta={"outcome": "created" if analiz_yolu else "fallback_original"})
-        gemini_kaynagi = Path(analiz_yolu) if analiz_yolu else orijinal
-        dikey_kompozisyon = bool(analiz_bilgi.get("dikey"))
-        raw = gemini_kaynagi.read_bytes()
-        duration = video_duration(orijinal)
-        mime = mimetypes.guess_type(gemini_kaynagi.name)[0] or "video/mp4"
-        log(
-            f"🚀 PIPELINE INPUT | mode=video | file={orijinal.name} | gemini_kaynak={gemini_kaynagi.name} | "
-            f"bytes={len(raw)} | duration={duration if duration is not None else 'unknown'}s | mime={mime} | "
-            f"tone={tone_key} | update_id={_telegram_update_id() or 'unavailable'} | note_chars={len(user_video_note)}"
-        )
-        log(
-            f"🎬 ÜRETİM KAYNAĞI: orijinal video ({dosya_boyutu_mb(orijinal):.1f} MB) — render ve kapak buradan üretilecek"
-            + ("; 9:16 kompozisyon render sırasında uygulanacak." if dikey_kompozisyon else ".")
-        )
-        if analiz_yolu:
-            log(f"🧪 GEMINI KAYNAĞI: analiz kopyası ({dosya_boyutu_mb(analiz_yolu):.1f} MB) — yalnızca analiz için, render kaynağı değil.")
-        else:
-            log("🧪 GEMINI KAYNAĞI: orijinal video (analiz kopyası gerekmedi/üretilemedi).")
-            # Analiz kopyası yoksa Gemini orijinali alır; satır içi tavanı aşan dosya
-            # sessizce inline denenmez, Files API ile yüklenir (bkz. core.router).
-            if dosya_boyutu_mb(orijinal) > INLINE_VIDEO_MAKS_MB:
-                log(f"☁️ Orijinal {dosya_boyutu_mb(orijinal):.1f} MB > {INLINE_VIDEO_MAKS_MB} MB satır içi tavanı: "
-                    "Gemini analizi bu dosyayı Files API ile yükleyip aynı akışta kullanacak.")
-        # Büyük giriş videosu erken uyarı: 413'ün en yaygın kaynağı yüksek çözünürlük + uzun süre
-        _giris_videosu_uyarisi(orijinal, log, warnings)
-        if user_video_note:
-            # Not ham hâlde pipeline'a gider: etiket + öncelik kuralları tek kaynaktan
-            # (core.prompts) üretilir ve her aşamanın promptuna aynı biçimde girer.
-            log(f"📝 Kullanıcı notu alındı ({len(user_video_note)} karakter); Forensic→QA tüm aşamalara taşınacak.")
-        else:
-            log("📝 Kullanıcı notu gönderilmedi; üretim yalnız video gözlemi + araştırma ile ilerleyecek.")
+    log(
+        f"🚀 PIPELINE INPUT | mode=video | file={orijinal.name} | gemini_kaynak={gemini_kaynagi.name} | "
+        f"bytes={len(raw)} | duration={duration if duration is not None else 'unknown'}s | mime={mime} | "
+        f"tone={tone_key} | update_id={_telegram_update_id() or 'unavailable'} | note_chars={len(user_video_note)}"
+    )
+    log(
+        f"🎬 ÜRETİM KAYNAĞI: orijinal video ({dosya_boyutu_mb(orijinal):.1f} MB) — render ve kapak buradan üretilecek"
+        + ("; 9:16 kompozisyon render sırasında uygulanacak." if dikey_kompozisyon else ".")
+    )
+    if analiz_yolu:
+        log(f"🧪 GEMINI KAYNAĞI: analiz kopyası ({dosya_boyutu_mb(analiz_yolu):.1f} MB) — yalnızca analiz için, render kaynağı değil.")
+    else:
+        log("🧪 GEMINI KAYNAĞI: orijinal video (analiz kopyası gerekmedi/üretilemedi).")
+        # Analiz kopyası yoksa Gemini orijinali alır; satır içi tavanı aşan dosya
+        # sessizce inline denenmez, Files API ile yüklenir (bkz. core.router).
+        if dosya_boyutu_mb(orijinal) > INLINE_VIDEO_MAKS_MB:
+            log(f"☁️ Orijinal {dosya_boyutu_mb(orijinal):.1f} MB > {INLINE_VIDEO_MAKS_MB} MB satır içi tavanı: "
+                "Gemini analizi bu dosyayı Files API ile yükleyip aynı akışta kullanacak.")
+    # Büyük giriş videosu erken uyarı: 413'ün en yaygın kaynağı yüksek çözünürlük + uzun süre
+    _giris_videosu_uyarisi(orijinal, log, warnings)
+    if user_video_note:
+        # Not ham hâlde pipeline'a gider: etiket + öncelik kuralları tek kaynaktan
+        # (core.prompts) üretilir ve her aşamanın promptuna aynı biçimde girer.
+        log(f"📝 Kullanıcı notu alındı ({len(user_video_note)} karakter); Forensic→QA tüm aşamalara taşınacak.")
+    else:
+        log("📝 Kullanıcı notu gönderilmedi; üretim yalnız video gözlemi + araştırma ile ilerleyecek.")
 
-        # SmartRouter analiz kopyasından SONRA kurulur: 12 dakikalık aşırı-yük
-        # yeniden-deneme bütçesi (router._created_at) dönüşüm süresiyle erken tükenmez.
-        router = SmartRouter()
+    # SmartRouter analiz kopyasından SONRA kurulur: 12 dakikalık aşırı-yük
+    # yeniden-deneme bütçesi (router._created_at) dönüşüm süresiyle erken tükenmez.
+    router = SmartRouter()
+    try:
         result = pipeline_calistir(router=router, video_bytes=raw, mime_type=mime, temp_input_video=str(orijinal), video_analiz_notlari=user_video_note, metin_uretim_notlari=user_video_note, sure_saniye=duration, icerik_tonu=selected_tone, secilen_ses_ingilizce="Autonoe", log_ekle=log, ilerlemeyi_guncelle=progress, dikey_kompozisyon=dikey_kompozisyon, gemini_dosya_yolu=str(gemini_kaynagi))
     except Exception as exc:
-        _mark_production_end(log)
-        _log_and_ensure(log, errors, f"❌ Pipeline exception: {type(exc).__name__}: {str(exc)[:300]}")
+        errors.append(str(exc))
+        log(f"❌ Pipeline exception: {type(exc).__name__}: {str(exc)[:300]}")
         _worker_finish_details(log)
         log.flush_progress()
-        delivery_status = {"video": "not_available", "caption": "not_available", "threads": "not_available", "final_report": "sending"}
-        err_result = {"secilen_ses_ingilizce": "Autonoe", "failure_reason": type(exc).__name__}
-        _finalize_report_delivery(
-            loading_id, log, err_result, delivery_status,
-            lambda: _final_report(step_status, warnings, errors, err_result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)),
-            error_prefix="Hata final raporu gönderilemedi",
-        )
+        _mark_production_end(log)
         _write_pipeline_result(
             _pipeline_result_document(
-                orijinal.name, tone_key, result=err_result, warnings=warnings, errors=errors,
+                orijinal.name, tone_key, warnings=warnings, errors=errors,
                 run_status="pipeline_error", video_note=user_video_note,
-                telegram_delivery_status=delivery_status,
-                timing=_worker_timing(log), router=router, failure_reason=type(exc).__name__,
+                timing=_worker_timing(log), router=router,
             ),
             log,
         )
         log.finish_timing("FAIL")
+        try:
+            _send_final_report(loading_id, _final_report(step_status, warnings, errors, {"secilen_ses_ingilizce": "Autonoe", "stage_results": _worker_detail_snapshot(log)}, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)))
+        except Exception:
+            pass
         raise
 
     # Pipeline çekirdek aşamalarını sosyal gönderim süresinden ayrı ölç.
@@ -2215,59 +1522,42 @@ def process(path):
     log.flush_progress()
     final = result.get("final_video")
     if not final or not Path(final).exists():
-        failure_reason = _infer_no_video_reason(result)
         _worker_finish_details(log)
         log.flush_progress()
-        _log_and_ensure(log, errors, f"❌ Pipeline tamamlandı ancak final video üretilemedi ({failure_reason}).")
-        delivery_status = {"video": "not_available", "caption": "not_available", "threads": "not_available", "final_report": "sending"}
-        result["failure_reason"] = failure_reason
-        _finalize_report_delivery(
-            loading_id, log, result, delivery_status,
-            lambda: _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)),
-        )
+        result["stage_results"] = _worker_detail_snapshot(log)
+        errors.append("Pipeline tamamlandı ancak final video üretilemedi.")
+        log("❌ Pipeline tamamlandı ancak final video üretilemedi.")
         _write_pipeline_result(
             _pipeline_result_document(
                 orijinal.name, tone_key, result=result, warnings=warnings, errors=errors,
                 run_status="no_final_video", video_note=user_video_note,
-                telegram_delivery_status=delivery_status,
-                timing=_worker_timing(log), router=router, failure_reason=failure_reason,
+                timing=_worker_timing(log), router=router,
             ),
             log,
         )
         log.finish_timing("FAIL_NO_VIDEO")
+        try:
+            _send_final_report(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)))
+        except Exception as exc:
+            log(f"⚠️ Final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
         raise RuntimeError("Pipeline tamamlandı ancak final video üretilemedi.")
 
     # --- Telegram limiti için otomatik sıkıştırma (413'ün çözümü) ---
+    _worker_stage(log, "compression", "running")
     try:
-        limit_mb = _telegram_video_limit_mb()
-        orig_mb = dosya_boyutu_mb(final)
-        needs_compress = orig_mb > limit_mb
-        if needs_compress:
-            _worker_stage(log, "compression", "running", f"{orig_mb:.1f} MB > {limit_mb:.0f} MB",
-                          meta={"call_status": "running"})
-            compressed = _timed_action(
-                log, "Telegram video sıkıştırma",
-                lambda: _telegram_video_boyutunu_dogrula_ve_sikistir(final, log, warnings),
-            )
-        else:
-            compressed = _telegram_video_boyutunu_dogrula_ve_sikistir(final, log, warnings)
-        updated = _adopt_output_video(result, final, compressed, "OUTPUT (SIKIŞTIRILDI)", log)
-        if updated != final:
-            final = updated
-            new_mb = dosya_boyutu_mb(final)
-            ok = new_mb <= limit_mb
-            meta = {"outcome": "within_limit" if ok else "over_limit", **({"call_status": "completed"} if needs_compress else {})}
-            suffix = "" if (ok or not needs_compress) else f" (hâlâ > {limit_mb:.0f} MB)"
-            _worker_stage(log, "compression", "done" if ok else "warning", f"{orig_mb:.1f} MB → {new_mb:.1f} MB{suffix}", meta=meta)
-        elif needs_compress:
-            _worker_stage(log, "compression", "failed", f"Sıkıştırılamadı ({orig_mb:.1f} MB > {limit_mb:.0f} MB)",
-                          meta={"call_status": "failed", "outcome": "no_reduction"})
-        else:
-            _worker_stage(log, "compression", "skipped", f"Limit altında ({orig_mb:.1f} MB ≤ {limit_mb:.0f} MB)",
-                          meta={"call_status": "skipped", "outcome": "passthrough"})
+        original_final = final
+        compressed = _telegram_video_boyutunu_dogrula_ve_sikistir(final, log, warnings)
+        if compressed and compressed != final and Path(compressed).exists():
+            final = compressed
+            result["final_video"] = final
+            try:
+                from core.media import medya_raporu as _medya_raporu
+                result["output_media"] = _medya_raporu(final, "OUTPUT (SIKIŞTIRILDI)", log)
+            except Exception:
+                pass
+        _worker_stage(log, "compression", "done", "Sıkıştırılmış çıktı seçildi" if final != original_final else "Sıkıştırılmış çıktı seçilmedi")
     except Exception as exc:
-        _worker_stage(log, "compression", "failed", f"Boyut kontrolü başarısız ({type(exc).__name__})",
-                      meta={"call_status": "failed", "outcome": "error", "error_type": type(exc).__name__})
+        _worker_stage(log, "compression", "warning", "Boyut kontrolü tamamlanamadı")
         log(f"⚠️ Telegram sıkıştırma kontrolü atlandı: {type(exc).__name__}: {str(exc)[:180]}")
 
     # Kök neden (Ocak 2026 raporu): TTS/render hiç çalışmadığı halde rapor
@@ -2289,7 +1579,6 @@ def process(path):
     _deliver_text_asset("video", "Telegram video",
                         lambda: _timed_action(log, "Telegram final video upload", lambda: _send_video_with_fallback(final, "", log, warnings)),
                         delivery_status, delivery_errors, log)
-    final = _adopt_output_video(result, final, _log_call(log, "get_delivered_video"), "OUTPUT (413 SIKIŞTIRILDI)", log)
     if caption_mesaji and not _social_quarantined(result, "caption"):
         _deliver_text_asset("caption", "Telegram Caption",
                             lambda: _timed_action(log, "Telegram açıklama mesajı", lambda: _send_telegram_text(caption_mesaji)),
@@ -2303,15 +1592,17 @@ def process(path):
     else:
         delivery_status["threads"] = "quarantined" if _social_quarantined(result, "threads") else "not_available"
     errors.extend(delivery_errors)
-    del_st, del_det = _delivery_stage_status(delivery_status, exclude=("final_report",))
-    _worker_stage(log, "delivery", del_st, del_det)
+    _worker_stage(log, "delivery", "warning" if delivery_errors else "done", "Varlık bazlı sonuçlar aşağıda")
     _worker_finish_details(log)
-    _finalize_report_delivery(
-        loading_id, log, result, delivery_status,
-        lambda: _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)),
-        timed_label="Telegram final rapor mesajı",
-        error_prefix="Final rapor tamamen gönderilemedi",
-    )
+    log.flush_progress()
+    result["stage_results"] = _worker_detail_snapshot(log)
+    result["telegram_delivery_status"] = dict(delivery_status)
+    try:
+        _timed_action(log, "Telegram final rapor mesajı", lambda: _send_final_report(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log))))
+        delivery_status["final_report"] = "delivered"
+    except Exception as exc:
+        delivery_status["final_report"] = "failed"
+        log(f"⚠️ Final rapor tamamen gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
     _write_pipeline_result(
         _pipeline_result_document(
@@ -2330,60 +1621,44 @@ def process_text(text):
     text = (text or "").strip()
     initial = send_message(_loading_text(0, "Metin alındı, text-only pipeline başlatılıyor...", steps=TEXT_PIPELINE_STEPS))
     loading_id = initial["result"]["message_id"]
+    router = SmartRouter()
     step_status, warnings, errors, tone_key, selected_tone, log, progress = _setup_env(TEXT_PIPELINE_STEPS, loading_id)
     log(f"🚀 PIPELINE INPUT | mode=text | text_chars={len(text)} | tone={tone_key} | update_id={_telegram_update_id() or 'unavailable'}")
-    router = None
+
     try:
-        router = SmartRouter()
         result = metin_pipeline_calistir(router=router, metin=text, icerik_tonu=selected_tone, secilen_ses_ingilizce="Autonoe", log_ekle=log, ilerlemeyi_guncelle=progress)
     except Exception as exc:
-        _mark_production_end(log)
-        _log_and_ensure(log, errors, f"❌ Text pipeline exception: {type(exc).__name__}: {str(exc)[:300]}")
+        errors.append(str(exc))
+        log(f"❌ Text pipeline exception: {type(exc).__name__}: {str(exc)[:300]}")
         _worker_finish_details(log)
         log.flush_progress()
-        delivery_status = {
-            "caption": "not_available",
-            "title_options": "not_available",
-            "threads": "not_available",
-            "voiceover": "not_available",
-            "tts_wave": "not_available",
-            "final_report": "sending",
-        }
-        err_result = {"secilen_ses_ingilizce": "Autonoe", "failure_reason": type(exc).__name__}
-        _finalize_report_delivery(
-            loading_id, log, err_result, delivery_status,
-            lambda: _text_final_report(step_status, warnings, errors, err_result, tone_key, delivery_status, timing=_worker_timing(log)),
-            error_prefix="Text-mode hata final raporu gönderilemedi",
-        )
+        _mark_production_end(log)
         _write_pipeline_result(
             _pipeline_result_document(
-                "text", tone_key, result=err_result, warnings=warnings, errors=errors,
-                run_status="pipeline_error", telegram_delivery_status=delivery_status,
-                timing=_worker_timing(log), router=router, failure_reason=type(exc).__name__,
+                "text", tone_key, warnings=warnings, errors=errors,
+                run_status="pipeline_error", timing=_worker_timing(log), router=router,
             ),
             log,
         )
         log.finish_timing("FAIL")
+        try:
+            _send_final_report(
+                loading_id,
+                _text_final_report(step_status, warnings, errors, {"secilen_ses_ingilizce": "Autonoe", "stage_results": _worker_detail_snapshot(log)}, tone_key, {}, timing=_worker_timing(log)),
+            )
+        except Exception:
+            pass
         raise
 
     _mark_production_end(log)
     log.close_stage()
     log.flush_progress()
     caption, hashtags, threads = _ensure_social_outputs(result, warnings)
-    qa_res = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
     if not result.get("qa_pass"):
-        if qa_res.get("qa_skipped"):
-            step_status[6] = "⏭️"
-        elif qa_res.get("qa_unavailable"):
-            step_status[6] = "❓"
-        elif step_status.get(6) in (None, "⚪", "🟢"):
-            step_status[6] = "🔴"
-        # TTS zaten çalıştıysa adım 8 (index 7) ikonunu ⏭️ ile ezme.
-        if step_status.get(7) in (None, "⚪"):
-            step_status[7] = "⚪"
+        step_status[6] = "🔴"
+        step_status[7] = "⏭️"
     elif not (result.get("ses_basarili") and result.get("ses_dosyasi") and os.path.isfile(result.get("ses_dosyasi"))):
-        if step_status.get(7) in (None, "⚪", "🟢"):
-            step_status[7] = "⚠️"
+        step_status[7] = "⚠️"
 
     delivery_status = {
         "caption": "pending",
@@ -2451,17 +1726,22 @@ def process_text(text):
     else:
         delivery_status["tts_wave"] = "not_available"
 
-    del_st, del_det = _delivery_stage_status(delivery_status)
-    _worker_stage(log, "delivery", del_st, del_det)
+    _worker_stage(log, "delivery", "warning" if delivery_errors else "done")
     _worker_finish_details(log)
+    log.flush_progress()
+    result["stage_results"] = _worker_detail_snapshot(log)
     errors.extend(delivery_errors)
-    _finalize_report_delivery(
-        loading_id, log, result, delivery_status,
-        lambda: _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=_worker_timing(log)),
-        timed_label="Telegram text-only final raporu",
-        error_prefix="Text-mode final rapor gönderilemedi",
-        error_buckets=(errors, delivery_errors),
-    )
+    delivery_status["final_report"] = "pending"
+    try:
+        final_report = _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=_worker_timing(log))
+        _timed_action(log, "Telegram text-only final raporu", lambda: _send_final_report(loading_id, final_report))
+        delivery_status["final_report"] = "delivered"
+    except Exception as exc:
+        delivery_status["final_report"] = "failed"
+        detail = f"Final rapor: {type(exc).__name__}: {str(exc)[:180]}"
+        errors.append(detail)
+        delivery_errors.append(detail)
+        log(f"⚠️ Text-mode final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
     run_status = "telegram_delivery_error" if delivery_errors else "success"
     _write_pipeline_result(

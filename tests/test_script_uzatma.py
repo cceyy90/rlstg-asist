@@ -319,39 +319,6 @@ class UzatmaStratejiTestleri(unittest.TestCase):
         self.assertIn("yorum_tetikleyici_soru alanına yaz", prompt)
         self.assertIn("soru cümlesi KOYMA", prompt)
 
-    def test_normal_prompt_ikili_kelime_sinirini_zorunlu_kilar(self):
-        """Normal Writer promptu minimum ve maksimum sınırı birlikte zorunlu kılar:
-        maksimumu aşan metin kısa metin kadar geçersiz, şişirme yasak; uzatma
-        modu ve uzatma promptu değişmeden kalır."""
-        router = _Router([_kisali_script()])
-        logs = []
-        _script_writer_calistir(
-            router, _hook(), _detective(), {}, {}, {}, SURE, logs.append,
-            hedef_kelime_bilgisi="Hedef 350 kelime. Kesin aralık 315-385 kelime.",
-            mod="DUO", hedef_kelime=350, segment_butcesi="",
-        )
-        prompt = router.prompts[0]
-        self.assertIn("HEDEF ARALIK HER İKİ YÖNDEN ZORUNLU", prompt)
-        self.assertIn("minimum ve maksimum kelime sınırlarının İKİSİ de bağlayıcı", prompt)
-        self.assertIn("metni hedefe yakın uzunlukta üret", prompt)
-        self.assertIn("Maksimumu aşan metin, minimumun altında kalan metin kadar geçersizdir", prompt)
-        self.assertIn("Hedefi geçmek için gereksiz açıklama ekleme", prompt)
-        self.assertIn("aynı fikri farklı cümlelerle tekrarlama", prompt)
-        self.assertIn("uzun diyalog turlarıyla metni şişirme", prompt)
-        self.assertIn("DUO düşünce bloklarını, konuşmacı karşılıklılığını ve doğal diyalog kurallarını bozma", prompt)
-        self.assertIn("Fact Lock sadakati korunur", prompt)
-        # Uzatma mekanizması bu değişiklikten etkilenmez.
-        uzatma_router = _Router([_kisali_script()])
-        _script_writer_calistir(
-            uzatma_router, _hook(), _detective(), {}, {}, {}, SURE, logs.append,
-            hedef_kelime_bilgisi="Hedef 350 kelime. Kesin aralık 315-385 kelime.",
-            mod="DUO", hedef_kelime=350, segment_butcesi="",
-            mevcut_script=_kisali_script(), mevcut_kelime=100, eksik_kelime=250,
-        )
-        uzatma = uzatma_router.prompts[0]
-        self.assertIn("SENARYO UZATMA", uzatma)
-        self.assertNotIn("HEDEF ARALIK HER İKİ YÖNDEN ZORUNLU", uzatma)
-
 
 class UzatmaGecerlilikTestleri(unittest.TestCase):
     def test_kisalmada_gecersiz(self):
