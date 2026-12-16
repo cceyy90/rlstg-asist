@@ -25,6 +25,9 @@ from core.config import (
     model_arama_destekliyor_mu,
 )
 from core.media import sesi_hizlandir, temp_dosya_temizle, wav_yaz, gecici_dosya_yolu
+from core.gemini_observation import (
+    observe_generation_result, observe_router_attempt, observe_router_result, observe_router_wait,
+)
 from core.production_metrics import (
     diagnostic, diagnostic_context, empty_usage, record_router_usage, router_usage_snapshot, tts_api_phase, tts_failure, tts_response,
     tts_router_attempt, tts_router_result, tts_router_usage, tts_wav_phase, tts_wav_result,
@@ -83,6 +86,14 @@ def guvenli_json_yukle(metin: str) -> dict:
         if m:
             return json.loads(m.group(0))
         raise
+
+
+def _gozlem(fn, *args, **kwargs):
+    """Observation must not change routing, even if the recorder itself fails."""
+    try:
+        fn(*args, **kwargs)
+    except Exception:
+        return
 
 
 def _env_int(name: str, default: int) -> int:
@@ -448,6 +459,9 @@ class SmartRouter:
 
         max_rounds = 1 if getattr(self, "_overload_retry_off", 0) else OVERLOAD_RETRY_ROUNDS + 1
         attempt_no = 0
+        prior_failures = 0
+        last_key = None
+        last_model = None
         for round_no in range(1, max_rounds + 1):
             # Bu turda en az bir GEÇİCİ hata (503 / dakikalık kota / timeout /
             # boş yanıt) görüldüyse bekleyip tekrar denemeye değer. Tüm hatalar
@@ -485,6 +499,8 @@ class SmartRouter:
 
                     attempt_started = time.perf_counter()
                     attempt_no += 1
+                    last_key = mail
+                    last_model = model_adi
                     if profil == "tts":
                         diagnostic(tts_router_attempt, request_id, attempt_no, mail, model_adi, round_no, self)
                     log_ekle(f"↳ API #{request_id} deneme START | {mail}+{model_adi}")
@@ -504,6 +520,12 @@ class SmartRouter:
                         if profil == "tts":
                             diagnostic(tts_router_result, request_id, attempt_no, attempt_elapsed, e, self)
                         scope, cooldown = self._parse_hata(e)
+                        prior_failures += 1
+                        _gozlem(
+                            observe_router_attempt, self, log_ekle, request_id=request_id, profile=profil,
+                            model=model_adi, key_label=mail, attempt=attempt_no, round_no=round_no,
+                            attempt_seconds=attempt_elapsed, outcome="exception", exc=e, scope=scope,
+                        )
 
                         if scope in ("quota", "quota_day"):
                             # Kota key'e özeldir ve dolar; beklemeden diğer key.
@@ -558,6 +580,12 @@ class SmartRouter:
                         log_ekle(f"⚠️ {mail}+{model_adi}: yanıt boş; sonraki key/model deneniyor. | {attempt_elapsed:.2f}s")
                         son_hata = ValueError("Model boş yanıt verdi.")
                         round_transient += 1
+                        prior_failures += 1
+                        _gozlem(
+                            observe_router_attempt, self, log_ekle, request_id=request_id, profile=profil,
+                            model=model_adi, key_label=mail, attempt=attempt_no, round_no=round_no,
+                            attempt_seconds=attempt_elapsed, outcome="empty_response",
+                        )
                         continue
 
                     if callable(response_validator):
@@ -574,6 +602,12 @@ class SmartRouter:
                             # ediyordu).
                             son_hata = exc
                             round_dogrulama += 1
+                            prior_failures += 1
+                            _gozlem(
+                                observe_router_attempt, self, log_ekle, request_id=request_id, profile=profil,
+                                model=model_adi, key_label=mail, attempt=attempt_no, round_no=round_no,
+                                attempt_seconds=attempt_elapsed, outcome="validation_failed", exc=exc,
+                            )
                             validator_fail_counts[model_adi] = validator_fail_counts.get(model_adi, 0) + 1
                             if validator_fail_counts[model_adi] >= VALIDATOR_FAIL_KEY_LIMITI:
                                 request_failed_models.add(model_adi)
@@ -593,6 +627,18 @@ class SmartRouter:
                     log_ekle(
                         f"✅ Başarılı → {mail} + {model_adi} | deneme {attempt_elapsed:.2f}s | "
                         f"model turu {model_elapsed:.2f}s | API toplam {total_elapsed:.2f}s ({total_elapsed/60:.2f} dk)"
+                    )
+                    _gozlem(
+                        observe_router_attempt, self, log_ekle, request_id=request_id, profile=profil,
+                        model=model_adi, key_label=mail, attempt=attempt_no, round_no=round_no,
+                        attempt_seconds=attempt_elapsed, outcome="response",
+                    )
+                    _gozlem(
+                        observe_router_result, self, log_ekle, request_id=request_id, profile=profil,
+                        outcome="fallback_succeeded" if prior_failures else "succeeded",
+                        route="alternative" if prior_failures else "primary",
+                        model=model_adi, key_label=mail, attempt=attempt_no,
+                        attempt_seconds=attempt_elapsed, prior_failures=prior_failures,
                     )
                     return response, f"{mail}+{model_adi}"
 
@@ -627,10 +673,20 @@ class SmartRouter:
                 f"⏳ API #{request_id}: tüm model+key kombinasyonları geçici hata verdi (503/kota/timeout). "
                 f"{wait_s:.0f}s beklenip tam tur yeniden deneniyor ({round_no}/{OVERLOAD_RETRY_ROUNDS})."
             )
+            _gozlem(
+                observe_router_wait, self, log_ekle, request_id=request_id, profile=profil,
+                wait_seconds=wait_s, wait_reason="overload_full_tour",
+                wait_pool="optional" if istege_bagli_havuz else "mandatory", round_no=round_no,
+            )
             _sleep(wait_s)
 
         total_elapsed = time.perf_counter() - request_started
         log_ekle(f"🌐 API REQUEST #{request_id} FAIL | toplam {total_elapsed:.2f}s ({total_elapsed/60:.2f} dk)")
+        _gozlem(
+            observe_router_result, self, log_ekle, request_id=request_id, profile=profil,
+            outcome="generation_failed", route=None, model=last_model, key_label=last_key,
+            attempt=attempt_no, prior_failures=prior_failures,
+        )
         raise son_hata if son_hata else Exception("Tüm model+key kombinasyonları başarısız.")
 
     def yakin_zamanda_asiri_yuk_var_mi(self, pencere_saniye=None) -> bool:
@@ -755,7 +811,12 @@ class SmartRouter:
                     response_validator=response_validator,
                 )
                 parsed = guvenli_json_yukle(getattr(response, "text", ""))
-                return validate_structured_output(parsed, response_schema, "Gemini Search fallback"), info
+                parsed = validate_structured_output(parsed, response_schema, "Gemini Search fallback")
+                _gozlem(
+                    observe_generation_result, self, log_ekle, outcome="fallback_succeeded",
+                    route="alternative", fallback_kind="search_structured", info=info,
+                )
+                return parsed, info
 
             raise ValueError("Model JSON yanıtı parse edilemedi.")
 
@@ -785,8 +846,17 @@ class SmartRouter:
                     response_validator=response_validator,
                 )
                 parsed = guvenli_json_yukle(getattr(response, "text", ""))
-                return validate_structured_output(parsed, response_schema, "Gemini Fact Lock fallback"), info
+                parsed = validate_structured_output(parsed, response_schema, "Gemini Fact Lock fallback")
+                _gozlem(
+                    observe_generation_result, self, log_ekle, outcome="fallback_succeeded",
+                    route="alternative", fallback_kind="fact_lock", info=info,
+                )
+                return parsed, info
             except Exception:
+                _gozlem(
+                    observe_generation_result, self, log_ekle, outcome="generation_failed",
+                    route="alternative", fallback_kind="fact_lock",
+                )
                 raise first_error
 
     # --- Gemini dosya yükleme (Files API) ---------------------------------
