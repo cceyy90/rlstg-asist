@@ -499,28 +499,20 @@ def telegram_limitine_sigdir(video_yolu: str, log_ekle, limit_mb: float = None) 
         return video_yolu
     if callable(log_ekle):
         log_ekle(f"\u26a0\ufe0f Video {orig_size/1024/1024:.1f} MB > Telegram {limit_mb:.0f} MB limiti; otomatik s\u0131k\u0131\u015ft\u0131rma ba\u015fl\u0131yor...")
-    # Kademeler HER ZAMAN orijinal dosyayı girdi alır: zincirleme encode
-    # (önceki denemenin çıktısını yeniden kodlamak) nesil kaybı ekliyordu.
-    # Ölçüm (75s 1080x1920 yüksek hareketli, 2 CPU, girdi 133 MB CRF20):
-    #  limit 10 MB (2 kademe): zincirli 68.2s SSIM 0.9669/38.61 dB →
-    #                          zincirsiz 74.5s (+9%) SSIM 0.9674/38.91 dB
-    #  limit  2 MB (4 kademe): zincirli 91.3s SSIM 0.9591/36.76 dB →
-    #                          zincirsiz 135.1s (+48%) SSIM 0.9647/38.23 dB
-    # Yani bu değişikliğin kazancı nesil kaybı yokluğu (kalite), bedeli süre.
-    # Kademelere VBV tavanı EKLENMEZ: CRF30 kademesinde 250 kbps tabanına
-    # düşüp kaliteyi bozuyordu (PSNR 36.76 → 33.09 dB, ölçüldü).
+    # Kademeler zincirlidir: her deneme bir önceki başarılı çıktıyı girdi alır.
     kademeler = [
         {"crf": 26, "max_dim": None, "fps": None, "audio": "128k", "aciklama": "CRF 26 (hafif)"},
         {"crf": 28, "max_dim": 1280, "fps": None, "audio": "128k", "aciklama": "720p + CRF 28"},
         {"crf": 28, "max_dim": 1280, "fps": 30, "audio": "96k", "aciklama": "720p + 30fps + CRF 28"},
         {"crf": 30, "max_dim": 1280, "fps": 30, "audio": "96k", "aciklama": "720p + 30fps + CRF 30 (agresif)"},
     ]
+    mevcut_giris = video_yolu
     en_iyi_cikti = video_yolu
     en_kucuk_boyut = orig_size
     for idx, kademe in enumerate(kademeler, 1):
         cikti = gecici_dosya_yolu(f"telegram_sikistir_{idx}", "mp4")
         ok = videoyu_telegram_icin_sikistir(
-            video_yolu, cikti, log_ekle,
+            mevcut_giris, cikti, log_ekle,
             crf=kademe["crf"], max_dimension=kademe["max_dim"],
             fps_limit=kademe["fps"], audio_bitrate=kademe["audio"],
         )
@@ -539,6 +531,7 @@ def telegram_limitine_sigdir(video_yolu: str, log_ekle, limit_mb: float = None) 
             if callable(log_ekle):
                 log_ekle(f"\u2705 Telegram limitine s\u0131\u011fd\u0131r\u0131ld\u0131: {yeni_boyut/1024/1024:.1f} MB \u2264 {limit_mb:.0f} MB (deneme {idx}: {kademe['aciklama']})")
             return cikti
+        mevcut_giris = cikti
     if en_iyi_cikti != video_yolu and callable(log_ekle):
         if os.path.getsize(en_iyi_cikti) > limit_bytes:
             log_ekle(f"\u26a0\ufe0f En agresif s\u0131k\u0131\u015ft\u0131rmada h\u00e2l\u00e2 {os.path.getsize(en_iyi_cikti)/1024/1024:.1f} MB > {limit_mb:.0f} MB; en k\u00fc\u00e7\u00fck dosya kullan\u0131lacak (Telegram 413 alabilir).")

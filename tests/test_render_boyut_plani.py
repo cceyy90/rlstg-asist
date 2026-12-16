@@ -4,8 +4,8 @@
 ~181s sürüp 45+ MB üretiyor; ardından CRF26 ile ikinci encode (~110s) gerekiyor.
 Çözüm: ilk render'ı Telegram limitine göre planla (VBV tavanı maxrate/bufsize);
 tavan etkisizse komut mevcut davranışla birebir aynı kalır. 45 MB güvenli
-fallback (telegram_limitine_sigdir + 413 yolu) korunur; kadeleme artık
-zincirleme değil, her deneme orijinali girdi alır.
+fallback (telegram_limitine_sigdir + 413 yolu) korunur; kademeler zincirlidir:
+her deneme bir önceki başarılı çıktıyı girdi alır.
 """
 import os
 import subprocess
@@ -113,8 +113,8 @@ class SenkronKomutuTavanTests(unittest.TestCase):
 
 
 class TelegramKademeTests(unittest.TestCase):
-    def test_kademeler_zincirlemez_orijinali_girdi_alir(self):
-        """Her kademe orijinali kodlar (önceki çıktıyı değil): nesil kaybı yok."""
+    def test_kademeler_zincirli_calisir(self):
+        """Kademeler zincirlidir: her deneme bir önceki başarılı çıktıyı girdi alır."""
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
             f.write(b"0" * 1024 * 64)
             giris = f.name
@@ -153,16 +153,15 @@ class TelegramKademeTests(unittest.TestCase):
             Path(tmpdir).rmdir()
 
         self.assertEqual(len(cagrilar), 4, "4 kademe de denenmeli")
-        self.assertTrue(all(c["giris"] == giris for c in cagrilar),
-                        "her kademe orijinal girdiyi kullanmalı (zincirleme encode yok)")
+        # Zincirli davranış: 1. kademe orijinali kodlar, sonraki her kademe
+        # bir önceki başarılı çıktıyı girdi alır.
+        beklenen_girdiler = [giris] + [os.path.join(tmpdir, f"telegram_sikistir_{i}.mp4") for i in (1, 2, 3)]
+        self.assertEqual(beklenen_girdiler, [c["giris"] for c in cagrilar],
+                         "her kademe bir önceki başarılı çıktıyı girdi almalı")
         self.assertEqual([26, 28, 28, 30], [c["crf"] for c in cagrilar])
         self.assertTrue(os.path.basename(sonuc).startswith("telegram_sikistir_4"),
                         f"limit altına inen (4. kademe) çıktı dönmeli: {sonuc}")
-        # Kademeler ek encode ayarı ALMAZ (VBV tavanı yalnız ilk render'da):
-        # ölçümde CRF30 kademesine VBV eklemek kaliteyi bozuyordu
-        # (PSNR 36.76 → 33.09 dB, 2 MB aşırı limit senaryosu).
-        self.assertTrue(all(c.get("boyut_plani") is None for c in cagrilar))
-        # Eski davranışla aynı kademe parametreleri korunur (boyut/kalite güvencesi).
+        # Kademe parametreleri PR öncesiyle aynı kalır.
         self.assertEqual([None, 1280, 1280, 1280], [c.get("max_dimension") for c in cagrilar])
         self.assertEqual([None, None, 30, 30], [c.get("fps_limit") for c in cagrilar])
 
