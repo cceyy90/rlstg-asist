@@ -214,9 +214,9 @@ def _threads_state_normalize(value, *, preserve_diagnostics=True):
     }
 
 
-def _ilerleme(cb, n, msg=None):
+def _ilerleme(cb, n, msg=None, total=None):
     if cb:
-        cb(n, TOPLAM_ADIM, msg or PIPELINE_ADIMLARI[n-1])
+        cb(n, total or TOPLAM_ADIM, msg or PIPELINE_ADIMLARI[n-1])
 
 
 def _payload(reels_state, caption_state, threads_state, ses_basarili, ses_dosyasi, legacy_voice, model_reels, kullanilan_ses_modeli, model_threads, ses_modu, qa_rounds, final_video, temp_input_video, fact_state, editorial_state, duo_plan, duo_script, qa_state, qa_pass, state, input_media=None, output_media=None, mode='video', pipeline_started=None, router=None):
@@ -2364,6 +2364,73 @@ def _threads_future_sonucu(future, router, video_state, fact_state, editorial_st
         return _threads_calistir(router, video_state, fact_state, editorial_state, log, ton, kullanici_notu=kullanici_notu)
 
 
+def _emit_caption_stage(log, caption_state, model_caption, from_metadata=False, preserved=False):
+    has_text = bool((caption_state or {}).get("reels_aciklamasi"))
+    if preserved and has_text:
+        _stage(log, "caption", "done", "Önceki model çıktısı korundu",
+               meta={"call_status": "completed", "outcome": "previous_preserved"})
+    elif model_caption == "local-fallback":
+        _stage(log, "caption", "warning", "Yerel fallback",
+               meta={"call_status": "completed", "outcome": "local_fallback"})
+    elif has_text:
+        detail = "Metadata'dan alındı" if from_metadata else "Caption üretildi"
+        _stage(log, "caption", "done", detail,
+               meta={"call_status": "completed", "outcome": "metadata" if from_metadata else "generated"})
+    else:
+        _stage(log, "caption", "failed", "Caption üretilemedi",
+               meta={"call_status": "failed", "outcome": "empty"})
+
+
+def _emit_threads_stage(log, threads_state, model_threads, preserved=False):
+    has_text = bool((threads_state or {}).get("threads_aciklamasi"))
+    if preserved and has_text:
+        _stage(log, "threads", "done", "Önceki model çıktısı korundu",
+               meta={"call_status": "completed", "outcome": "previous_preserved"})
+    elif model_threads == "local-fallback":
+        _stage(log, "threads", "warning", "Yerel fallback",
+               meta={"call_status": "completed", "outcome": "local_fallback"})
+    elif has_text:
+        _stage(log, "threads", "done", "Threads metni üretildi",
+               meta={"call_status": "completed", "outcome": "generated"})
+    else:
+        _stage(log, "threads", "failed", "Threads metni üretilemedi",
+               meta={"call_status": "failed", "outcome": "empty"})
+
+
+def _emit_qa_stage(log, qa_round, qa_state, qa_pass):
+    qa = qa_state if isinstance(qa_state, dict) else {}
+    if qa.get("qa_skipped"):
+        return
+    if qa.get("qa_unavailable"):
+        if qa.get("core_qa_from_previous_round") and qa_pass:
+            _stage(log, "qa", "warning", f"QA turu {qa_round + 1}: sosyal QA doğrulanamadı; çekirdek korundu",
+                   meta={"call_status": "completed", "outcome": "partial_quarantine", "qa_round": qa_round + 1})
+        else:
+            err = qa.get("qa_error_type") or "unknown"
+            _stage(log, "qa", "unverified", f"QA turu {qa_round + 1} doğrulanamadı ({err})",
+                   meta={"call_status": "failed" if err == "api_error" else "completed",
+                         "outcome": "unverified", "reason": err, "qa_round": qa_round + 1})
+        return
+    if qa_pass:
+        quarantined = [
+            asset for asset, info in (qa.get("social_asset_status") or {}).items()
+            if isinstance(info, dict) and info.get("status") == "QUARANTINE_ASSET"
+        ]
+        if quarantined:
+            _stage(log, "qa", "warning", f"KISMİ ({', '.join(sorted(quarantined))} karantinada)",
+                   meta={"call_status": "completed", "outcome": "partial_quarantine", "qa_round": qa_round + 1})
+        elif qa.get("nonblocking_targets") or qa.get("narration_quality_status") == "fallback_selected":
+            _stage(log, "qa", "warning", f"QA turu {qa_round + 1}: PASS (uyarılı)",
+                   meta={"call_status": "completed", "outcome": "pass_with_warnings", "qa_round": qa_round + 1})
+        else:
+            _stage(log, "qa", "done", f"QA turu {qa_round + 1}: PASS",
+                   meta={"call_status": "completed", "outcome": "pass", "qa_round": qa_round + 1})
+    else:
+        reason = str(qa.get("reason") or "")
+        _stage(log, "qa", "failed", f"QA turu {qa_round + 1}: FAIL" + (f" ({reason[:80]})" if reason else ""),
+               meta={"call_status": "completed", "outcome": "fail", "reason": reason, "qa_round": qa_round + 1})
+
+
 def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reels_state, caption_state, threads_state, duo_plan, duo_script, sure_saniye, ton, legacy_voice, log, voice_initial_instruction='', production_notes='', ses_modu_notlari=None, editorial_hazirlayici=None, dual_format_selection=False):
     """Agentic üretim + caption/threads + final QA.
 
@@ -2434,10 +2501,11 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
     caption_state = _caption_state_normalize(metadata_state, log, preserve_diagnostics=False)
     model_caption = "agentic"
     caption_state, model_caption = _caption_eksikse_tamamla(router, caption_state, model_caption, reels_state, fact_state, editorial_state, video_state, log, ton, kullanici_notu=kullanici_notu)
-    _stage(log, "caption", "warning" if model_caption == "local-fallback" else "done" if (caption_state or {}).get("reels_aciklamasi") else "failed", "Metadata / Caption sonucu")
+    _emit_caption_stage(log, caption_state, model_caption, from_metadata=(model_caption == "agentic"))
 
     # Threads (paralel koldan)
     threads_state, model_threads = _threads_future_sonucu(threads_future, router, video_state, fact_state, editorial_state, log, ton, kullanici_notu=kullanici_notu)
+    _emit_threads_stage(log, threads_state, model_threads)
 
     for qa_round in range(MAX_QA_REGEN + SOCIAL_QA_EXTRA_REGEN + 1):
         qa_rounds = qa_round
@@ -2448,6 +2516,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             target = str(quality_failure.get("target") or ("DUO_SCRIPT_FAIL" if expected_mode == "DUO" else "VOICEOVER_FAIL"))
             qa_state = {
                 "overall": "FAIL",
+                "qa_skipped": True,
                 "regeneration_targets": [target],
                 "quality_failure": dict(quality_failure),
                 "reason": f"agentic_{reason}"[:200],
@@ -2459,6 +2528,8 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                 )
             elif reason == "duo_rhythm_revision_failed":
                 qa_state["duo_check"] = "FAIL: hedefli Writer revizyonundan sonra da mekanik tek-cümleli dönüşümlü ritim sürüyor."
+            _stage(log, "qa", "skipped", f"Çalıştırılmadı (agentic_{reason})",
+                   meta={"call_status": "skipped", "outcome": "not_run", "reason": f"agentic_{reason}"})
             log(f"❌ Agentic kalite kapısı başarısız ({reason}); Final QA PASS/TTS üretimi atlanıyor.")
             break
 
@@ -2478,6 +2549,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             target = "DUO_SCRIPT_FAIL" if expected_mode == "DUO" else "VOICEOVER_FAIL"
             qa_state = {
                 "overall": "FAIL",
+                "qa_skipped": True,
                 "regeneration_targets": [target],
                 "critic_check": f"FAIL: Critic kalite onayı yok ({critic_status}:{critic_reason}).",
                 "critic_status": critic_status,
@@ -2487,6 +2559,8 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             if expected_mode == "DUO":
                 qa_state["critic_detail"] = dict(critic_state) if isinstance(critic_state, dict) else {}
                 qa_state["candidate_diagnostics"] = duo_script.get("candidate_diagnostics", []) if isinstance(duo_script, dict) else []
+            _stage(log, "qa", "skipped", f"Çalıştırılmadı (critic_{critic_reason})",
+                   meta={"call_status": "skipped", "outcome": "not_run", "reason": f"critic_{critic_reason}"})
             log(
                 f"❌ Critic kalite kontrolü tamamlanmadı/onay vermedi ({critic_status}:{critic_reason}); "
                 "geçerli TTS bulunsa bile üretim PASS sayılmıyor."
@@ -2499,7 +2573,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             "caption": _social_producer_info("caption", model_caption, metadata_state),
             "threads": _social_producer_info("threads", model_threads),
         }
-        _stage(log, "qa", "running", f"QA turu {qa_round + 1}")
+        _stage(log, "qa", "running", f"QA turu {qa_round + 1}", meta={"call_status": "running", "qa_round": qa_round + 1})
         qa_state, _ = _qa_calistir(
             router, video_state, fact_state, editorial_state, reels_state,
             caption_state, threads_state, sure_saniye, log, duo_plan, duo_script,
@@ -2514,7 +2588,6 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             qa_state["narration_quality_status"] = "fallback_selected"
             qa_state["quality_warning"] = "Normal Critic kalite eşiği geçilmedi; bağımsız kurtarma ile güvenli fallback seçildi."
         if qa_state.get("qa_unavailable"):
-            _stage(log, "qa", "warning", f"QA turu {qa_round + 1} doğrulanamadı")
             qa_state["overall"] = "FAIL"
             reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
             # Önceki QA sadece sosyal varlığı reddetti ve yalnız o varlıklar
@@ -2529,9 +2602,11 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                 qa_state, caption_state, threads_state = _qa_sosyal_karantinayi_uygula(
                     qa_state, sosyal_retler, caption_state, threads_state,
                 )
+                _emit_qa_stage(log, qa_round, qa_state, True)
                 log("⚠️ Son sosyal QA doğrulanamadı; değişmeyen çekirdek önceki QA ile devam ediyor, yenilenen sosyal varlıklar karantinada.")
                 duo_script = diagnostic(attach_tts_history, duo_script, baglam.get("tts_measurements")) or duo_script
                 return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, True
+            _emit_qa_stage(log, qa_round, qa_state, False)
             log(
                 f"❌ Final QA doğrulanamadı ({qa_state.get('qa_error_type') or 'unknown'}); "
                 "geçerli TTS bulunsa bile QA PASS verilmedi."
@@ -2547,7 +2622,6 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
         overall, supported_targets, failing_checks = _qa_sonucunu_coz(
             qa_state, reels_state, sure_saniye, log, ses_dosyasi, expected_mode=expected_mode,
         )
-        _stage(log, "qa", "done" if overall == "PASS" else "failed", f"QA turu {qa_round + 1}: {overall}")
         qa_state["regeneration_targets"] = list(supported_targets)
         if "COVER_FAIL" in supported_targets and not _kapak_qa_adayi(reels_state):
             # Uzman/QA aday seçemediyse aynı kapak için Hook/Script/TTS çağırma.
@@ -2589,8 +2663,10 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                     qa_state, sosyal_retler, caption_state, threads_state,
                 )
                 reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
+                _emit_qa_stage(log, qa_round, qa_state, True)
                 duo_script = diagnostic(attach_tts_history, duo_script, baglam.get("tts_measurements")) or duo_script
                 return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, True
+        _emit_qa_stage(log, qa_round, qa_state, overall == "PASS")
 
         if not supported_targets:
             log("❌ QA FAIL döndü ama yenilenebilir hedef çıkarılamadı; render güvenli biçimde durduruluyor.")
@@ -2656,6 +2732,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                     caption_state = _caption_state_normalize(metadata_state, preserve_diagnostics=False)
                     model_caption = "agentic"
                     caption_state, model_caption = _caption_eksikse_tamamla(router, caption_state, model_caption, reels_state, fact_state, editorial_state, video_state, log, ton, kullanici_notu=kullanici_notu)
+                    _emit_caption_stage(log, caption_state, model_caption, from_metadata=(model_caption == "agentic"))
             except Exception as exc:
                 if fact_rejected:
                     log(f"❌ Olgusal QA reddi sonrası yenileme başarısız ({type(exc).__name__}); eski aday kullanılmıyor.")
@@ -2706,11 +2783,13 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             except Exception as exc:
                 log(f"⚠️ Caption yenilemesi üretilemedi; önceki caption korunuyor: {type(exc).__name__}: {str(exc)[:160]}")
                 caption_state, model_caption = onceki_caption
+                _emit_caption_stage(log, caption_state, model_caption, preserved=True)
             if model_caption == "local-fallback" and onceki_caption[1] not in ("local-fallback", "hata"):
                 # Yenileme modeli yanıt vermedi: modelin önceki caption'ı güvenli
                 # şablondan iyidir.
                 log("⚠️ Caption yenilemesi yanıt vermedi; önceki model caption'ı korunuyor.")
                 caption_state, model_caption = onceki_caption
+                _emit_caption_stage(log, caption_state, model_caption, preserved=True)
             caption_state = _caption_state_normalize(caption_state, log)
 
         if downstream_threads:
@@ -2720,9 +2799,11 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             except Exception as exc:
                 log(f"⚠️ Threads yenilemesi üretilemedi; önceki Threads metni korunuyor: {type(exc).__name__}: {str(exc)[:160]}")
                 threads_state, model_threads = onceki_threads
+                _emit_threads_stage(log, threads_state, model_threads, preserved=True)
             if model_threads == "local-fallback" and onceki_threads[1] not in ("local-fallback", "hata"):
                 log("⚠️ Threads yenilemesi yanıt vermedi; önceki model Threads metni korunuyor.")
                 threads_state, model_threads = onceki_threads
+                _emit_threads_stage(log, threads_state, model_threads, preserved=True)
             threads_state = _threads_state_normalize(threads_state)
 
         son_sosyal_yenileme = set()
@@ -2762,6 +2843,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                 qa_state.pop("nonblocking_targets", None)
                 qa_state.pop("social_nonblocking_fallback", None)
         reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
+        _emit_qa_stage(log, qa_rounds, qa_state, True)
         duo_script = diagnostic(attach_tts_history, duo_script, baglam.get("tts_measurements")) or duo_script
         return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, True
 
@@ -2769,6 +2851,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
         qa_state, sosyal_retler, caption_state, threads_state,
     )
     reels_state, qa_state = _kapak_qa_durumunu_uygula(reels_state, qa_state)
+    _emit_qa_stage(log, qa_rounds, qa_state, False)
     duo_script = diagnostic(attach_tts_history, duo_script, baglam.get("tts_measurements")) or duo_script
     return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, False
 
@@ -2791,11 +2874,15 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     sure_saniye = _resolve_video_duration_strict(sure_saniye, temp_input_video)
     if sure_saniye is None:
         state = {"duration_error": "video_duration_unavailable"}
+        _stage(log_ekle, "forensic", "failed", "Video süresi okunamadı",
+               meta={"outcome": "video_duration_unavailable"})
+        _stage(log_ekle, "qa", "skipped", "Video süresi okunamadığı için atlandı",
+               meta={"call_status": "skipped", "outcome": "not_run", "reason": "video_duration_unavailable"})
         log_ekle("❌ Video süresi güvenilir biçimde okunamadı; pipeline güvenli şekilde durduruldu.")
         return _payload(
             {}, {}, {}, False, "", secilen_ses_ingilizce if isinstance(secilen_ses_ingilizce, str) else "Autonoe",
             "hata", None, "hata", "Bilinmiyor", 0, "", temp_input_video, {}, {}, {}, {},
-            {"overall": "FAIL", "regeneration_targets": ["DURATION_FAIL"], "reason": "video_duration_unavailable"},
+            {"overall": "FAIL", "qa_skipped": True, "regeneration_targets": ["DURATION_FAIL"], "reason": "video_duration_unavailable"},
             False, state, pipeline_started=pipeline_started, router=router,
         )
 
@@ -2806,9 +2893,15 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     kullanici_notu = kullanici_notu_temizle(video_analiz_notlari) or kullanici_notu_temizle(metin_uretim_notlari)
     state['kullanici_notu'] = kullanici_notu
     _ilerleme(ilerlemeyi_guncelle, 1); log_ekle('🎥 Video analiz ediliyor (Forensic)...')
+    _stage(log_ekle, "forensic", "running")
     video_state, _ = _forensic_analiz_calistir(router, video_bytes, mime_type, kullanici_notu, sure_saniye, log_ekle, dosya_yolu=gemini_dosya_yolu); state['video_state'] = video_state
+    _stage(log_ekle, "forensic", "done")
     _ilerleme(ilerlemeyi_guncelle, 2); log_ekle('🔎 Gerçekler doğrulanıyor (Research / Fact Lock)...')
-    fact_state, _ = _research_calistir(router, video_state, log_ekle, kullanici_notu=kullanici_notu); state['fact_state'] = fact_state
+    _stage(log_ekle, "research", "running")
+    fact_state, model_research = _research_calistir(router, video_state, log_ekle, kullanici_notu=kullanici_notu); state['fact_state'] = fact_state
+    _stage(log_ekle, "research", "warning" if model_research == "forensic-fallback" else "done",
+           "Fallback: yalnız gözlenen gerçekler" if model_research == "forensic-fallback" else "",
+           meta={"outcome": "forensic_fallback" if model_research == "forensic-fallback" else "completed"})
     # Anlatı ekseni deterministik ölçülür (modele sorulmaz): doğrulanmış dış
     # kanıt yoksa hikâye videoda görülen olaydan kurulur, teknik açıklama
     # uydurulmaz. Editorial/Detective/Hook/Writer/Critic/QA aynı kilidi görür.
@@ -2816,7 +2909,9 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
     state['anlati_ekseni'] = _eksen
     log_ekle(f"🧭 Anlatı ekseni: {_eksen['eksen']} ({_eksen['eksen_etiketi']}) — {_eksen['gerekce']}")
     _ilerleme(ilerlemeyi_guncelle, 3); log_ekle('🧠 Hikâye seçiliyor (Editorial Brain)...')
+    _stage(log_ekle, "editorial", "running")
     editorial_state, _ = _editorial_calistir(router, video_state, fact_state, kullanici_notu, log_ekle, icerik_tonu)
+    _stage(log_ekle, "editorial", "done")
     # Video için mod tahmini yapılmaz; Writer adayları iki formatta üretilir.
     _ilerleme(ilerlemeyi_guncelle, 4); log_ekle('🎙️ DUO ve SOLO adayları hazırlanıyor...')
     legacy_voice = secilen_ses_ingilizce if isinstance(secilen_ses_ingilizce, str) and secilen_ses_ingilizce.strip() else 'Autonoe'
@@ -2896,8 +2991,9 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
         # sıkıştırırdı; kapaksız render kompozisyonu bozmaz.
         log_ekle(f"⚠️ Kapak karesi {kapak.get('genislik')}x{kapak.get('yukseklik')}; dikey kompozisyonla uyuşmuyor, kapaksız render edilecek.")
         kapak = None
+    cover_skip_detail = "Kapak başlığı doğrulanmadı; atlandı" if kapak_dogrulanmadi else "Devre dışı"
     _stage(log_ekle, "cover", ("done" if kapak else "warning") if KAPAK_AKTIF and not kapak_dogrulanmadi else "skipped",
-           "Kapaksız devam" if not kapak else "")
+           "" if kapak else ("Kapaksız devam" if KAPAK_AKTIF and not kapak_dogrulanmadi else cover_skip_detail))
     # Altyazı: nihai WAV'dan ölçülen zamanlarla; hazırlanamazsa (libass yok, zamanlama
     # güvenilmez, hata) altyazısız devam edilir. Geçici .ass klasörü render hatasında
     # veya beklenmeyen istisnada da olsa finally ile temizlenir.
@@ -2935,25 +3031,25 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
         if not render_ok and altyazi_filtre:
             _stage(log_ekle, "subtitles", "warning", "Yedek render altyazısız")
             fallback_attempted = True
-            _stage(log_ekle, "fallback", "running", "Altyazısız")
+            _stage(log_ekle, "fallback", "running", "Altyazısız", meta={"fallback_kind": "no_subtitles"})
             log_ekle("⚠️ Altyazılı render başarısız; altyazısız render deneniyor.")
             altyazi_filtre = None
             render_ok = _run_timed(
                 log_ekle, "FFmpeg video + TTS render (altyazısız yedek)",
                 lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, kapak=kapak, dikey_filtre=dikey_filtre),
             )
-            _stage(log_ekle, "fallback", "done" if render_ok else "failed", "Altyazısız")
+            _stage(log_ekle, "fallback", "done" if render_ok else "failed", "Altyazısız", meta={"fallback_kind": "no_subtitles"})
         if not render_ok and kapak:
             _stage(log_ekle, "cover", "warning", "Yedek render kapaksız")
             fallback_attempted = True
-            _stage(log_ekle, "fallback", "running", "Kapaksız")
+            _stage(log_ekle, "fallback", "running", "Kapaksız", meta={"fallback_kind": "no_cover"})
             log_ekle("⚠️ Kapaklı render başarısız; kapaksız render deneniyor.")
             kapak = None
             render_ok = _run_timed(
                 log_ekle, "FFmpeg video + TTS render (kapaksız yedek)",
                 lambda: video_ve_sesi_birlestir(temp_input_video, ses_dosyasi, output, log_ekle, dikey_filtre=dikey_filtre),
             )
-            _stage(log_ekle, "fallback", "done" if render_ok else "failed", "Kapaksız")
+            _stage(log_ekle, "fallback", "done" if render_ok else "failed", "Kapaksız", meta={"fallback_kind": "no_cover"})
     finally:
         if altyazi_klasoru:
             shutil.rmtree(altyazi_klasoru, ignore_errors=True)
@@ -2993,16 +3089,26 @@ def metin_pipeline_calistir(router, metin, icerik_tonu, secilen_ses_ingilizce, l
     log_ekle(f"🎯 İçerik türü runtime kilidi aktif: {state['content_tone']}")
     video_state = {'video_identity': {'brand': 'UNKNOWN', 'exact_model': 'UNKNOWN', 'confidence': 'unknown', 'source': 'telegram_text'}, 'observed_facts': [metin], 'unknowns': [], 'possible_inference': [], 'viral_arastirma_ihtiyaclari': ['Metindeki araç/konu kimliğini ve güncel iddiaları doğrula.'], 'visual_opportunities': ['Metin tabanlı üretim; video görsel zaman çizelgesi yok.'], 'timeline': []}
     state['video_state'] = video_state
-    _ilerleme(ilerlemeyi_guncelle, 1, '📝 Metin girdisi'); log_ekle('📝 Metin girdisi işleniyor (video analizi atlanıyor)...')
+    _ilerleme(ilerlemeyi_guncelle, 1, '📝 Metin girdisi', total=8); log_ekle('📝 Metin girdisi işleniyor (video analizi atlanıyor)...')
+    _stage(log_ekle, "text_input", "running")
     state['kullanici_notu'] = metin
-    _ilerleme(ilerlemeyi_guncelle, 2, '🔎 Research / Fact Lock'); fact_state, _ = _research_calistir(router, video_state, log_ekle, kullanici_notu=metin); state['fact_state'] = fact_state
+    _stage(log_ekle, "text_input", "done")
+    _ilerleme(ilerlemeyi_guncelle, 2, '🔎 Research / Fact Lock', total=8)
+    _stage(log_ekle, "research", "running")
+    fact_state, model_research = _research_calistir(router, video_state, log_ekle, kullanici_notu=metin); state['fact_state'] = fact_state
+    _stage(log_ekle, "research", "warning" if model_research == "forensic-fallback" else "done",
+           "Fallback: yalnız gözlenen gerçekler" if model_research == "forensic-fallback" else "",
+           meta={"outcome": "forensic_fallback" if model_research == "forensic-fallback" else "completed"})
     _eksen = bilgi_yogunlugunu_olc(video_state, fact_state)
     state['anlati_ekseni'] = _eksen
     log_ekle(f"🧭 Anlatı ekseni: {_eksen['eksen']} ({_eksen['eksen_etiketi']}) — {_eksen['gerekce']}")
-    _ilerleme(ilerlemeyi_guncelle, 3, '🧠 Editorial Brain'); editorial_state, _ = _editorial_calistir(router, video_state, fact_state, metin, log_ekle, icerik_tonu)
+    _ilerleme(ilerlemeyi_guncelle, 3, '🧠 Editorial Brain', total=8)
+    _stage(log_ekle, "editorial", "running")
+    editorial_state, _ = _editorial_calistir(router, video_state, fact_state, metin, log_ekle, icerik_tonu)
+    _stage(log_ekle, "editorial", "done")
     # Metin modda kullanıcı metni = üretim notu; açık ses modu talebi burada aranır.
     mod_future = _anlatim_modu_arka_planda(router, video_state, fact_state, editorial_state, sure_saniye, icerik_tonu, metin, log_ekle)
-    _ilerleme(ilerlemeyi_guncelle, 4, '🎙️ Agentic Viral Üretim Döngüsü Başlatılıyor (4 Ajan)...'); legacy_voice = secilen_ses_ingilizce if isinstance(secilen_ses_ingilizce, str) and secilen_ses_ingilizce.strip() else 'Autonoe'
+    _ilerleme(ilerlemeyi_guncelle, 4, '🎙️ Agentic Viral Üretim Döngüsü Başlatılıyor (4 Ajan)...', total=8); legacy_voice = secilen_ses_ingilizce if isinstance(secilen_ses_ingilizce, str) and secilen_ses_ingilizce.strip() else 'Autonoe'
     reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, qa_pass = _qa_regeneration_loop(
         router, video_state, fact_state, editorial_state, {}, {}, {}, {}, {}, sure_saniye, icerik_tonu, legacy_voice, log_ekle, production_notes=metin, ses_modu_notlari='',
         editorial_hazirlayici=mod_future.result,
@@ -3015,8 +3121,8 @@ def metin_pipeline_calistir(router, metin, icerik_tonu, secilen_ses_ingilizce, l
     state['caption_state'] = caption_state
     state['threads_state'] = threads_state
     state['qa_state_final'] = qa_state
-    _ilerleme(ilerlemeyi_guncelle, 5, '📝 Caption + hashtag'); _ilerleme(ilerlemeyi_guncelle, 6, '🧵 Threads'); _ilerleme(ilerlemeyi_guncelle, 7, '🔍 QA')
-    _ilerleme(ilerlemeyi_guncelle, 8, '🎧 Ses üretiliyor...')
+    _ilerleme(ilerlemeyi_guncelle, 5, '📝 Caption + hashtag', total=8); _ilerleme(ilerlemeyi_guncelle, 6, '🧵 Threads', total=8); _ilerleme(ilerlemeyi_guncelle, 7, '🔍 QA', total=8)
+    _ilerleme(ilerlemeyi_guncelle, 8, '🎧 Ses üretiliyor...', total=8)
     if not qa_pass:
         log_ekle('❌ QA PASS alınamadı; text-only ses gönderimi durduruldu.')
         ses_basarili = False; ses_dosyasi = ''
