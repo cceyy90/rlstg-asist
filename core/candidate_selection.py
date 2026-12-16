@@ -513,9 +513,9 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                 if round_number == 2:
                     metrics["second_round_writer_calls"] += 1
                 segment_budget = a._segment_butcesi_olustur(target, minimum, maximum, mode)
+                cand_meta = {"candidate_id": c["id"], "round": round_number, "mode": mode}
                 a._stage(log, "writer", "running", f"Aday {c['id']}",
-                         meta={"call_status": "running", "candidate_id": c["id"],
-                               "round": round_number, "mode": mode})
+                         meta={"call_status": "running", **cand_meta})
                 writer_call_started = time.perf_counter()
                 try:
                     script, model = a._script_writer_calistir(
@@ -534,26 +534,21 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                     a._stage(log, "writer", "failed" if wres == "api_error" else "warning",
                              f"Aday {c['id']}: {wres}",
                              meta={"call_status": "failed" if wres == "api_error" else "completed",
-                                   "outcome": wres, "candidate_id": c["id"], "round": round_number,
-                                   "mode": mode, "error_type": type(exc).__name__,
-                                   "call_seconds": writer_call_seconds})
+                                   "outcome": wres, "error_type": type(exc).__name__,
+                                   "call_seconds": writer_call_seconds, **cand_meta})
                     continue
                 writer_call_seconds = round(max(0.0, time.perf_counter() - writer_call_started), 6)
                 c["writer_call_seconds"] = writer_call_seconds
                 a._stage(log, "writer", "done", f"Aday {c['id']}: model çağrısı tamamlandı",
-                         meta={"call_status": "completed", "candidate_id": c["id"],
-                               "round": round_number, "mode": mode,
-                               "call_seconds": writer_call_seconds})
+                         meta={"call_status": "completed", "call_seconds": writer_call_seconds, **cand_meta})
                 validation_started = time.perf_counter()
 
                 def _finish_validation(status, detail, **extra):
                     val_sec = round(max(0.0, time.perf_counter() - validation_started), 6)
                     c["writer_validation_seconds"] = val_sec
                     a._stage(log, "writer", status, detail,
-                             meta={"call_status": "completed", "candidate_id": c["id"],
-                                   "round": round_number, "mode": mode,
-                                   "call_seconds": writer_call_seconds,
-                                   "validation_seconds": val_sec, **extra})
+                             meta={"call_status": "completed", "call_seconds": writer_call_seconds,
+                                   "validation_seconds": val_sec, **cand_meta, **extra})
 
                 try:
                     validate_structured_output(script, a.SCRIPT_WRITER_SCHEMA, "Writer")
@@ -605,8 +600,7 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                         c["critic_retry_called"] = True
                     try:
                         a._stage(log, "critic", "running", f"Aday {c['id']}",
-                                 meta={"call_status": "running", "candidate_id": c["id"],
-                                       "round": round_number, "mode": mode})
+                                 meta={"call_status": "running", **cand_meta})
                         critic = a._run_timed(
                             log, f"Aday Critic ({c['id']})",
                             lambda: _critic(router, c, video, fact, hook, log),
@@ -624,16 +618,14 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                         a._stage(log, "critic", "failed" if reason == "api_error" else "unverified",
                                  f"Aday {c['id']}: doğrulanamadı ({reason})",
                                  meta={"call_status": "failed" if reason == "api_error" else "completed",
-                                       "outcome": reason, "candidate_id": c["id"], "round": round_number,
-                                       "mode": mode, "error_type": type(exc).__name__})
+                                       "outcome": reason, "error_type": type(exc).__name__, **cand_meta})
                 if critic is None:
                     continue
                 c["critic"] = critic
                 if _fact_lock_contradiction(script, fact):
                     c.update(approved=False, rejection_reason="fact_lock_contradiction")
                     a._stage(log, "critic", "done", f"Aday {c['id']}: Fact Lock çelişkisi (red)",
-                             meta={"call_status": "completed", "outcome": "fact_lock_contradiction",
-                                   "candidate_id": c["id"], "round": round_number, "mode": mode})
+                             meta={"call_status": "completed", "outcome": "fact_lock_contradiction", **cand_meta})
                     continue
                 c["approved"] = critic["approved"]
                 c["rejection_reason"] = "" if c["approved"] else (
@@ -641,17 +633,14 @@ def select_candidates(router, video, fact, editorial, hook, detective, duration,
                     "safety_unverified" if critic["safety"] == "UNKNOWN" else "quality_rejected")
                 if c["approved"]:
                     a._stage(log, "critic", "done", f"Aday {c['id']}: onaylandı (skor {critic.get('score', '?')})",
-                             meta={"call_status": "completed", "outcome": "approved",
-                                   "candidate_id": c["id"], "round": round_number, "mode": mode})
+                             meta={"call_status": "completed", "outcome": "approved", **cand_meta})
                 elif c["rejection_reason"] == "safety_unverified":
                     a._stage(log, "critic", "unverified", f"Aday {c['id']}: güvenlik doğrulanamadı (red)",
-                             meta={"call_status": "completed", "outcome": "safety_unverified",
-                                   "candidate_id": c["id"], "round": round_number, "mode": mode})
+                             meta={"call_status": "completed", "outcome": "safety_unverified", **cand_meta})
                 else:
                     a._stage(log, "critic", "done",
                              f"Aday {c['id']}: reddedildi ({c['rejection_reason']}, skor {critic.get('score', '?')})",
-                             meta={"call_status": "completed", "outcome": c["rejection_reason"],
-                                   "candidate_id": c["id"], "round": round_number, "mode": mode})
+                             meta={"call_status": "completed", "outcome": c["rejection_reason"], **cand_meta})
 
     total_candidates = len(candidates)
     writer_api_failed = sum(1 for c in candidates if c.get("writer_result") == "api_error")

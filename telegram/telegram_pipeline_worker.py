@@ -15,7 +15,6 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import requests
 
 from core.config import SES_HIZ_CARPANI, TON_DENGELI, TON_EGLENCE, TON_BILGI, TON_TEKNIK, TELEGRAM_VIDEO_MAX_MB, TELEGRAM_INPUT_WARN_MB
-from core.agentic import _selection_duo_candidate_diagnostics
 from core.pipeline import CAPTION_AZAM_KARAKTER, MAX_QA_REGEN, SOCIAL_QA_EXTRA_REGEN, pipeline_calistir, metin_pipeline_calistir
 from core.router import INLINE_VIDEO_MAKS_MB, SmartRouter
 from core.media import video_suresini_al, dosya_boyutu_mb, telegram_limitine_sigdir
@@ -107,6 +106,16 @@ _STEP_STATUS_ICONS = {
     "unverified": "❓",
     "failed": "🔴",
 }
+_ICON_TO_STEP_STATE = {icon: name for name, icon in _STEP_STATUS_ICONS.items()}
+_DELIVERY_STATUS_LABELS = {
+    "not_started": "⚪ Başlatılmadı",
+    "pending": "⏳ Bekliyor",
+    "sending": "📤 Bu rapor gönderiliyor (kesin durum pipeline_result.json'da)",
+    "delivered": "✅ Gönderildi",
+    "failed": "❌ Gönderilemedi",
+    "not_available": "⏭️ Üretilmedi",
+    "quarantined": "⛔ Karantinada; gönderilmedi",
+}
 # (key, label, parent_step_index_or_None, optional, parallel, modes)
 _STAGE_SPECS = (
     ("analysis_copy", "Gemini analiz kopyası", None, True, False, ("video",)),
@@ -169,6 +178,35 @@ def _merged_intervals_seconds(intervals):
     return total + (cur_e - cur_s)
 
 
+def _merged_or_none(intervals):
+    return round(_merged_intervals_seconds(intervals), 6) if intervals else None
+
+
+def _is_unused_optional(optional, status, runs=0):
+    return optional and status in {"pending", "not_started"} and not runs
+
+
+def _filter_meta(meta, extra_keys=()):
+    return {
+        k: (_scrub(v)[:200] if isinstance(v, str) else v)
+        for k, v in meta.items() if k in _SAFE_META_KEYS or k in extra_keys
+    }
+
+
+def _step_children(idx, specs, stages):
+    children = []
+    for key, _label, parent, optional, _par, _modes in specs:
+        if parent != idx:
+            continue
+        info = stages.get(key)
+        st = info.get("status") if isinstance(info, dict) else "not_started"
+        runs = info.get("runs", 0) if isinstance(info, dict) else 0
+        if _is_unused_optional(optional, st, runs):
+            continue
+        children.append((key, st))
+    return children
+
+
 def _derive_step_state(step_idx, child_states):
     """Derive a top-level step state from its child stage (key, status) pairs."""
     by_key = {k: ("not_started" if s == "pending" else s) for k, s in child_states}
@@ -197,18 +235,11 @@ def _resolve_step_status(step_status, result, steps):
     if not stages or (steps != PIPELINE_STEPS and steps != TEXT_PIPELINE_STEPS):
         return resolved
     mode = "text" if steps == TEXT_PIPELINE_STEPS else "video"
+    specs = tuple(spec for spec in _STAGE_SPECS if mode in spec[5])
     for idx in range(len(steps)):
         if resolved.get(idx) not in (None, "⚪"):
             continue
-        children = []
-        for key, _label, parent, optional, _par, modes in _STAGE_SPECS:
-            if parent != idx or mode not in modes:
-                continue
-            info = stages.get(key)
-            st = info.get("status") if isinstance(info, dict) else "not_started"
-            if optional and st in {"pending", "not_started"}:
-                continue
-            children.append((key, st))
+        children = _step_children(idx, specs, stages)
         if children:
             resolved[idx] = _STEP_STATUS_ICONS.get(_derive_step_state(idx, children), "⚪")
     return resolved
@@ -240,11 +271,7 @@ def _sanitize_stage_results(stages):
             for att in data["attempts"][:64]:
                 if not isinstance(att, dict):
                     continue
-                item = {
-                    k: (_scrub(v)[:200] if isinstance(v, str) else v)
-                    for k, v in att.items()
-                    if k in {"index", "status", "call_status", "outcome", "detail", "seconds"} or k in _SAFE_META_KEYS
-                }
+                item = _filter_meta(att, {"index", "status", "call_status", "outcome", "detail", "seconds"})
                 safe_attempts.append(item)
             if safe_attempts:
                 entry["attempts"] = safe_attempts
@@ -307,6 +334,11 @@ def _timed_action(log, label, callback):
     return result
 
 
+def _log_call(log, name, *args):
+    fn = diagnostic(getattr, log, name, None)
+    return diagnostic(fn, *args) if callable(fn) else None
+
+
 def _worker_stage(log, name, status, detail="", meta=None):
     callback = getattr(log, "stage", None)
     if callable(callback):
@@ -317,59 +349,20 @@ def _worker_stage(log, name, status, detail="", meta=None):
 
 
 def _worker_finish_details(log):
-    callback = getattr(log, "finish_details", None)
-    if callable(callback):
-        diagnostic(callback)
+    _log_call(log, "finish_details")
 
 
 def _worker_detail_snapshot(log):
-    callback = getattr(log, "detail_snapshot", None)
-    snap = diagnostic(callback) if callable(callback) else None
+    snap = _log_call(log, "detail_snapshot")
     return snap if isinstance(snap, dict) else {}
 
 
 def _worker_timing(log):
-    getter = diagnostic(getattr, log, "timing_snapshot", None)
-    return diagnostic(getter) if callable(getter) else None
+    return _log_call(log, "timing_snapshot")
 
 
 def _mark_production_end(log):
-    marker = diagnostic(getattr, log, "mark_production_end", None)
-    if callable(marker):
-        diagnostic(marker)
-
-
-def _worker_lock_live(log):
-    locker = diagnostic(getattr, log, "lock_live", None)
-    if callable(locker):
-        diagnostic(locker)
-    else:
-        flusher = diagnostic(getattr, log, "flush_progress", None)
-        if callable(flusher):
-            diagnostic(flusher)
-
-
-def _worker_mark_finalized(log):
-    marker = diagnostic(getattr, log, "mark_finalized", None)
-    if callable(marker):
-        diagnostic(marker)
-
-
-def _worker_record_delivery(log, asset, start, end):
-    rec = diagnostic(getattr, log, "record_delivery", None)
-    if callable(rec):
-        diagnostic(rec, asset, start, end)
-
-
-def _worker_record_compression_413(log, start, end):
-    rec = diagnostic(getattr, log, "record_compression_413", None)
-    if callable(rec):
-        diagnostic(rec, start, end)
-
-
-def _worker_has_delivery_asset(log, asset):
-    checker = diagnostic(getattr, log, "has_delivery_asset", None)
-    return bool(diagnostic(checker, asset)) if callable(checker) else False
+    _log_call(log, "mark_production_end")
 
 
 def _pipeline_result_document(source, tone_key, result=None, warnings=None, errors=None,
@@ -469,8 +462,6 @@ def _pipeline_result_document(source, tone_key, result=None, warnings=None, erro
     plan = result.get("duo_plan") if isinstance(result.get("duo_plan"), dict) else {}
     duo_mode = str(contract.get("mode") or plan.get("mode") or "").upper() == "DUO"
     raw_diag = duo_script.get("candidate_diagnostics") if isinstance(duo_script.get("candidate_diagnostics"), list) else []
-    if not raw_diag and isinstance(selection, dict):
-        raw_diag = _selection_duo_candidate_diagnostics(selection)
     candidate_summary = _duo_aday_ozeti(result)
     emit_duo_diag = (
         (duo_mode and bool(raw_diag or candidate_summary is not None or (duo_script.get("quality_failure") and not isinstance(selection, dict))))
@@ -686,11 +677,6 @@ def _duo_aday_ozeti(result):
         state = result.get("pipeline_state") if isinstance(result.get("pipeline_state"), dict) else {}
         script = state.get("duo_script") if isinstance(state.get("duo_script"), dict) else {}
     candidates = [c for c in (script.get("candidate_diagnostics") or []) if isinstance(c, dict)]
-    selection = script.get("selection") if isinstance(script.get("selection"), dict) else None
-    derived_from_selection = False
-    if not candidates and selection is not None:
-        candidates = _selection_duo_candidate_diagnostics(selection)
-        derived_from_selection = bool(candidates)
     if not candidates:
         return None
     writer_only = sum(1 for c in candidates if c.get("writer_result") in {"api_error", "empty_response", "schema_error"})
@@ -717,15 +703,7 @@ def _duo_aday_ozeti(result):
     # TTS yeniden denemesi yeni aday üretmez; dış döngü bütçeyi sıfırlamaz.
     metrik = script.get("production_metrics") if isinstance(script.get("production_metrics"), dict) else {}
     writer_calls = metrik.get("writer_calls")
-    if selection is not None and (writer_calls is None or writer_calls == 0):
-        sel_wc = ((selection.get("metrics") or {}).get("writer_calls") or {}).get("DUO")
-        if isinstance(sel_wc, int) and sel_wc > 0:
-            writer_calls = sel_wc
-        elif derived_from_selection:
-            writer_calls = len(candidates)
     candidate_budget = metrik.get("candidate_budget")
-    if candidate_budget is None and selection is not None and derived_from_selection:
-        candidate_budget = 6
     tts_attempts = metrik.get("tts_attempts")
     return {
         "total": len(candidates),
@@ -788,46 +766,35 @@ def _social_quarantined(result, asset):
     return isinstance(state, dict) and state.get("status") == "QUARANTINE_ASSET"
 
 
-def _qa_final_icon(result):
+def _qa_final_status(result):
     qa = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
+    quarantined = [asset for asset in ("caption", "threads") if _social_quarantined(result, asset)]
     if qa.get("qa_unavailable"):
         if qa.get("core_qa_from_previous_round") and result.get("qa_pass"):
-            return "⚠️"
-        return "❓"
+            return "⚠️", f"KISMİ (son QA doğrulanamadı; {', '.join(quarantined)} karantinada, gönderilmedi)"
+        return "❓", f"FAIL (QA doğrulanamadı: {qa.get('qa_error_type') or 'unknown'})"
     if qa.get("qa_skipped"):
-        return "⏭️"
+        return "⏭️", f"FAIL (QA atlandı: {qa.get('reason') or 'önceki aşama'})"
     if not qa and result.get("qa_pass") is None:
-        return "⚪"
+        return "⚪", "Çalıştırılmadı"
     if not result.get("qa_pass"):
-        return "❌"
-    quarantined = [asset for asset in ("caption", "threads") if _social_quarantined(result, asset)]
-    if quarantined or qa.get("narration_quality_status") == "fallback_selected" or qa.get("nonblocking_targets"):
-        return "⚠️"
-    return "✅"
+        return "❌", "FAIL"
+    if quarantined:
+        return "⚠️", f"KISMİ (çekirdek devam; {', '.join(quarantined)} karantinada, gönderilmedi)"
+    if qa.get("narration_quality_status") == "fallback_selected":
+        return "⚠️", "PASS (uyarılı: normal Critic kalite eşiği geçilmedi; güvenli fallback)"
+    nonblocking = qa.get("nonblocking_targets") or []
+    if nonblocking:
+        return "⚠️", f"PASS (uyarılı: {', '.join(str(x) for x in nonblocking)})"
+    return "✅", "PASS"
+
+
+def _qa_final_icon(result):
+    return _qa_final_status(result)[0]
 
 
 def _qa_final_label(result):
-    qa = result.get("qa_result") if isinstance(result.get("qa_result"), dict) else {}
-    if qa.get("qa_unavailable"):
-        if qa.get("core_qa_from_previous_round") and result.get("qa_pass"):
-            quarantined = [asset for asset in ("caption", "threads") if _social_quarantined(result, asset)]
-            return f"KISMİ (son QA doğrulanamadı; {', '.join(quarantined)} karantinada, gönderilmedi)"
-        return f"FAIL (QA doğrulanamadı: {qa.get('qa_error_type') or 'unknown'})"
-    if qa.get("qa_skipped"):
-        return f"FAIL (QA atlandı: {qa.get('reason') or 'önceki aşama'})"
-    if not qa and result.get("qa_pass") is None:
-        return "Çalıştırılmadı"
-    if not result.get("qa_pass"):
-        return "FAIL"
-    quarantined = [asset for asset in ("caption", "threads") if _social_quarantined(result, asset)]
-    if quarantined:
-        return f"KISMİ (çekirdek devam; {', '.join(quarantined)} karantinada, gönderilmedi)"
-    if qa.get("narration_quality_status") == "fallback_selected":
-        return "PASS (uyarılı: normal Critic kalite eşiği geçilmedi; güvenli fallback)"
-    nonblocking = qa.get("nonblocking_targets") or []
-    if nonblocking:
-        return f"PASS (uyarılı: {', '.join(str(x) for x in nonblocking)})"
-    return "PASS"
+    return _qa_final_status(result)[1]
 
 
 def _social_provenance_lines(result):
@@ -965,8 +932,6 @@ def _duo_quality_lines(result):
     if not script and isinstance(state.get("duo_script"), dict):
         script = state["duo_script"]
     candidates = script.get("candidate_diagnostics") or []
-    if not candidates and isinstance(script.get("selection"), dict):
-        candidates = _selection_duo_candidate_diagnostics(script["selection"])
     if not candidates:
         return []
     lines = ["🎭 DUO ADAY TEŞHİSİ"]
@@ -1185,7 +1150,7 @@ def _stage_report_lines(result):
         status = data.get("status")
         if status not in _STAGE_SYMBOLS:
             continue
-        if optional and status in {"pending", "not_started"} and not data.get("runs"):
+        if _is_unused_optional(optional, status, data.get("runs")):
             continue
         secs = data.get("seconds")
         dur = f" ({secs:.2f}s)" if isinstance(secs, (int, float)) and not isinstance(secs, bool) else ""
@@ -1199,16 +1164,7 @@ def _video_delivery_lines(delivery):
     if not isinstance(delivery, dict):
         return []
     labels = {"video": "Video", "caption": "Caption", "threads": "Threads metni (Telegram)", "final_report": "Final rapor"}
-    states = {
-        "not_started": "⚪ Başlatılmadı",
-        "pending": "⏳ Bekliyor",
-        "sending": "📤 Bu rapor gönderiliyor (kesin durum pipeline_result.json'da)",
-        "delivered": "✅ Gönderildi",
-        "failed": "❌ Gönderilemedi",
-        "not_available": "⏭️ Üretilmedi",
-        "quarantined": "⛔ Karantinada; gönderilmedi",
-    }
-    return [f"• {label}: {states.get(delivery.get(key), 'Bilinmiyor')}" for key, label in labels.items()]
+    return [f"• {label}: {_DELIVERY_STATUS_LABELS.get(delivery.get(key), 'Bilinmiyor')}" for key, label in labels.items()]
 
 
 def _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu="", timing=None):
@@ -1409,17 +1365,8 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
         "tts_wave": "TTS WAV dosyası",
         "final_report": "Final rapor",
     }
-    display_status = {
-        "not_started": "⚪ Başlatılmadı",
-        "delivered": "✅ Gönderildi",
-        "failed": "❌ Gönderilemedi",
-        "not_available": "⏭️ Üretilmedi",
-        "quarantined": "⛔ Karantinada; gönderilmedi",
-        "pending": "⏳ Bekliyor",
-        "sending": "📤 Bu rapor gönderiliyor (kesin durum pipeline_result.json'da)",
-    }
     for key, label in delivery_labels.items():
-        lines.append(f"• {label}: {display_status.get(delivery_status.get(key), 'Bilinmiyor')}")
+        lines.append(f"• {label}: {_DELIVERY_STATUS_LABELS.get(delivery_status.get(key), 'Bilinmiyor')}")
     lines += [f"⚠️ Uyarı: {len(warnings)}", f"❌ Hata: {len(errors)}"]
     metric_lines = _production_metric_lines(result, timing)
     if metric_lines:
@@ -1432,6 +1379,7 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
 
 
 def _deliver_text_asset(key, label, callback, delivery_status, delivery_errors, log):
+    started = time.perf_counter()
     try:
         callback()
         delivery_status[key] = "delivered"
@@ -1441,6 +1389,10 @@ def _deliver_text_asset(key, label, callback, delivery_status, delivery_errors, 
         detail = f"{label}: {type(exc).__name__}: {str(exc)[:180]}"
         delivery_errors.append(detail)
         log(f"⚠️ Telegram teslimat başarısız ({label}): {type(exc).__name__}: {str(exc)[:180]}")
+    finally:
+        ended = time.perf_counter()
+        if not _log_call(log, "has_delivery_asset", key):
+            _log_call(log, "record_delivery", key, started, ended)
 
 
 def _qa_text(qa_result):
@@ -1528,13 +1480,8 @@ def _setup_env(steps, loading_id):
     process_started = time.perf_counter()
     timing_utc = {"started_at": _utc_iso(), "production_ended_at": None, "finalized_at": None}
     active_stage = {"index": None, "started": None}
-    stage_durations = {}
     stage_intervals = {}
-    production_end = {"value": None}
-    finalized_at = {"value": None}
-    live_locked = {"value": False}
-    current_label = {"value": ""}
-    delivered_video = {"value": None}
+    state = {"production_end": None, "finalized_at": None, "live_locked": False, "current_label": "", "delivered_video": None}
     delivery_intervals = {}
     compression_413_intervals = []
     active_specs = tuple(spec for spec in _STAGE_SPECS if mode in spec[5])
@@ -1557,7 +1504,6 @@ def _setup_env(steps, loading_id):
         }
         for key, label, parent, optional, parallel, _modes in active_specs
     }
-    step_state_names = {}
     detail_lock = threading.RLock()
     editor = _LoadingEditor(
         loading_id,
@@ -1568,23 +1514,13 @@ def _setup_env(steps, loading_id):
         if not is_known_steps:
             return
         for idx in range(len(steps)):
-            children = []
-            for key, _label, parent, optional, _par, _modes in active_specs:
-                if parent != idx:
-                    continue
-                rec = detail_records[key]
-                if optional and rec["status"] in {"pending", "not_started"} and rec["runs"] == 0:
-                    continue
-                children.append((key, rec["status"]))
-            state_name = _derive_step_state(idx, children)
-            step_state_names[idx] = state_name
-            step_status[idx] = _STEP_STATUS_ICONS.get(state_name, "⚪")
+            step_status[idx] = _STEP_STATUS_ICONS.get(_derive_step_state(idx, _step_children(idx, active_specs, detail_records)), "⚪")
 
     def _render_live_card_locked():
-        completed = sum(1 for i in range(len(steps)) if step_state_names.get(i) in {"done", "warning"})
+        completed = sum(1 for i in range(len(steps)) if step_status.get(i) in {"🟢", "⚠️"})
         lines = [f"⏳ İLERLEME ({completed}/{len(steps)})", ""]
-        if current_label["value"]:
-            lines.append(f"Şu an: {current_label['value']}")
+        if state["current_label"]:
+            lines.append(f"Şu an: {state['current_label']}")
             lines.append("")
         for idx, name in enumerate(steps):
             lines.append(f"{step_status.get(idx, '⚪')} {idx + 1}/{len(steps)} {name}")
@@ -1592,7 +1528,7 @@ def _setup_env(steps, loading_id):
         for key, label, _parent, optional, _par, _modes in active_specs:
             rec = detail_records[key]
             st = rec["status"]
-            if optional and st in {"pending", "not_started"} and rec["runs"] == 0:
+            if _is_unused_optional(optional, st, rec["runs"]):
                 continue
             dur = ""
             if rec["intervals"] and rec["active_count"] == 0:
@@ -1635,10 +1571,7 @@ def _setup_env(steps, loading_id):
         now = time.perf_counter()
         card = None
         safe_meta = meta if isinstance(meta, dict) else {}
-        filtered_meta = {
-            k: (_scrub(v)[:200] if isinstance(v, str) else v)
-            for k, v in safe_meta.items() if k in _SAFE_META_KEYS
-        }
+        filtered_meta = _filter_meta(safe_meta)
         detail_text = str(detail or "")
         with detail_lock:
             rec = detail_records[name]
@@ -1667,7 +1600,7 @@ def _setup_env(steps, loading_id):
                         **filtered_meta,
                     }
                     rec["attempts"].append(att)
-                current_label["value"] = rec["label"]
+                state["current_label"] = rec["label"]
             elif status in {"done", "warning", "failed", "unverified", "skipped"}:
                 just_closed = False
                 closed_seconds = None
@@ -1713,7 +1646,7 @@ def _setup_env(steps, loading_id):
                             **filtered_meta,
                         })
             _sync_step_status_locked()
-            if is_known_steps and not live_locked["value"]:
+            if is_known_steps and not state["live_locked"]:
                 card = _render_live_card_locked()
         _submit_card(card)
 
@@ -1740,27 +1673,37 @@ def _setup_env(steps, loading_id):
                     rec["status"] = "not_started"
                     changed = True
             _sync_step_status_locked()
-            if changed and is_known_steps and not live_locked["value"]:
+            if changed and is_known_steps and not state["live_locked"]:
                 card = _render_live_card_locked()
         _submit_card(card)
+
+    def _rec_intervals_locked(rec, now):
+        ivs = list(rec["intervals"])
+        if rec["open_started"] is not None:
+            ivs.append((rec["open_started"], now))
+        return ivs
+
+    def _step_intervals_locked(idx, now):
+        ivs = list(stage_intervals.get(idx, ()))
+        if active_stage["index"] == idx and active_stage["started"] is not None and now >= active_stage["started"]:
+            ivs.append((active_stage["started"], now))
+        return ivs
 
     def detail_snapshot():
         now = time.perf_counter()
         with detail_lock:
+            end_ts = state["finalized_at"] if state["finalized_at"] is not None else now
             snap = {}
             for key, rec in detail_records.items():
-                if rec["optional"] and rec["status"] in {"pending", "not_started"} and rec["runs"] == 0:
+                if _is_unused_optional(rec["optional"], rec["status"], rec["runs"]):
                     continue
                 if key == "delivery" and delivery_intervals:
-                    all_del = [iv for ivs in delivery_intervals.values() for iv in ivs]
-                    secs = round(_merged_intervals_seconds(all_del), 6) if all_del else None
+                    secs = _merged_or_none([iv for ivs in delivery_intervals.values() for iv in ivs])
                 else:
-                    intervals = list(rec["intervals"])
+                    intervals = _rec_intervals_locked(rec, end_ts)
                     if key == "compression" and compression_413_intervals:
                         intervals.extend(compression_413_intervals)
-                    if rec["open_started"] is not None:
-                        intervals.append((rec["open_started"], finalized_at["value"] or now))
-                    secs = round(_merged_intervals_seconds(intervals), 6) if intervals else None
+                    secs = _merged_or_none(intervals)
                 entry = {
                     "label": rec["label"],
                     "parent_step": (rec["parent_step"] + 1) if rec["parent_step"] is not None else None,
@@ -1789,7 +1732,6 @@ def _setup_env(steps, loading_id):
                 return
             stop = end if end is not None else time.perf_counter()
             elapsed = stop - started
-            stage_durations[idx] = stage_durations.get(idx, 0.0) + elapsed
             if stop >= started:
                 stage_intervals.setdefault(idx, []).append((float(started), float(stop)))
             active_stage["index"] = None
@@ -1819,20 +1761,20 @@ def _setup_env(steps, loading_id):
                     card = _loading_text(done, current, len(warnings), len(errors), steps=steps)
             else:
                 if 0 < n <= len(steps):
-                    current_label["value"] = steps[n - 1]
+                    state["current_label"] = steps[n - 1]
                 elif msg:
-                    current_label["value"] = str(msg)
+                    state["current_label"] = str(msg)
                 _sync_step_status_locked()
-                if not live_locked["value"]:
+                if not state["live_locked"]:
                     card = _render_live_card_locked()
         _submit_card(card)
 
     def mark_production_end():
         end_to_close = None
         with detail_lock:
-            if production_end["value"] is None:
+            if state["production_end"] is None:
                 end = time.perf_counter()
-                production_end["value"] = end
+                state["production_end"] = end
                 timing_utc["production_ended_at"] = _utc_iso()
                 end_to_close = end
         if end_to_close is not None:
@@ -1840,13 +1782,13 @@ def _setup_env(steps, loading_id):
 
     def mark_finalized():
         with detail_lock:
-            if finalized_at["value"] is None:
-                finalized_at["value"] = time.perf_counter()
+            if state["finalized_at"] is None:
+                state["finalized_at"] = time.perf_counter()
                 timing_utc["finalized_at"] = _utc_iso()
 
     def lock_live():
         with detail_lock:
-            live_locked["value"] = True
+            state["live_locked"] = True
         editor.flush()
 
     def record_stage_interval(name, start, end):
@@ -1870,90 +1812,67 @@ def _setup_env(steps, loading_id):
 
     def set_delivered_video(video_path):
         with detail_lock:
-            delivered_video["value"] = str(video_path) if video_path else None
+            state["delivered_video"] = str(video_path) if video_path else None
 
     def get_delivered_video():
         with detail_lock:
-            return delivered_video["value"]
+            return state["delivered_video"]
 
     def _stage_seconds_locked(key, now):
         rec = detail_records.get(key)
-        if not rec:
-            return None
-        intervals = list(rec["intervals"])
-        if rec["open_started"] is not None:
-            intervals.append((rec["open_started"], now))
-        return round(_merged_intervals_seconds(intervals), 6) if intervals else None
+        return _merged_or_none(_rec_intervals_locked(rec, now)) if rec else None
 
     def timing_snapshot():
         with detail_lock:
-            now = finalized_at["value"] if finalized_at["value"] is not None else time.perf_counter()
+            now = state["finalized_at"] if state["finalized_at"] is not None else time.perf_counter()
+            prod_end = state["production_end"] if state["production_end"] is not None else now
             if not is_known_steps:
-                stages = dict(stage_durations)
-                if active_stage["index"] is not None and active_stage["started"] is not None:
-                    idx = active_stage["index"]
-                    stages[idx] = stages.get(idx, 0.0) + now - active_stage["started"]
+                active_idx = {active_stage["index"]} if active_stage["index"] is not None else set()
+                stages_out = []
+                for idx in sorted(set(stage_intervals) | active_idx):
+                    secs = _merged_or_none(_step_intervals_locked(idx, now))
+                    if secs is not None:
+                        stages_out.append({"index": idx + 1, "name": steps[idx], "seconds": secs})
                 return {
-                    "production_seconds": round((production_end["value"] if production_end["value"] is not None else now) - process_started, 6),
-                    "wall_time_seconds": round(now - process_started, 6),
-                    "stages": [{"index": idx + 1, "name": steps[idx], "seconds": round(seconds, 6)} for idx, seconds in sorted(stages.items())],
+                    "production_seconds": round(max(0.0, prod_end - process_started), 6),
+                    "wall_time_seconds": round(max(0.0, now - process_started), 6),
+                    "stages": stages_out,
                     "production_scope": "worker setup to pipeline return; excludes Telegram delivery",
                     "wall_scope": "worker setup to result document; may include Telegram delivery",
                 }
             _sync_step_status_locked()
-            loop_intervals = list(stage_intervals.get(3, ()))
-            if active_stage["index"] == 3 and active_stage["started"] is not None and now >= active_stage["started"]:
-                loop_intervals.append((active_stage["started"], now))
+            loop_intervals = _step_intervals_locked(3, now)
             stage_list = []
             for idx, name in enumerate(steps):
-                intervals = []
-                for key, _label, parent, _opt, _par, _modes in active_specs:
-                    if parent != idx:
-                        continue
-                    rec = detail_records[key]
-                    intervals.extend(rec["intervals"])
-                    if rec["open_started"] is not None:
-                        intervals.append((rec["open_started"], now))
+                intervals = [
+                    iv for key, _l, parent, _o, _p, _m in active_specs if parent == idx
+                    for iv in _rec_intervals_locked(detail_records[key], now)
+                ]
                 if idx == 3:
                     intervals.extend(loop_intervals)
-                if intervals:
-                    secs = round(_merged_intervals_seconds(intervals), 6)
-                elif idx in (0, 1, 2):
-                    legacy = stage_durations.get(idx)
-                    if active_stage["index"] == idx and active_stage["started"] is not None:
-                        legacy = (legacy or 0.0) + max(0.0, now - active_stage["started"])
-                    secs = round(legacy, 6) if legacy is not None else None
-                else:
-                    secs = None
+                elif not intervals and idx in (0, 1, 2):
+                    intervals = _step_intervals_locked(idx, now)
                 stage_list.append({
                     "index": idx + 1,
                     "name": name,
-                    "status": step_state_names.get(idx, "not_started"),
-                    "seconds": secs,
+                    "status": _ICON_TO_STEP_STATE.get(step_status.get(idx), "not_started"),
+                    "seconds": _merged_or_none(intervals),
                 })
-            loop_wall = stage_durations.get(3)
-            if active_stage["index"] == 3 and active_stage["started"] is not None:
-                loop_wall = (loop_wall or 0.0) + max(0.0, now - active_stage["started"])
-            comp_secs = _stage_seconds_locked("compression", now) if is_video_steps else None
-            comp_413_secs = round(_merged_intervals_seconds(compression_413_intervals), 6) if compression_413_intervals else None
+            delivery_assets = {k: _merged_or_none(ivs) for k, ivs in delivery_intervals.items() if ivs}
             all_delivery = [iv for ivs in delivery_intervals.values() for iv in ivs]
-            delivery_assets = {k: round(_merged_intervals_seconds(ivs), 6) for k, ivs in delivery_intervals.items() if ivs}
-            delivery_secs = round(_merged_intervals_seconds(all_delivery), 6) if all_delivery else None
+            delivery_secs = _merged_or_none(all_delivery)
             if delivery_secs is None:
                 delivery_secs = _stage_seconds_locked("delivery", now)
-            final_report_secs = delivery_assets.get("final_report")
-            analysis_copy_secs = _stage_seconds_locked("analysis_copy", now) if is_video_steps else None
-            prod_end = production_end["value"] if production_end["value"] is not None else now
             return {
                 "production_seconds": round(max(0.0, prod_end - process_started), 6),
-                "compression_seconds": comp_secs,
-                "compression_413_seconds": comp_413_secs,
+                "compression_seconds": _stage_seconds_locked("compression", now) if is_video_steps else None,
+                "compression_413_seconds": _merged_or_none(compression_413_intervals),
                 "delivery_seconds": delivery_secs,
                 "delivery_assets": delivery_assets,
-                "final_report_seconds": final_report_secs,
+                "final_report_seconds": delivery_assets.get("final_report"),
                 "wall_time_seconds": round(max(0.0, now - process_started), 6),
-                "setup_and_analysis_copy_seconds": analysis_copy_secs,
-                "agentic_loop_wall_seconds": round(loop_wall, 6) if loop_wall is not None else None,
+                "setup_and_analysis_copy_seconds": _stage_seconds_locked("analysis_copy", now) if is_video_steps else None,
+                "agentic_loop_wall_seconds": _merged_or_none(loop_intervals),
                 "stages": stage_list,
                 "parallel_steps": [5, 6],
                 "timing_utc": dict(timing_utc),
@@ -1991,10 +1910,9 @@ def _setup_env(steps, loading_id):
             if snap.get("delivery_seconds") is not None:
                 log(f"📈 Faz — Telegram teslimatı: {snap['delivery_seconds']:.2f}s")
         else:
-            for idx, name in enumerate(steps):
-                if idx in stage_durations:
-                    seconds = stage_durations[idx]
-                    log(f"📈 {idx+1}/{len(steps)} {name}: {seconds:.2f}s ({seconds/60:.2f} dk)")
+            for item in snap["stages"]:
+                seconds = item["seconds"]
+                log(f"📈 {item['index']}/{len(steps)} {item['name']}: {seconds:.2f}s ({seconds/60:.2f} dk)")
         log(f"🏁 PIPELINE WALL TIME: {total_elapsed:.2f}s ({total_elapsed/60:.2f} dk)")
         log("=" * 72)
 
@@ -2105,10 +2023,10 @@ def _send_video_with_fallback(final_path: str, caption: str, log, warnings: list
     t0 = time.perf_counter()
     try:
         resp = send_video(final_path, caption)
-        _worker_record_delivery(log, "video", t0, time.perf_counter())
+        _log_call(log, "record_delivery", "video", t0, time.perf_counter())
         return resp
     except RuntimeError as exc:
-        _worker_record_delivery(log, "video", t0, time.perf_counter())
+        _log_call(log, "record_delivery", "video", t0, time.perf_counter())
         msg = str(exc)
         if "413" in msg or "Too Large" in msg or "Entity Too Large" in msg:
             _log_and_ensure(log, warnings, f"⚠️ Telegram 413 (dosya çok büyük) alındı; ek sıkıştırma deneniyor: {msg[:180]}")
@@ -2120,8 +2038,7 @@ def _send_video_with_fallback(final_path: str, caption: str, log, warnings: list
                     log, "Telegram 413 ek sıkıştırma",
                     lambda: telegram_limitine_sigdir(final_path, log, limit_mb=_telegram_video_limit_mb()),
                 )
-                c1 = time.perf_counter()
-                _worker_record_compression_413(log, c0, c1)
+                _log_call(log, "record_compression_413", c0, time.perf_counter())
                 if fallback_path and Path(fallback_path).exists() and fallback_path != final_path:
                     new_mb = dosya_boyutu_mb(fallback_path)
                     log(f"🔁 Fallback sıkıştırma sonrası yeniden gönderiliyor: {new_mb:.1f} MB")
@@ -2129,10 +2046,8 @@ def _send_video_with_fallback(final_path: str, caption: str, log, warnings: list
                     try:
                         resp = send_video(fallback_path, caption)
                     finally:
-                        _worker_record_delivery(log, "video", t2, time.perf_counter())
-                    setter = diagnostic(getattr, log, "set_delivered_video", None)
-                    if callable(setter):
-                        diagnostic(setter, fallback_path)
+                        _log_call(log, "record_delivery", "video", t2, time.perf_counter())
+                    _log_call(log, "set_delivered_video", fallback_path)
                     _worker_stage(log, "compression", "done" if new_mb <= _telegram_video_limit_mb() else "warning",
                                   f"413 sonrası ek sıkıştırma: {new_mb:.1f} MB",
                                   meta={"outcome": "413_retry_succeeded"})
@@ -2168,12 +2083,49 @@ def _gemini_analiz_girdisi(path, log):
     )
 
 
-def _deliver_with_timing(key, label, callback, delivery_status, delivery_errors, log):
-    started = time.perf_counter()
-    _deliver_text_asset(key, label, callback, delivery_status, delivery_errors, log)
-    ended = time.perf_counter()
-    if not _worker_has_delivery_asset(log, key):
-        _worker_record_delivery(log, key, started, ended)
+def _adopt_output_video(result, current, candidate, label, log):
+    if candidate and candidate != current and Path(candidate).exists():
+        result["final_video"] = candidate
+        try:
+            from core.media import medya_raporu as _medya_raporu
+            result["output_media"] = _medya_raporu(candidate, label, log)
+        except Exception:
+            pass
+        return candidate
+    return current
+
+
+def _finalize_report_delivery(loading_id, log, result, delivery_status, build_report, *,
+                              timed_label=None, error_prefix="Final rapor gönderilemedi",
+                              error_buckets=()):
+    if callable(diagnostic(getattr, log, "lock_live", None)):
+        _log_call(log, "lock_live")
+    else:
+        _log_call(log, "flush_progress")
+    delivery_status["final_report"] = "sending"
+    result["stage_results"] = _worker_detail_snapshot(log)
+    result["telegram_delivery_status"] = dict(delivery_status)
+    fr_start = time.perf_counter()
+    try:
+        report_text = build_report()
+        if timed_label:
+            _timed_action(log, timed_label, lambda: _send_final_report(loading_id, report_text))
+        else:
+            _send_final_report(loading_id, report_text)
+        delivery_status["final_report"] = "delivered"
+    except Exception as exc:
+        delivery_status["final_report"] = "failed"
+        detail = f"Final rapor: {type(exc).__name__}: {str(exc)[:180]}"
+        for bucket in error_buckets:
+            bucket.append(detail)
+        log(f"⚠️ {error_prefix}: {type(exc).__name__}: {str(exc)[:180]}")
+    finally:
+        _log_call(log, "record_delivery", "final_report", fr_start, time.perf_counter())
+    result["telegram_delivery_status"] = dict(delivery_status)
+    del_st, del_det = _delivery_stage_status(delivery_status)
+    _worker_stage(log, "delivery", del_st, del_det)
+    result["stage_results"] = _worker_detail_snapshot(log)
+    _log_call(log, "mark_finalized")
 
 
 def process(path):
@@ -2193,9 +2145,7 @@ def process(path):
         analiz_bilgi = analiz_bilgi if isinstance(analiz_bilgi, dict) else {}
         if analiz_bilgi.get("gerekli"):
             ac_ended = time.perf_counter()
-            rec_iv = diagnostic(getattr, log, "record_stage_interval", None)
-            if callable(rec_iv):
-                diagnostic(rec_iv, "analysis_copy", ac_started, ac_ended)
+            _log_call(log, "record_stage_interval", "analysis_copy", ac_started, ac_ended)
             _worker_stage(log, "analysis_copy", "done" if analiz_yolu else "warning",
                           f"{dosya_boyutu_mb(analiz_yolu):.1f} MB ({ac_ended - ac_started:.1f}s)" if analiz_yolu else "Üretilemedi; orijinal kullanılacak",
                           meta={"outcome": "created" if analiz_yolu else "fallback_original"})
@@ -2241,27 +2191,12 @@ def process(path):
         _worker_finish_details(log)
         log.flush_progress()
         delivery_status = {"video": "not_available", "caption": "not_available", "threads": "not_available", "final_report": "sending"}
-        err_result = {
-            "secilen_ses_ingilizce": "Autonoe",
-            "failure_reason": type(exc).__name__,
-            "stage_results": _worker_detail_snapshot(log),
-            "telegram_delivery_status": dict(delivery_status),
-        }
-        _worker_lock_live(log)
-        fr_start = time.perf_counter()
-        try:
-            _send_final_report(loading_id, _final_report(step_status, warnings, errors, err_result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)))
-            delivery_status["final_report"] = "delivered"
-        except Exception as rep_exc:
-            delivery_status["final_report"] = "failed"
-            log(f"⚠️ Hata final raporu gönderilemedi: {type(rep_exc).__name__}: {str(rep_exc)[:180]}")
-        finally:
-            _worker_record_delivery(log, "final_report", fr_start, time.perf_counter())
-        err_result["telegram_delivery_status"] = dict(delivery_status)
-        del_st, del_det = _delivery_stage_status(delivery_status)
-        _worker_stage(log, "delivery", del_st, del_det)
-        err_result["stage_results"] = _worker_detail_snapshot(log)
-        _worker_mark_finalized(log)
+        err_result = {"secilen_ses_ingilizce": "Autonoe", "failure_reason": type(exc).__name__}
+        _finalize_report_delivery(
+            loading_id, log, err_result, delivery_status,
+            lambda: _final_report(step_status, warnings, errors, err_result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)),
+            error_prefix="Hata final raporu gönderilemedi",
+        )
         _write_pipeline_result(
             _pipeline_result_document(
                 orijinal.name, tone_key, result=err_result, warnings=warnings, errors=errors,
@@ -2286,23 +2221,10 @@ def process(path):
         _log_and_ensure(log, errors, f"❌ Pipeline tamamlandı ancak final video üretilemedi ({failure_reason}).")
         delivery_status = {"video": "not_available", "caption": "not_available", "threads": "not_available", "final_report": "sending"}
         result["failure_reason"] = failure_reason
-        result["stage_results"] = _worker_detail_snapshot(log)
-        result["telegram_delivery_status"] = dict(delivery_status)
-        _worker_lock_live(log)
-        fr_start = time.perf_counter()
-        try:
-            _send_final_report(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)))
-            delivery_status["final_report"] = "delivered"
-        except Exception as exc:
-            delivery_status["final_report"] = "failed"
-            log(f"⚠️ Final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
-        finally:
-            _worker_record_delivery(log, "final_report", fr_start, time.perf_counter())
-        result["telegram_delivery_status"] = dict(delivery_status)
-        del_st, del_det = _delivery_stage_status(delivery_status)
-        _worker_stage(log, "delivery", del_st, del_det)
-        result["stage_results"] = _worker_detail_snapshot(log)
-        _worker_mark_finalized(log)
+        _finalize_report_delivery(
+            loading_id, log, result, delivery_status,
+            lambda: _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)),
+        )
         _write_pipeline_result(
             _pipeline_result_document(
                 orijinal.name, tone_key, result=result, warnings=warnings, errors=errors,
@@ -2319,48 +2241,30 @@ def process(path):
     try:
         limit_mb = _telegram_video_limit_mb()
         orig_mb = dosya_boyutu_mb(final)
-        if orig_mb <= limit_mb:
-            compressed = _telegram_video_boyutunu_dogrula_ve_sikistir(final, log, warnings)
-            if compressed and compressed != final and Path(compressed).exists():
-                final = compressed
-                result["final_video"] = final
-                try:
-                    from core.media import medya_raporu as _medya_raporu
-                    result["output_media"] = _medya_raporu(final, "OUTPUT (SIKIŞTIRILDI)", log)
-                except Exception:
-                    pass
-                new_mb = dosya_boyutu_mb(final)
-                _worker_stage(log, "compression", "done" if new_mb <= limit_mb else "warning",
-                              f"{orig_mb:.1f} MB → {new_mb:.1f} MB",
-                              meta={"outcome": "within_limit" if new_mb <= limit_mb else "over_limit"})
-            else:
-                _worker_stage(log, "compression", "skipped", f"Limit altında ({orig_mb:.1f} MB ≤ {limit_mb:.0f} MB)",
-                              meta={"call_status": "skipped", "outcome": "passthrough"})
-        else:
+        needs_compress = orig_mb > limit_mb
+        if needs_compress:
             _worker_stage(log, "compression", "running", f"{orig_mb:.1f} MB > {limit_mb:.0f} MB",
                           meta={"call_status": "running"})
             compressed = _timed_action(
                 log, "Telegram video sıkıştırma",
                 lambda: _telegram_video_boyutunu_dogrula_ve_sikistir(final, log, warnings),
             )
-            if compressed and compressed != final and Path(compressed).exists():
-                final = compressed
-                result["final_video"] = final
-                try:
-                    from core.media import medya_raporu as _medya_raporu
-                    result["output_media"] = _medya_raporu(final, "OUTPUT (SIKIŞTIRILDI)", log)
-                except Exception:
-                    pass
-                new_mb = dosya_boyutu_mb(final)
-                if new_mb <= limit_mb:
-                    _worker_stage(log, "compression", "done", f"{orig_mb:.1f} MB → {new_mb:.1f} MB",
-                                  meta={"call_status": "completed", "outcome": "within_limit"})
-                else:
-                    _worker_stage(log, "compression", "warning", f"{orig_mb:.1f} MB → {new_mb:.1f} MB (hâlâ > {limit_mb:.0f} MB)",
-                                  meta={"call_status": "completed", "outcome": "over_limit"})
-            else:
-                _worker_stage(log, "compression", "failed", f"Sıkıştırılamadı ({orig_mb:.1f} MB > {limit_mb:.0f} MB)",
-                              meta={"call_status": "failed", "outcome": "no_reduction"})
+        else:
+            compressed = _telegram_video_boyutunu_dogrula_ve_sikistir(final, log, warnings)
+        updated = _adopt_output_video(result, final, compressed, "OUTPUT (SIKIŞTIRILDI)", log)
+        if updated != final:
+            final = updated
+            new_mb = dosya_boyutu_mb(final)
+            ok = new_mb <= limit_mb
+            meta = {"outcome": "within_limit" if ok else "over_limit", **({"call_status": "completed"} if needs_compress else {})}
+            suffix = "" if (ok or not needs_compress) else f" (hâlâ > {limit_mb:.0f} MB)"
+            _worker_stage(log, "compression", "done" if ok else "warning", f"{orig_mb:.1f} MB → {new_mb:.1f} MB{suffix}", meta=meta)
+        elif needs_compress:
+            _worker_stage(log, "compression", "failed", f"Sıkıştırılamadı ({orig_mb:.1f} MB > {limit_mb:.0f} MB)",
+                          meta={"call_status": "failed", "outcome": "no_reduction"})
+        else:
+            _worker_stage(log, "compression", "skipped", f"Limit altında ({orig_mb:.1f} MB ≤ {limit_mb:.0f} MB)",
+                          meta={"call_status": "skipped", "outcome": "passthrough"})
     except Exception as exc:
         _worker_stage(log, "compression", "failed", f"Boyut kontrolü başarısız ({type(exc).__name__})",
                       meta={"call_status": "failed", "outcome": "error", "error_type": type(exc).__name__})
@@ -2382,53 +2286,32 @@ def process(path):
     delivery_status = {"video": "pending", "caption": "pending", "threads": "pending", "final_report": "pending"}
     delivery_errors = []
     _worker_stage(log, "delivery", "running")
-    _deliver_with_timing("video", "Telegram video",
-                         lambda: _timed_action(log, "Telegram final video upload", lambda: _send_video_with_fallback(final, "", log, warnings)),
-                         delivery_status, delivery_errors, log)
-    getter_dv = diagnostic(getattr, log, "get_delivered_video", None)
-    alt_video = diagnostic(getter_dv) if callable(getter_dv) else None
-    if alt_video and alt_video != final and Path(alt_video).exists():
-        final = alt_video
-        result["final_video"] = final
-        try:
-            from core.media import medya_raporu as _medya_raporu
-            result["output_media"] = _medya_raporu(final, "OUTPUT (413 SIKIŞTIRILDI)", log)
-        except Exception:
-            pass
+    _deliver_text_asset("video", "Telegram video",
+                        lambda: _timed_action(log, "Telegram final video upload", lambda: _send_video_with_fallback(final, "", log, warnings)),
+                        delivery_status, delivery_errors, log)
+    final = _adopt_output_video(result, final, _log_call(log, "get_delivered_video"), "OUTPUT (413 SIKIŞTIRILDI)", log)
     if caption_mesaji and not _social_quarantined(result, "caption"):
-        _deliver_with_timing("caption", "Telegram Caption",
-                             lambda: _timed_action(log, "Telegram açıklama mesajı", lambda: _send_telegram_text(caption_mesaji)),
-                             delivery_status, delivery_errors, log)
+        _deliver_text_asset("caption", "Telegram Caption",
+                            lambda: _timed_action(log, "Telegram açıklama mesajı", lambda: _send_telegram_text(caption_mesaji)),
+                            delivery_status, delivery_errors, log)
     else:
         delivery_status["caption"] = "quarantined" if _social_quarantined(result, "caption") else "not_available"
     if threads and not _social_quarantined(result, "threads"):
-        _deliver_with_timing("threads", "Telegram Threads metni",
-                             lambda: _timed_action(log, "Telegram Threads mesajı", lambda: _send_telegram_text(_threads_message(threads))),
-                             delivery_status, delivery_errors, log)
+        _deliver_text_asset("threads", "Telegram Threads metni",
+                            lambda: _timed_action(log, "Telegram Threads mesajı", lambda: _send_telegram_text(_threads_message(threads))),
+                            delivery_status, delivery_errors, log)
     else:
         delivery_status["threads"] = "quarantined" if _social_quarantined(result, "threads") else "not_available"
     errors.extend(delivery_errors)
     del_st, del_det = _delivery_stage_status(delivery_status, exclude=("final_report",))
     _worker_stage(log, "delivery", del_st, del_det)
     _worker_finish_details(log)
-    _worker_lock_live(log)
-    delivery_status["final_report"] = "sending"
-    result["stage_results"] = _worker_detail_snapshot(log)
-    result["telegram_delivery_status"] = dict(delivery_status)
-    fr_start = time.perf_counter()
-    try:
-        _timed_action(log, "Telegram final rapor mesajı", lambda: _send_final_report(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log))))
-        delivery_status["final_report"] = "delivered"
-    except Exception as exc:
-        delivery_status["final_report"] = "failed"
-        log(f"⚠️ Final rapor tamamen gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
-    finally:
-        _worker_record_delivery(log, "final_report", fr_start, time.perf_counter())
-    result["telegram_delivery_status"] = dict(delivery_status)
-    final_del_st, final_del_det = _delivery_stage_status(delivery_status)
-    _worker_stage(log, "delivery", final_del_st, final_del_det)
-    result["stage_results"] = _worker_detail_snapshot(log)
-    _worker_mark_finalized(log)
+    _finalize_report_delivery(
+        loading_id, log, result, delivery_status,
+        lambda: _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log)),
+        timed_label="Telegram final rapor mesajı",
+        error_prefix="Final rapor tamamen gönderilemedi",
+    )
 
     _write_pipeline_result(
         _pipeline_result_document(
@@ -2466,30 +2349,12 @@ def process_text(text):
             "tts_wave": "not_available",
             "final_report": "sending",
         }
-        err_result = {
-            "secilen_ses_ingilizce": "Autonoe",
-            "failure_reason": type(exc).__name__,
-            "stage_results": _worker_detail_snapshot(log),
-            "telegram_delivery_status": dict(delivery_status),
-        }
-        _worker_lock_live(log)
-        fr_start = time.perf_counter()
-        try:
-            _send_final_report(
-                loading_id,
-                _text_final_report(step_status, warnings, errors, err_result, tone_key, delivery_status, timing=_worker_timing(log)),
-            )
-            delivery_status["final_report"] = "delivered"
-        except Exception as rep_exc:
-            delivery_status["final_report"] = "failed"
-            log(f"⚠️ Text-mode hata final raporu gönderilemedi: {type(rep_exc).__name__}: {str(rep_exc)[:180]}")
-        finally:
-            _worker_record_delivery(log, "final_report", fr_start, time.perf_counter())
-        err_result["telegram_delivery_status"] = dict(delivery_status)
-        del_st, del_det = _delivery_stage_status(delivery_status)
-        _worker_stage(log, "delivery", del_st, del_det)
-        err_result["stage_results"] = _worker_detail_snapshot(log)
-        _worker_mark_finalized(log)
+        err_result = {"secilen_ses_ingilizce": "Autonoe", "failure_reason": type(exc).__name__}
+        _finalize_report_delivery(
+            loading_id, log, err_result, delivery_status,
+            lambda: _text_final_report(step_status, warnings, errors, err_result, tone_key, delivery_status, timing=_worker_timing(log)),
+            error_prefix="Text-mode hata final raporu gönderilemedi",
+        )
         _write_pipeline_result(
             _pipeline_result_document(
                 "text", tone_key, result=err_result, warnings=warnings, errors=errors,
@@ -2532,7 +2397,7 @@ def process_text(text):
     _worker_stage(log, "delivery", "running")
     caption_message = _text_caption_message(caption, hashtags)
     if caption_message and not _social_quarantined(result, "caption"):
-        _deliver_with_timing(
+        _deliver_text_asset(
             "caption", "caption + hashtag",
             lambda: _timed_action(log, "Telegram caption + hashtag", lambda: _send_telegram_text(caption_message)),
             delivery_status, delivery_errors, log,
@@ -2543,7 +2408,7 @@ def process_text(text):
     title_message = _format_title_options(result.get("kapak_basliklari") or [])
     if _kapak_dogrulanmadi(result):
         title_message += "\n\n⚠️ Kapak başlığı doğrulanmadı; bunlar yalnızca alternatiflerdir."
-    _deliver_with_timing(
+    _deliver_text_asset(
         "title_options", "kapak başlığı alternatifleri",
         lambda: _timed_action(log, "Telegram kapak başlığı alternatifleri", lambda: _send_telegram_text(title_message)),
         delivery_status, delivery_errors, log,
@@ -2551,7 +2416,7 @@ def process_text(text):
 
     thread_message = _threads_message(threads)
     if thread_message and not _social_quarantined(result, "threads"):
-        _deliver_with_timing(
+        _deliver_text_asset(
             "threads", "Threads metni",
             lambda: _timed_action(log, "Telegram Threads metni", lambda: _send_telegram_text(thread_message)),
             delivery_status, delivery_errors, log,
@@ -2561,7 +2426,7 @@ def process_text(text):
 
     voiceover_message = _text_voiceover_message(result)
     if voiceover_message:
-        _deliver_with_timing(
+        _deliver_text_asset(
             "voiceover", "seslendirme metni",
             lambda: _timed_action(log, "Telegram seslendirme metni", lambda: _send_telegram_text(voiceover_message)),
             delivery_status, delivery_errors, log,
@@ -2571,7 +2436,7 @@ def process_text(text):
 
     tts_path = result.get("ses_dosyasi")
     if result.get("ses_basarili") and tts_path and os.path.isfile(tts_path):
-        _deliver_with_timing(
+        _deliver_text_asset(
             "tts_wave", "TTS WAV dosyası",
             lambda: _timed_action(
                 log,
@@ -2589,29 +2454,14 @@ def process_text(text):
     del_st, del_det = _delivery_stage_status(delivery_status)
     _worker_stage(log, "delivery", del_st, del_det)
     _worker_finish_details(log)
-    _worker_lock_live(log)
     errors.extend(delivery_errors)
-    delivery_status["final_report"] = "sending"
-    result["stage_results"] = _worker_detail_snapshot(log)
-    result["telegram_delivery_status"] = dict(delivery_status)
-    fr_start = time.perf_counter()
-    try:
-        final_report = _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=_worker_timing(log))
-        _timed_action(log, "Telegram text-only final raporu", lambda: _send_final_report(loading_id, final_report))
-        delivery_status["final_report"] = "delivered"
-    except Exception as exc:
-        delivery_status["final_report"] = "failed"
-        detail = f"Final rapor: {type(exc).__name__}: {str(exc)[:180]}"
-        errors.append(detail)
-        delivery_errors.append(detail)
-        log(f"⚠️ Text-mode final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
-    finally:
-        _worker_record_delivery(log, "final_report", fr_start, time.perf_counter())
-    result["telegram_delivery_status"] = dict(delivery_status)
-    final_del_st, final_del_det = _delivery_stage_status(delivery_status)
-    _worker_stage(log, "delivery", final_del_st, final_del_det)
-    result["stage_results"] = _worker_detail_snapshot(log)
-    _worker_mark_finalized(log)
+    _finalize_report_delivery(
+        loading_id, log, result, delivery_status,
+        lambda: _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=_worker_timing(log)),
+        timed_label="Telegram text-only final raporu",
+        error_prefix="Text-mode final rapor gönderilemedi",
+        error_buckets=(errors, delivery_errors),
+    )
 
     run_status = "telegram_delivery_error" if delivery_errors else "success"
     _write_pipeline_result(

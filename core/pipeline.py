@@ -2364,37 +2364,20 @@ def _threads_future_sonucu(future, router, video_state, fact_state, editorial_st
         return _threads_calistir(router, video_state, fact_state, editorial_state, log, ton, kullanici_notu=kullanici_notu)
 
 
-def _emit_caption_stage(log, caption_state, model_caption, from_metadata=False, preserved=False):
-    has_text = bool((caption_state or {}).get("reels_aciklamasi"))
+def _emit_social_stage(log, kind, state, model, from_metadata=False, preserved=False):
+    field, label = ("reels_aciklamasi", "Caption") if kind == "caption" else ("threads_aciklamasi", "Threads metni")
+    has_text = bool((state or {}).get(field))
     if preserved and has_text:
-        _stage(log, "caption", "done", "Önceki model çıktısı korundu",
-               meta={"call_status": "completed", "outcome": "previous_preserved"})
-    elif model_caption == "local-fallback":
-        _stage(log, "caption", "warning", "Yerel fallback",
-               meta={"call_status": "completed", "outcome": "local_fallback"})
+        status, detail, call_status, outcome = "done", "Önceki model çıktısı korundu", "completed", "previous_preserved"
+    elif model == "local-fallback":
+        status, detail, call_status, outcome = "warning", "Yerel fallback", "completed", "local_fallback"
+    elif has_text and from_metadata:
+        status, detail, call_status, outcome = "done", "Metadata'dan alındı", "completed", "metadata"
     elif has_text:
-        detail = "Metadata'dan alındı" if from_metadata else "Caption üretildi"
-        _stage(log, "caption", "done", detail,
-               meta={"call_status": "completed", "outcome": "metadata" if from_metadata else "generated"})
+        status, detail, call_status, outcome = "done", f"{label} üretildi", "completed", "generated"
     else:
-        _stage(log, "caption", "failed", "Caption üretilemedi",
-               meta={"call_status": "failed", "outcome": "empty"})
-
-
-def _emit_threads_stage(log, threads_state, model_threads, preserved=False):
-    has_text = bool((threads_state or {}).get("threads_aciklamasi"))
-    if preserved and has_text:
-        _stage(log, "threads", "done", "Önceki model çıktısı korundu",
-               meta={"call_status": "completed", "outcome": "previous_preserved"})
-    elif model_threads == "local-fallback":
-        _stage(log, "threads", "warning", "Yerel fallback",
-               meta={"call_status": "completed", "outcome": "local_fallback"})
-    elif has_text:
-        _stage(log, "threads", "done", "Threads metni üretildi",
-               meta={"call_status": "completed", "outcome": "generated"})
-    else:
-        _stage(log, "threads", "failed", "Threads metni üretilemedi",
-               meta={"call_status": "failed", "outcome": "empty"})
+        status, detail, call_status, outcome = "failed", f"{label} üretilemedi", "failed", "empty"
+    _stage(log, kind, status, detail, meta={"call_status": call_status, "outcome": outcome})
 
 
 def _emit_qa_stage(log, qa_round, qa_state, qa_pass):
@@ -2501,11 +2484,11 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
     caption_state = _caption_state_normalize(metadata_state, log, preserve_diagnostics=False)
     model_caption = "agentic"
     caption_state, model_caption = _caption_eksikse_tamamla(router, caption_state, model_caption, reels_state, fact_state, editorial_state, video_state, log, ton, kullanici_notu=kullanici_notu)
-    _emit_caption_stage(log, caption_state, model_caption, from_metadata=(model_caption == "agentic"))
+    _emit_social_stage(log, "caption", caption_state, model_caption, from_metadata=(model_caption == "agentic"))
 
     # Threads (paralel koldan)
     threads_state, model_threads = _threads_future_sonucu(threads_future, router, video_state, fact_state, editorial_state, log, ton, kullanici_notu=kullanici_notu)
-    _emit_threads_stage(log, threads_state, model_threads)
+    _emit_social_stage(log, "threads", threads_state, model_threads)
 
     for qa_round in range(MAX_QA_REGEN + SOCIAL_QA_EXTRA_REGEN + 1):
         qa_rounds = qa_round
@@ -2732,7 +2715,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
                     caption_state = _caption_state_normalize(metadata_state, preserve_diagnostics=False)
                     model_caption = "agentic"
                     caption_state, model_caption = _caption_eksikse_tamamla(router, caption_state, model_caption, reels_state, fact_state, editorial_state, video_state, log, ton, kullanici_notu=kullanici_notu)
-                    _emit_caption_stage(log, caption_state, model_caption, from_metadata=(model_caption == "agentic"))
+                    _emit_social_stage(log, "caption", caption_state, model_caption, from_metadata=(model_caption == "agentic"))
             except Exception as exc:
                 if fact_rejected:
                     log(f"❌ Olgusal QA reddi sonrası yenileme başarısız ({type(exc).__name__}); eski aday kullanılmıyor.")
@@ -2783,13 +2766,13 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             except Exception as exc:
                 log(f"⚠️ Caption yenilemesi üretilemedi; önceki caption korunuyor: {type(exc).__name__}: {str(exc)[:160]}")
                 caption_state, model_caption = onceki_caption
-                _emit_caption_stage(log, caption_state, model_caption, preserved=True)
+                _emit_social_stage(log, "caption", caption_state, model_caption, preserved=True)
             if model_caption == "local-fallback" and onceki_caption[1] not in ("local-fallback", "hata"):
                 # Yenileme modeli yanıt vermedi: modelin önceki caption'ı güvenli
                 # şablondan iyidir.
                 log("⚠️ Caption yenilemesi yanıt vermedi; önceki model caption'ı korunuyor.")
                 caption_state, model_caption = onceki_caption
-                _emit_caption_stage(log, caption_state, model_caption, preserved=True)
+                _emit_social_stage(log, "caption", caption_state, model_caption, preserved=True)
             caption_state = _caption_state_normalize(caption_state, log)
 
         if downstream_threads:
@@ -2799,11 +2782,11 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             except Exception as exc:
                 log(f"⚠️ Threads yenilemesi üretilemedi; önceki Threads metni korunuyor: {type(exc).__name__}: {str(exc)[:160]}")
                 threads_state, model_threads = onceki_threads
-                _emit_threads_stage(log, threads_state, model_threads, preserved=True)
+                _emit_social_stage(log, "threads", threads_state, model_threads, preserved=True)
             if model_threads == "local-fallback" and onceki_threads[1] not in ("local-fallback", "hata"):
                 log("⚠️ Threads yenilemesi yanıt vermedi; önceki model Threads metni korunuyor.")
                 threads_state, model_threads = onceki_threads
-                _emit_threads_stage(log, threads_state, model_threads, preserved=True)
+                _emit_social_stage(log, "threads", threads_state, model_threads, preserved=True)
             threads_state = _threads_state_normalize(threads_state)
 
         son_sosyal_yenileme = set()

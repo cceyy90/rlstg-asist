@@ -57,6 +57,26 @@ def _solo_script(tag):
     }
 
 
+def _make_writer(duo_prefix="C", solo_prefix="S", secret="", duo_model="w", solo_model="w"):
+    counter = [0]
+
+    def writer(*args, **kwargs):
+        counter[0] += 1
+        if kwargs["mod"] == "DUO":
+            return _duo_script(f"{duo_prefix}{counter[0]}", secret=secret), duo_model
+        return _solo_script(f"{solo_prefix}{counter[0]}"), solo_model
+
+    return writer
+
+
+def _approved_router(**kwargs):
+    return _DualFormatRouter(
+        duo_outcomes=kwargs.pop("duo_outcomes", {1: "approved", 2: "approved", 3: "approved"}),
+        solo_outcomes=kwargs.pop("solo_outcomes", {1: "approved"}),
+        **kwargs,
+    )
+
+
 class _DualFormatRouter:
     """Fake SmartRouter driving real select_candidates / _critic / _selector / _recover."""
 
@@ -292,14 +312,7 @@ def test_real_dual_format_video_success_populated_duo_diagnostics_and_all_9_step
     """Real dual_format_selection=True flow populates DUO diagnostics, never freezes at step 4,
     marks all 9 steps completed, never shows 'Final rapor: Bekliyor', and leaks no script/WAV path."""
     secret_phrase = "GIZLI_SENARYO_METNI_999"
-    counter = [0]
-
-    def writer(*args, **kwargs):
-        counter[0] += 1
-        mode = kwargs["mod"]
-        if mode == "DUO":
-            return _duo_script(f"D{counter[0]}", secret=secret_phrase), "writer-duo"
-        return _solo_script(f"S{counter[0]}"), "writer-solo"
+    writer = _make_writer("D", secret=secret_phrase, duo_model="writer-duo", solo_model="writer-solo")
 
     router = _DualFormatRouter(
         duo_outcomes={1: "approved", 2: "rejected", 3: "approved"},
@@ -375,14 +388,7 @@ def test_real_dual_format_video_success_populated_duo_diagnostics_and_all_9_step
 def test_real_dual_format_two_rounds_no_safe_candidate_and_6_duo_lines(monkeypatch, tmp_path):
     """When all 12 candidates fail across 2 rounds, all 6 DUO candidates are preserved
     without truncation, triage vs final recovery are separated, and QA is explicitly skipped."""
-    counter = [0]
-
-    def writer(*args, **kwargs):
-        counter[0] += 1
-        mode = kwargs["mod"]
-        if mode == "DUO":
-            return _duo_script(f"R{counter[0]}"), "writer-duo"
-        return _solo_script(f"S{counter[0]}"), "writer-solo"
+    writer = _make_writer("R", duo_model="writer-duo", solo_model="writer-solo")
 
     router = _DualFormatRouter(
         duo_outcomes={i: "rejected" for i in range(1, 7)},
@@ -445,11 +451,7 @@ def test_empty_duo_selection_does_not_emit_duo_quality_diagnostics():
 def test_render_fallback_marks_step_9_warning_and_deterministic_selector_marks_step_4_warning(monkeypatch, tmp_path):
     """When primary render fails and subtitle-less fallback succeeds, step 9 is warning (not red).
     When selector falls back deterministically, step 4 is warning (not green)."""
-    counter = [0]
-
-    def writer(*args, **kwargs):
-        counter[0] += 1
-        return (_duo_script(f"D{counter[0]}") if kwargs["mod"] == "DUO" else _solo_script(f"S{counter[0]}")), "w"
+    writer = _make_writer("D")
 
     # Approve all 3 DUO and 1 SOLO in round 1 so 2nd round isn't triggered and selector runs with deterministic fallback.
     router = _DualFormatRouter(
@@ -728,9 +730,9 @@ def test_qa_stage_reflects_post_override_tts_missing_and_unverified(monkeypatch)
     assert m["fallback"]["status"] == "succeeded"
 
     # Caption/Threads preserved previous model output restores 'done' (not stale 'warning')
-    pipeline._emit_caption_stage(log, {"reels_aciklamasi": "Eski caption"}, "local-fallback", preserved=True)
+    pipeline._emit_social_stage(log, "caption", {"reels_aciklamasi": "Eski caption"}, "local-fallback", preserved=True)
     assert log.detail_snapshot()["caption"]["status"] == "done"
-    pipeline._emit_threads_stage(log, {"threads_aciklamasi": "Eski threads"}, "local-fallback", preserved=True)
+    pipeline._emit_social_stage(log, "threads", {"threads_aciklamasi": "Eski threads"}, "local-fallback", preserved=True)
     assert log.detail_snapshot()["threads"]["status"] == "done"
 
     # Recovery deterministic_diagnostic -> 'unverified' with readable/eligible counts
@@ -764,18 +766,11 @@ def test_qa_final_icon_never_green_on_fail_and_compression_statuses(monkeypatch,
     assert worker._qa_final_icon({"qa_pass": True, "qa_result": {"overall": "PASS"}}) == "✅"
 
     # Compression over-limit -> warning; failed -> failed
-    counter = [0]
-
-    def writer(*a, **kw):
-        counter[0] += 1
-        return (_duo_script(f"C{counter[0]}") if kw["mod"] == "DUO" else _solo_script(f"S{counter[0]}")), "w"
-
-    router = _DualFormatRouter(duo_outcomes={1: "approved", 2: "approved", 3: "approved"}, solo_outcomes={1: "approved"})
-    run_warn = _run_real_dual_format_video(monkeypatch, tmp_path, router=router, writer_fn=writer, final_size_mb=60.0, compressed_size_mb=48.0)
+    writer = _make_writer("C")
+    run_warn = _run_real_dual_format_video(monkeypatch, tmp_path, router=_approved_router(), writer_fn=writer, final_size_mb=60.0, compressed_size_mb=48.0)
     assert run_warn["doc"]["stage_results"]["compression"]["status"] == "warning"
 
-    router2 = _DualFormatRouter(duo_outcomes={1: "approved", 2: "approved", 3: "approved"}, solo_outcomes={1: "approved"})
-    run_fail = _run_real_dual_format_video(monkeypatch, tmp_path, router=router2, writer_fn=writer, final_size_mb=60.0, compressed_size_mb=None)
+    run_fail = _run_real_dual_format_video(monkeypatch, tmp_path, router=_approved_router(), writer_fn=writer, final_size_mb=60.0, compressed_size_mb=None)
     assert run_fail["doc"]["stage_results"]["compression"]["status"] == "failed"
 
 
@@ -829,22 +824,15 @@ def test_early_exit_duration_unavailable_and_pre_pipeline_exception(monkeypatch,
 
 
 def test_partial_delivery_and_final_report_failure_contracts(monkeypatch, tmp_path):
-    counter = [0]
-
-    def writer(*a, **kw):
-        counter[0] += 1
-        return (_duo_script(f"P{counter[0]}") if kw["mod"] == "DUO" else _solo_script(f"S{counter[0]}")), "w"
-
-    router = _DualFormatRouter(duo_outcomes={1: "approved", 2: "approved", 3: "approved"}, solo_outcomes={1: "approved"})
-    run = _run_real_dual_format_video(monkeypatch, tmp_path, router=router, writer_fn=writer, threads_fails=True)
+    writer = _make_writer("P")
+    run = _run_real_dual_format_video(monkeypatch, tmp_path, router=_approved_router(), writer_fn=writer, threads_fails=True)
     assert run["doc"]["run_status"] == "telegram_delivery_error"
     assert run["doc"]["stage_results"]["delivery"]["status"] == "warning"
     assert run["doc"]["telegram_delivery_status"]["threads"] == "failed"
     assert run["doc"]["telegram_delivery_status"]["final_report"] == "delivered"
 
     # Final report failure recorded as failed while preserving video run_status == 'success'
-    router2 = _DualFormatRouter(duo_outcomes={1: "approved", 2: "approved", 3: "approved"}, solo_outcomes={1: "approved"})
-    run2 = _run_real_dual_format_video(monkeypatch, tmp_path, router=router2, writer_fn=writer, report_fails=True)
+    run2 = _run_real_dual_format_video(monkeypatch, tmp_path, router=_approved_router(), writer_fn=writer, report_fails=True)
     assert run2["doc"]["run_status"] == "success"
     assert run2["doc"]["telegram_delivery_status"]["final_report"] == "failed"
     assert run2["doc"]["stage_results"]["delivery"]["status"] == "warning"
@@ -947,14 +935,7 @@ def test_text_pre_pipeline_exception_and_failed_render_and_metric_lines(monkeypa
     pipeline._ilerleme(lambda n, total, msg: seen_totals.append(total), 1, "Metin", total=8)
     assert seen_totals == [8]
 
-    counter = [0]
-
-    def writer(*a, **kw):
-        counter[0] += 1
-        return (_duo_script(f"F{counter[0]}") if kw["mod"] == "DUO" else _solo_script(f"S{counter[0]}")), "w"
-
-    router = _DualFormatRouter(duo_outcomes={1: "approved", 2: "approved", 3: "approved"}, solo_outcomes={1: "approved"})
-    run_rf = _run_real_dual_format_video(monkeypatch, tmp_path, router=router, writer_fn=writer, render_ok=False, render_fallback_ok=False)
+    run_rf = _run_real_dual_format_video(monkeypatch, tmp_path, router=_approved_router(), writer_fn=_make_writer("F"), render_ok=False, render_fallback_ok=False)
     assert isinstance(run_rf["exc"], RuntimeError)
     assert run_rf["doc"]["failure_reason"] == "render_failed"
     assert run_rf["doc"]["stage_results"]["render"]["status"] == "failed"
@@ -1283,12 +1264,7 @@ def test_critic_summary_status_partial_unverified_and_no_approval_distinction(mo
     def _run_case(behavior_fn):
         _, _, _, _, _, log, _ = worker._setup_env(worker.PIPELINE_STEPS, 50)
         attempts_by_id = {}
-        counter = [0]
-
-        def writer(*a, **kw):
-            counter[0] += 1
-            mode = kw["mod"]
-            return (_duo_script(f"C{counter[0]}") if mode == "DUO" else _solo_script(f"C{counter[0]}")), "w"
+        writer = _make_writer("C", "C")
 
         def critic_call(router, cand, video, fact, hook, clog):
             cid = cand["id"]

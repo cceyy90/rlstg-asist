@@ -145,6 +145,19 @@ def _selection_duo_candidate_diagnostics(selection):
     return diagnostics
 
 
+def _selection_duo_bundle(selection_summary, secim, tts_attempts):
+    diag = _selection_duo_candidate_diagnostics(selection_summary)
+    secim_metrics = secim.get("metrics") if isinstance(secim.get("metrics"), dict) else {}
+    duo_wc = (secim_metrics.get("writer_calls") or {}).get("DUO")
+    wc = int(duo_wc) if isinstance(duo_wc, int) and duo_wc > 0 else (len(diag) if diag else None)
+    return diag, {
+        "writer_calls": wc,
+        "candidate_budget": 6 if diag else None,
+        "candidate_count": len(diag) if diag else None,
+        "tts_attempts": tts_attempts,
+    }
+
+
 def _metni_kilide_cek(metin, fact_state):
     kilit = (fact_state or {}).get("vergi_kilidi") if isinstance(fact_state, dict) else None
     if not isinstance(kilit, dict):
@@ -238,9 +251,9 @@ def _safe_result_summary(value):
     return detail + (f" | model={model}" if model else "")
 
 
-def _run_timed(log, label, callback, stage_key=None):
+def _run_timed(log, label, callback):
     """Actions loguna başlangıç/bitiş/hata süresi yazan ortak ölçüm katmanı."""
-    observed = stage_key or (
+    observed = (
         "writer" if "Script Writer Ajan" in label else
         "critic" if "Critic Ajan" in label else None
     )
@@ -1960,9 +1973,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             fallback_mode = (kazanan or {}).get("mode") or "SOLO_FEMALE"
             summary = {k: v for k, v in secim.items() if k != "selected"}
             summary["winner_id"] = (kazanan or {}).get("id")
-            duo_diag = _selection_duo_candidate_diagnostics(summary)
-            secim_metrics = secim.get("metrics") if isinstance(secim.get("metrics"), dict) else {}
-            duo_wc = (secim_metrics.get("writer_calls") or {}).get("DUO")
+            duo_diag, duo_metrics = _selection_duo_bundle(summary, secim, len(tts_history))
             failed_script = {
                 "status": "quality_failed", "contract": {"mode": fallback_mode},
                 "segments": fallback_script.get("segments") or [], "selection": summary,
@@ -1971,12 +1982,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             }
             if duo_diag:
                 failed_script["candidate_diagnostics"] = duo_diag
-                failed_script["production_metrics"] = {
-                    "writer_calls": int(duo_wc) if isinstance(duo_wc, int) and duo_wc > 0 else len(duo_diag),
-                    "candidate_budget": 6,
-                    "candidate_count": len(duo_diag),
-                    "tts_attempts": len(tts_history),
-                }
+                failed_script["production_metrics"] = duo_metrics
             return ({"seslendirme_metni": fallback_text}, "agentic",
                     {"mode": fallback_mode},
                     failed_script,
@@ -2632,27 +2638,18 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             selection_summary = {k: v for k, v in secim.items() if k != "selected"}
             selection_summary["winner_id"] = secim["selected"]["id"]
         if secim is not None and mod == "DUO":
-            resolved_duo_diagnostics = _selection_duo_candidate_diagnostics(selection_summary)
-            secim_metrics = secim.get("metrics") if isinstance(secim.get("metrics"), dict) else {}
-            duo_wc = (secim_metrics.get("writer_calls") or {}).get("DUO")
-            if resolved_duo_diagnostics:
-                resolved_writer_calls = int(duo_wc) if isinstance(duo_wc, int) and duo_wc > 0 else len(resolved_duo_diagnostics)
-                resolved_budget = 6
-                resolved_count = len(resolved_duo_diagnostics)
-            else:
-                resolved_writer_calls = int(duo_wc) if isinstance(duo_wc, int) and duo_wc > 0 else None
-                resolved_budget = None
-                resolved_count = None
+            resolved_duo_diagnostics, resolved_metrics = _selection_duo_bundle(selection_summary, secim, tts_deneme_sayisi)
         elif mod == "DUO":
             resolved_duo_diagnostics = duo_candidate_diagnostics
-            resolved_writer_calls = duo_writer_cagri_sayisi
-            resolved_budget = DUO_MAKS_ADAY
-            resolved_count = len(duo_candidate_diagnostics)
+            resolved_metrics = {
+                "writer_calls": duo_writer_cagri_sayisi,
+                "candidate_budget": DUO_MAKS_ADAY,
+                "candidate_count": len(duo_candidate_diagnostics),
+                "tts_attempts": tts_deneme_sayisi,
+            }
         else:
             resolved_duo_diagnostics = []
-            resolved_writer_calls = None
-            resolved_budget = None
-            resolved_count = None
+            resolved_metrics = {"writer_calls": None, "candidate_budget": None, "candidate_count": None, "tts_attempts": tts_deneme_sayisi}
 
         duo_script = {
             "status": "ready" if tts_segments else "fallback",
@@ -2665,12 +2662,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             "tts_measurements": list(tts_history), "tts_selected_index": None,
             # BULGU D teşhisi: Writer çağrısı, gerçek aday sayısı ve TTS denemesi
             # AYRI raporlanır. TTS yeniden denemesi yeni aday değildir.
-            "production_metrics": {
-                "writer_calls": resolved_writer_calls,
-                "candidate_budget": resolved_budget,
-                "candidate_count": resolved_count,
-                "tts_attempts": tts_deneme_sayisi,
-            },
+            "production_metrics": resolved_metrics,
             "model": "agentic"
         }
         if selection_summary is not None:
