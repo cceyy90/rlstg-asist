@@ -136,7 +136,7 @@ _STAGE_SPECS = (
 _SAFE_META_KEYS = frozenset({
     "candidate_id", "round", "mode", "trigger", "source", "candidate_count",
     "readable_count", "eligible_count", "retries", "error_type", "reason",
-    "qa_round", "fallback_kind",
+    "qa_round", "fallback_kind", "call_seconds", "validation_seconds",
 })
 _ERROR_WORD_RE = re.compile(
     r"\b(?:error|errors|hata|hatası|hatasi|hatalar|hataları|hatalari|hatalı|hatali)\b",
@@ -233,6 +233,8 @@ def _sanitize_stage_results(stages):
             entry["call_status"] = str(data["call_status"])
         if data.get("outcome"):
             entry["outcome"] = str(data["outcome"])
+        if isinstance(data.get("validation_seconds"), (int, float)) and not isinstance(data.get("validation_seconds"), bool):
+            entry["validation_seconds"] = round(float(data["validation_seconds"]), 6)
         if isinstance(data.get("attempts"), list) and data["attempts"]:
             safe_attempts = []
             for att in data["attempts"][:64]:
@@ -1527,6 +1529,7 @@ def _setup_env(steps, loading_id):
     timing_utc = {"started_at": _utc_iso(), "production_ended_at": None, "finalized_at": None}
     active_stage = {"index": None, "started": None}
     stage_durations = {}
+    stage_intervals = {}
     production_end = {"value": None}
     finalized_at = {"value": None}
     live_locked = {"value": False}
@@ -1550,6 +1553,7 @@ def _setup_env(steps, loading_id):
             "open_started": None,
             "intervals": [],
             "attempts": [],
+            "validation_seconds": None,
         }
         for key, label, parent, optional, parallel, _modes in active_specs
     }
@@ -1644,6 +1648,10 @@ def _setup_env(steps, loading_id):
                 rec["call_status"] = str(safe_meta["call_status"])
             if safe_meta.get("outcome"):
                 rec["outcome"] = str(safe_meta["outcome"])
+            if safe_meta.get("outcome") == "summary":
+                val_sec = safe_meta.get("validation_seconds")
+                if isinstance(val_sec, (int, float)) and not isinstance(val_sec, bool):
+                    rec["validation_seconds"] = round(float(val_sec), 6)
             if status == "running":
                 rec["active_count"] += 1
                 if rec["open_started"] is None:
@@ -1766,6 +1774,8 @@ def _setup_env(steps, loading_id):
                     entry["call_status"] = rec["call_status"]
                 if rec["outcome"]:
                     entry["outcome"] = rec["outcome"]
+                if rec["validation_seconds"] is not None:
+                    entry["validation_seconds"] = rec["validation_seconds"]
                 if rec["attempts"]:
                     entry["attempts"] = [dict(a) for a in rec["attempts"]]
                 snap[key] = entry
@@ -1777,8 +1787,11 @@ def _setup_env(steps, loading_id):
             started = active_stage["started"]
             if idx is None or started is None:
                 return
-            elapsed = (end if end is not None else time.perf_counter()) - started
+            stop = end if end is not None else time.perf_counter()
+            elapsed = stop - started
             stage_durations[idx] = stage_durations.get(idx, 0.0) + elapsed
+            if stop >= started:
+                stage_intervals.setdefault(idx, []).append((float(started), float(stop)))
             active_stage["index"] = None
             active_stage["started"] = None
         log(f"📊 STAGE END   | {idx+1}/{len(steps)} {steps[idx]} | {elapsed:.2f}s ({elapsed/60:.2f} dk)")
@@ -1888,6 +1901,9 @@ def _setup_env(steps, loading_id):
                     "wall_scope": "worker setup to result document; may include Telegram delivery",
                 }
             _sync_step_status_locked()
+            loop_intervals = list(stage_intervals.get(3, ()))
+            if active_stage["index"] == 3 and active_stage["started"] is not None and now >= active_stage["started"]:
+                loop_intervals.append((active_stage["started"], now))
             stage_list = []
             for idx, name in enumerate(steps):
                 intervals = []
@@ -1898,6 +1914,8 @@ def _setup_env(steps, loading_id):
                     intervals.extend(rec["intervals"])
                     if rec["open_started"] is not None:
                         intervals.append((rec["open_started"], now))
+                if idx == 3:
+                    intervals.extend(loop_intervals)
                 if intervals:
                     secs = round(_merged_intervals_seconds(intervals), 6)
                 elif idx in (0, 1, 2):
@@ -1942,7 +1960,8 @@ def _setup_env(steps, loading_id):
                 "production_scope": "worker setup to pipeline return; excludes Telegram compression and delivery (includes analysis_copy)",
                 "wall_scope": "worker setup to finalized result; disjoint phases are production, compression, compression_413, delivery",
                 "double_counting_note": (
-                    "Composite steps merge overlapping child intervals. Steps 4-8 overlap in wall time "
+                    "Composite steps merge overlapping child intervals. Step 4 merges the full Agentic loop span "
+                    "(progress 4 to 5) with its child stages without double-counting. Steps 4-8 overlap in wall time "
                     "(Caption/Threads run in parallel with Agentic/QA/TTS), so summing per-step seconds "
                     "can exceed production_seconds. HTTP 413 retry compression is excluded from video delivery."
                 ),

@@ -360,6 +360,10 @@ def test_real_dual_format_video_success_populated_duo_diagnostics_and_all_9_step
     # Item 5 & 8: All 9 stages in timing, compression skipped -> None, disjoint phases
     timing = doc["production_metrics"]["timing"]
     assert len(timing["stages"]) == 9
+    step4 = next(s for s in timing["stages"] if s["index"] == 4)
+    assert step4["seconds"] == pytest.approx(timing["agentic_loop_wall_seconds"])
+    assert step4["seconds"] > 0
+    assert doc["stage_results"]["writer"]["runs"] == 6
     assert timing["compression_seconds"] is None
     assert doc["stage_results"]["compression"]["status"] == "skipped"
     assert doc["stage_results"]["threads"]["status"] == "done"
@@ -962,3 +966,384 @@ def test_text_pre_pipeline_exception_and_failed_render_and_metric_lines(monkeypa
     ))
     assert "Üretim: 5.00s | duvar: 12.00s" in lines
     assert "Ayrı fazlar:" in lines and "sıkıştırma: 3.00s" in lines and "teslimat: 4.00s" in lines
+
+
+# --- PR #29 review regressions --------------------------------------------
+
+def test_writer_stage_records_running_and_separates_call_from_validation_timing(monkeypatch):
+    """Real agentic._script_writer_calistir records writer running before each call,
+    measures model call duration separately from schema/word/rhythm validation,
+    does not duplicate inner _run_timed writer events, and preserves retry policy."""
+    clock = [100.0]
+
+    def tick(dt):
+        clock[0] += dt
+
+    monkeypatch.setattr(worker, "_LoadingEditor", _SyncEditor)
+    monkeypatch.setattr(worker.time, "perf_counter", lambda: clock[0])
+    _, _, _, _, _, log, _ = worker._setup_env(worker.PIPELINE_STEPS, 41)
+
+    events = []
+    orig_stage = log.stage
+
+    def spy_stage(name, status, detail="", meta=None):
+        events.append((clock[0], name, status, detail, dict(meta or {})))
+        return orig_stage(name, status, detail, meta=meta)
+
+    spy_stage.accepts_meta = True
+    log.stage = spy_stage
+
+    writer_calls = []
+
+    class _WriterAndCriticRouter:
+        def metin_uret(self, content, prompt, schema, call_log, **kwargs):
+            if schema is agentic.SCRIPT_WRITER_SCHEMA:
+                idx = len(writer_calls) + 1
+                writer_calls.append(idx)
+                assert log.detail_snapshot()["writer"]["status"] == "running"
+                if idx == 1:
+                    # Two router attempts for same request -> api_retries == 1
+                    call_log("API #1 deneme START")
+                    call_log("API #1 deneme START")
+                    tick(3.0)
+                    return _duo_script("W1"), "writer-duo"
+                if idx == 2:
+                    tick(2.0)
+                    raise RuntimeError("503 UNAVAILABLE")
+                if idx == 3:
+                    tick(1.0)
+                    return _duo_script("W3"), "writer-duo"
+                if idx == 4:
+                    tick(1.5)
+                    return _solo_script("W4"), "writer-solo"
+                if idx == 5:
+                    tick(0.5)
+                    return {"bad": "schema"}, "writer-solo"
+                tick(0.8)
+                return _solo_script("W6"), "writer-solo"
+            if schema in (cs.DUO_CANDIDATE_CRITIC_SCHEMA, cs.SOLO_CANDIDATE_CRITIC_SCHEMA):
+                names = cs.DUO_DIMENSIONS if schema is cs.DUO_CANDIDATE_CRITIC_SCHEMA else cs.SOLO_DIMENSIONS
+                return {
+                    "score": 8,
+                    "dimensions": {n: {"score": 8, "reason": "İyi."} for n in names},
+                    "approved": True,
+                    "safety": "SAFE",
+                    "safety_reason": "Uyumlu.",
+                    "feedback": "Tamam.",
+                }, "critic-m"
+            if schema is cs.SELECTOR_SCHEMA:
+                ids = list(dict.fromkeys(re.findall(r"'id':\s*'((?:DUO|SOLO)-\d-\d)'", content)))
+                return {
+                    "winner_id": ids[0],
+                    "reason": "En iyi aday.",
+                    "weakness": "Kısa.",
+                    "other_candidates": [{"id": i, "reason": "Geride."} for i in ids if i != ids[0]],
+                }, "selector-m"
+            raise AssertionError(f"Unexpected schema: {schema}")
+
+    orig_validate = cs.validate_structured_output
+    val_writer_calls = [0]
+
+    def timed_validate(data, schema, label):
+        if schema is agentic.SCRIPT_WRITER_SCHEMA:
+            assert log.detail_snapshot()["writer"]["status"] == "done"
+            val_writer_calls[0] += 1
+            if val_writer_calls[0] == 1:
+                tick(0.5)
+            elif val_writer_calls[0] == 4:
+                tick(0.25)
+                raise StructuredOutputValidationError("missing segments")
+        return orig_validate(data, schema, label)
+
+    word_calls = [0]
+
+    def timed_words(text):
+        word_calls[0] += 1
+        if word_calls[0] == 1:
+            tick(0.3)
+            return 12
+        if word_calls[0] == 3:
+            tick(0.2)
+            return 12
+        if word_calls[0] == 4:
+            tick(0.15)
+            return 500  # outside tolerance
+        return 12
+
+    rhythm_calls = [0]
+
+    def timed_rhythm(script):
+        rhythm_calls[0] += 1
+        if rhythm_calls[0] == 1:
+            tick(0.7)
+            return {"passed": True, "reason": "ok", "turn_count": 2, "single_sentence_ratio": 0.0, "alternation_ratio": 1.0}
+        tick(0.4)
+        return {"passed": False, "reason": "ping_pong", "turn_count": 4, "single_sentence_ratio": 1.0, "alternation_ratio": 1.0}
+
+    monkeypatch.setattr(cs, "validate_structured_output", timed_validate)
+    monkeypatch.setattr(agentic, "_reels_kelime_ayarlarini_hazirla", lambda *a, **kw: (12, 8, 16, 2.5, 5))
+    monkeypatch.setattr(agentic, "_kelime_sayisi", timed_words)
+    monkeypatch.setattr(agentic, "_duo_ritim_kontrolu", timed_rhythm)
+
+    sel = cs.select_candidates(_WriterAndCriticRouter(), {}, {}, {}, {}, {}, 20, "SOLO_FEMALE", log)
+    assert sel["status"] == "approved"
+    assert sel["metrics"]["writer_calls"] == {"DUO": 3, "SOLO": 3}
+    assert sel["metrics"]["api_retries"] == 1
+    assert sel["metrics"]["writer_call_seconds"] == pytest.approx(8.8)
+    assert sel["metrics"]["writer_validation_seconds"] == pytest.approx(2.5)
+
+    by_id = {c["id"]: c for c in sel["candidates"]}
+    assert by_id["DUO-1-1"]["writer_call_seconds"] == pytest.approx(3.0)
+    assert by_id["DUO-1-1"]["writer_validation_seconds"] == pytest.approx(1.5)
+    assert by_id["DUO-1-2"]["writer_call_seconds"] == pytest.approx(2.0)
+    assert by_id["DUO-1-2"]["writer_validation_seconds"] is None
+    assert by_id["DUO-1-3"]["writer_call_seconds"] == pytest.approx(1.0)
+    assert by_id["DUO-1-3"]["writer_validation_seconds"] == pytest.approx(0.4)
+    assert by_id["SOLO-1-1"]["writer_call_seconds"] == pytest.approx(1.5)
+    assert by_id["SOLO-1-1"]["writer_validation_seconds"] == pytest.approx(0.2)
+    assert by_id["SOLO-1-2"]["writer_call_seconds"] == pytest.approx(0.5)
+    assert by_id["SOLO-1-2"]["writer_validation_seconds"] == pytest.approx(0.25)
+    assert by_id["SOLO-1-3"]["writer_call_seconds"] == pytest.approx(0.8)
+    assert by_id["SOLO-1-3"]["writer_validation_seconds"] == pytest.approx(0.15)
+
+    snap = log.detail_snapshot()
+    w = snap["writer"]
+    assert w["runs"] == 6  # NOT 12 (inner _run_timed writer stage suppressed)
+    assert w["seconds"] == pytest.approx(8.8)
+    assert w["validation_seconds"] == pytest.approx(2.5)
+    assert w["status"] == "warning"  # 1 api_error out of 6
+    assert len(w["attempts"]) == 6
+    assert [a["candidate_id"] for a in w["attempts"]] == [
+        "DUO-1-1", "DUO-1-2", "DUO-1-3", "SOLO-1-1", "SOLO-1-2", "SOLO-1-3",
+    ]
+    assert all(a["status"] != "running" for a in w["attempts"])
+    assert w["attempts"][0]["seconds"] == pytest.approx(3.0)
+    assert w["attempts"][0]["call_seconds"] == pytest.approx(3.0)
+    assert w["attempts"][0]["validation_seconds"] == pytest.approx(1.5)
+    assert w["attempts"][0]["outcome"] == "validated"
+    assert w["attempts"][1]["status"] == "failed"
+    assert w["attempts"][1]["call_status"] == "failed"
+    assert w["attempts"][1]["outcome"] == "api_error"
+    assert w["attempts"][1]["seconds"] == pytest.approx(2.0)
+    assert "validation_seconds" not in w["attempts"][1]
+    assert w["attempts"][2]["status"] == "warning"
+    assert w["attempts"][2]["reason"] == "rhythm_gate_failed"
+    assert w["attempts"][2]["seconds"] == pytest.approx(1.0)
+    assert w["attempts"][2]["validation_seconds"] == pytest.approx(0.4)
+    assert w["attempts"][4]["outcome"] == "schema_error"
+    assert w["attempts"][4]["seconds"] == pytest.approx(0.5)
+    assert w["attempts"][4]["validation_seconds"] == pytest.approx(0.25)
+    assert w["attempts"][5]["reason"] == "word_count_outside_tolerance"
+    assert w["attempts"][5]["seconds"] == pytest.approx(0.8)
+    assert w["attempts"][5]["validation_seconds"] == pytest.approx(0.15)
+
+    # No duplicate candidate-less running event leaked from _run_timed
+    running_writer_events = [e for e in events if e[1] == "writer" and e[2] == "running"]
+    assert len(running_writer_events) == 6
+    assert all(e[4].get("candidate_id") for e in running_writer_events)
+
+    # Strict ordering for DUO-1-1: running -> done (call end, no outcome) -> done (validated)
+    duo1_events = [e for e in events if e[1] == "writer" and e[4].get("candidate_id") == "DUO-1-1"]
+    assert [(e[0], e[2], e[4].get("outcome")) for e in duo1_events] == [
+        (100.0, "running", None),
+        (103.0, "done", None),
+        (104.5, "done", "validated"),
+    ]
+
+    # _sanitize_stage_results keeps validation_seconds and per-attempt split
+    sanitized = worker._sanitize_stage_results(snap)["writer"]
+    assert sanitized["seconds"] == pytest.approx(8.8)
+    assert sanitized["validation_seconds"] == pytest.approx(2.5)
+    assert sanitized["attempts"][0]["call_seconds"] == pytest.approx(3.0)
+    assert sanitized["attempts"][0]["validation_seconds"] == pytest.approx(1.5)
+
+    # Plain log callable without .stage works through _wrap_without_stage
+    plain_wrapped = cs._wrap_without_stage(lambda m: None, "writer")
+    assert getattr(plain_wrapped, "stage", None) is None
+
+
+def test_step4_timing_includes_full_agentic_loop_without_double_counting(monkeypatch):
+    """Step 4 duration merges the full Agentic loop span (progress 4 -> 5) with child
+    stage intervals without double-counting, while preserving separate child durations."""
+    monkeypatch.setattr(worker, "_LoadingEditor", _SyncEditor)
+
+    # A. Nested children + uninstrumented loop work (Detective/Hook) + parallel steps 5-8
+    clock = [0.0]
+    monkeypatch.setattr(worker.time, "perf_counter", lambda: clock[0])
+    _, _, _, _, _, log, progress = worker._setup_env(worker.PIPELINE_STEPS, 42)
+    clock[0] = 10.0
+    progress(4, 9, "agentic")
+    clock[0] = 11.0
+    log.stage("threads", "running")  # parallel step 6
+    clock[0] = 15.0
+    log.stage("candidates", "running")  # after 5s uninstrumented Detective/Hook
+    clock[0] = 16.0
+    log.stage("writer", "running")
+    clock[0] = 19.0
+    log.stage("writer", "done")
+    log.stage("critic", "running")
+    clock[0] = 21.0
+    log.stage("threads", "done")
+    clock[0] = 22.0
+    log.stage("critic", "done")
+    log.stage("selector", "running")
+    clock[0] = 25.0
+    log.stage("selector", "done")
+    log.stage("candidates", "done")
+    log.stage("tts", "running")
+    log.stage("caption", "running")  # parallel step 5
+    clock[0] = 28.0
+    log.stage("caption", "done")
+    clock[0] = 31.0
+    log.stage("tts", "done")
+    log.stage("qa", "running")
+    clock[0] = 34.0
+    log.stage("qa", "done")
+    clock[0] = 35.0
+    progress(5, 9, "caption")
+    log.mark_production_end()
+
+    timing = log.timing_snapshot()
+    by_idx = {s["index"]: s for s in timing["stages"]}
+    assert by_idx[4]["seconds"] == pytest.approx(25.0)  # full 10..35, NOT 10.0 or 35.0
+    assert timing["agentic_loop_wall_seconds"] == pytest.approx(25.0)
+    assert by_idx[5]["seconds"] == pytest.approx(3.0)
+    assert by_idx[6]["seconds"] == pytest.approx(10.0)
+    assert by_idx[7]["seconds"] == pytest.approx(3.0)
+    assert by_idx[8]["seconds"] == pytest.approx(6.0)
+    assert timing["production_seconds"] == pytest.approx(35.0)
+    details = log.detail_snapshot()
+    assert details["candidates"]["seconds"] == pytest.approx(10.0)
+    assert details["writer"]["seconds"] == pytest.approx(3.0)
+    assert details["critic"]["seconds"] == pytest.approx(3.0)
+    assert details["selector"]["seconds"] == pytest.approx(3.0)
+
+    # B. Partially overlapping child extending past progress(5) -> overlap counted once
+    clock[0] = 0.0
+    _, _, _, _, _, log_b, progress_b = worker._setup_env(worker.PIPELINE_STEPS, 43)
+    clock[0] = 10.0
+    progress_b(4, 9, "agentic")
+    clock[0] = 15.0
+    log_b.stage("candidates", "running")
+    clock[0] = 20.0
+    progress_b(5, 9, "caption")
+    clock[0] = 26.0
+    log_b.stage("candidates", "done")
+    step4_b = next(s for s in log_b.timing_snapshot()["stages"] if s["index"] == 4)
+    assert step4_b["seconds"] == pytest.approx(16.0)  # union of [10,20] and [15,26]
+    assert log_b.detail_snapshot()["candidates"]["seconds"] == pytest.approx(11.0)
+
+    # C. No child stages started inside step 4 (e.g. Detective failed early) -> NOT None
+    clock[0] = 0.0
+    _, _, _, _, _, log_c, progress_c = worker._setup_env(worker.PIPELINE_STEPS, 44)
+    clock[0] = 10.0
+    progress_c(4, 9, "agentic")
+    clock[0] = 18.0
+    log_c.mark_production_end()
+    step4_c = next(s for s in log_c.timing_snapshot()["stages"] if s["index"] == 4)
+    assert step4_c["seconds"] == pytest.approx(8.0)
+
+    # D. Step 4 still active mid-run -> includes open span without double-counting child
+    clock[0] = 0.0
+    _, _, _, _, _, log_d, progress_d = worker._setup_env(worker.PIPELINE_STEPS, 45)
+    clock[0] = 10.0
+    progress_d(4, 9, "agentic")
+    clock[0] = 12.0
+    log_d.stage("writer", "running")
+    clock[0] = 15.0
+    log_d.stage("writer", "done")
+    clock[0] = 22.0
+    step4_d = next(s for s in log_d.timing_snapshot()["stages"] if s["index"] == 4)
+    assert step4_d["seconds"] == pytest.approx(12.0)
+    assert log_d.detail_snapshot()["writer"]["seconds"] == pytest.approx(3.0)
+
+    # E. Text mode 4/8 also includes full Agentic loop span
+    clock[0] = 0.0
+    _, _, _, _, _, log_t, progress_t = worker._setup_env(worker.TEXT_PIPELINE_STEPS, 46)
+    clock[0] = 5.0
+    progress_t(4, 8, "agentic")
+    clock[0] = 10.0
+    log_t.stage("writer", "running")
+    clock[0] = 13.0
+    log_t.stage("writer", "done")
+    clock[0] = 19.0
+    progress_t(5, 8, "caption")
+    step4_t = next(s for s in log_t.timing_snapshot()["stages"] if s["index"] == 4)
+    assert step4_t["seconds"] == pytest.approx(14.0)
+    assert log_t.detail_snapshot()["writer"]["seconds"] == pytest.approx(3.0)
+
+
+def test_critic_summary_status_partial_unverified_and_no_approval_distinction(monkeypatch):
+    """Critic summary is 'warning' when approved candidates coexist with unverified Critic
+    calls, while preserving failed/unverified/warning/done behavior in all other cases."""
+    monkeypatch.setattr(worker, "_LoadingEditor", _SyncEditor)
+    monkeypatch.setattr(agentic, "_reels_kelime_ayarlarini_hazirla", lambda *a, **kw: (12, 1, 999, 2.5, 5))
+    monkeypatch.setattr(agentic, "_duo_ritim_kontrolu", lambda s: {"passed": True, "reason": "ok", "turn_count": 2, "single_sentence_ratio": 0.0, "alternation_ratio": 1.0})
+
+    def _run_case(behavior_fn):
+        _, _, _, _, _, log, _ = worker._setup_env(worker.PIPELINE_STEPS, 50)
+        attempts_by_id = {}
+        counter = [0]
+
+        def writer(*a, **kw):
+            counter[0] += 1
+            mode = kw["mod"]
+            return (_duo_script(f"C{counter[0]}") if mode == "DUO" else _solo_script(f"C{counter[0]}")), "w"
+
+        def critic_call(router, cand, video, fact, hook, clog):
+            cid = cand["id"]
+            n = attempts_by_id.get(cid, 0) + 1
+            attempts_by_id[cid] = n
+            outcome = behavior_fn(cid, n)
+            if isinstance(outcome, Exception):
+                raise outcome
+            names = cs.DUO_DIMENSIONS if cand["mode"] == "DUO" else cs.SOLO_DIMENSIONS
+            return {
+                "score": 8 if outcome == "approved" else 5,
+                "dimensions": {k: {"score": 8 if outcome == "approved" else 4, "reason": "Not."} for k in names},
+                "approved": outcome == "approved",
+                "status": outcome,
+                "safety": "SAFE",
+                "safety_reason": "Uyumlu.",
+                "feedback": "Geri bildirim.",
+                "evaluations": 1,
+                "model": "critic-m",
+            }
+
+        router = _DualFormatRouter(recovery_error=True)
+        with patch.object(agentic, "_script_writer_calistir", side_effect=writer), \
+             patch.object(cs, "_critic", side_effect=critic_call):
+            cs.select_candidates(router, {}, {}, {}, {}, {}, 20, "SOLO_FEMALE", log)
+        return log.detail_snapshot()["critic"]
+
+    # 1. Approved + 1 unverified (schema/parse error on both attempts) -> warning
+    c1 = _run_case(lambda cid, n: ValueError("parse") if cid == "DUO-1-2" else "approved")
+    assert c1["status"] == "warning"
+    assert "1 doğrulanamadı" in c1["detail"]
+
+    # 2. Approved + 1 unverified (api_error on both attempts) -> warning
+    c2 = _run_case(lambda cid, n: RuntimeError("503 UNAVAILABLE") if cid == "SOLO-1-2" else "approved")
+    assert c2["status"] == "warning"
+    assert "1 doğrulanamadı" in c2["detail"]
+
+    # 3. 0 approved + some evaluated (rejected) + some unverified -> warning
+    c3 = _run_case(lambda cid, n: "rejected" if cid == "DUO-1-1" else ValueError("parse"))
+    assert c3["status"] == "warning"
+
+    # 4. 0 approved + 0 evaluated + all api_error -> failed
+    c4 = _run_case(lambda cid, n: RuntimeError("503 UNAVAILABLE"))
+    assert c4["status"] == "failed"
+
+    # 5. 0 approved + 0 evaluated + all parse/schema error -> unverified
+    c5 = _run_case(lambda cid, n: ValueError("parse"))
+    assert c5["status"] == "unverified"
+
+    # 6. 0 approved + 0 evaluated + mixed api_error and parse error -> unverified
+    c6 = _run_case(lambda cid, n: RuntimeError("503 UNAVAILABLE") if cid.startswith("DUO") else ValueError("parse"))
+    assert c6["status"] == "unverified"
+
+    # 7. Approved + 0 unverified (attempt 1 failed, attempt 2 succeeded) -> done
+    c7 = _run_case(lambda cid, n: ValueError("parse") if (cid == "DUO-1-1" and n == 1) else "approved")
+    assert c7["status"] == "done"
+    assert "doğrulanamadı" not in c7["detail"]
+
