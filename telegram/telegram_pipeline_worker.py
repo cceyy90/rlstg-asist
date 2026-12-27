@@ -315,6 +315,23 @@ def edit_message(message_id, text):
     return r.json()
 
 
+def delete_message(message_id):
+    """Delete one known message id created by this pipeline in the configured chat."""
+    if not message_id:
+        return False
+    response = requests.post(
+        f"{_base()}/deleteMessage",
+        data={"chat_id": _chat_id(), "message_id": int(message_id)},
+        timeout=30,
+    )
+    if not response.ok:
+        raise _telegram_api_hatasi(response, "deleteMessage")
+    payload = response.json()
+    if payload.get("ok") is not True:
+        raise RuntimeError("Telegram deleteMessage başarısız.")
+    return True
+
+
 def send_video(path, caption):
     caption = str(caption or "")
     if len(caption) > TELEGRAM_VIDEO_CAPTION_LIMIT:
@@ -911,8 +928,8 @@ def _stage_report_lines(result):
 def _video_delivery_lines(delivery):
     if not isinstance(delivery, dict):
         return []
-    labels = {"video": "Video", "caption": "Caption", "threads": "Threads metni (Telegram)", "final_report": "Final rapor"}
-    states = {"pending": "📤 Rapor sonrasında gönderilecek", "delivered": "✅ Gönderildi", "failed": "❌ Gönderilemedi",
+    labels = {"video": "Video", "caption": "Caption", "threads": "Threads metni (Telegram)"}
+    states = {"pending": "📤 Raporun ardından gönderilecek", "delivered": "✅ Gönderildi", "failed": "❌ Gönderilemedi",
               "not_available": "⏭️ Üretilmedi", "quarantined": "⛔ Karantinada; gönderilmedi"}
     return [f"• {label}: {states.get(delivery.get(key), 'Bilinmiyor')}" for key, label in labels.items()]
 
@@ -1088,6 +1105,27 @@ def _send_final_report(message_id, text):
         if message.get("message_id"):
             sent_ids.append(message["message_id"])
     return sent_ids
+
+
+def _update_final_report(message_ids, text, log=None):
+    """Refresh already-sent report pages in place; never move them behind assets."""
+    ids = list(message_ids or [])
+    pages = _telegram_report_parts(text)
+    for index, (header, body) in enumerate(pages):
+        if index < len(ids):
+            edit_message(ids[index], header + body)
+        else:
+            response = send_message(header + body)
+            message = (response or {}).get("result") or {}
+            if message.get("message_id"):
+                ids.append(message["message_id"])
+    for message_id in ids[len(pages):]:
+        try:
+            delete_message(message_id)
+        except Exception as exc:
+            if callable(log):
+                log(f"⚠️ Fazla rapor sayfası silinemedi (id={message_id}): {type(exc).__name__}")
+    return ids
 
 def _send_telegram_text(text):
     """Send all parts of a long result; `send_message` must never truncate it."""
@@ -1681,8 +1719,9 @@ def process(path):
     log.flush_progress()
     result["stage_results"] = _worker_detail_snapshot(log)
     result["telegram_delivery_status"] = dict(delivery_status)
+    report_message_ids = []
     try:
-        _timed_action(log, "Telegram final rapor mesajı", lambda: _send_final_report(
+        report_message_ids = _timed_action(log, "Telegram final rapor mesajı", lambda: _send_final_report(
             loading_id,
             _final_report(step_status, warnings, errors, result, tone_key,
                           kullanici_notu=user_video_note, timing=_worker_timing(log)),
@@ -1713,6 +1752,17 @@ def process(path):
     _worker_stage(log, "delivery", "warning" if delivery_errors else "done", "Varlık bazlı sonuçlar aşağıda")
     result["stage_results"] = _worker_detail_snapshot(log)
     result["telegram_delivery_status"] = dict(delivery_status)
+    if report_message_ids:
+        try:
+            _update_final_report(
+                report_message_ids,
+                _final_report(step_status, warnings, errors, result, tone_key,
+                              kullanici_notu=user_video_note, timing=_worker_timing(log)),
+                log=log,
+            )
+        except Exception as exc:
+            delivery_status["final_report"] = "failed"
+            log(f"⚠️ Final rapor teslimat sonuçlarıyla güncellenemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
     _write_pipeline_result(
         _pipeline_result_document(
