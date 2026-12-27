@@ -123,3 +123,7 @@ def test_production_health_report_includes_stage_time_and_observed_usage():
     assert "Model çağrıları: 1 gözlenen" in joined
     assert "token: 123" in joined
     assert "SDK içi otomatik tekrarlar: bilinmiyor" in joined
+
+def test_duplicate_diagnostics_are_counted_not_silently_dropped():
+    lines = worker._deduplicate_report_lines(["timeout", "timeout", "429", "timeout"])
+    assert lines == ["timeout (tekrar: 3)", "429"]
