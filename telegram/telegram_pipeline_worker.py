@@ -1669,6 +1669,25 @@ def process(path):
     caption_mesaji = _caption_mesaji(caption, hashtags)
     delivery_status = {"video": "pending", "caption": "pending", "threads": "pending", "final_report": "pending"}
     delivery_errors = []
+
+    # Final report is deliberately delivered first. At this point media delivery
+    # has not started, so the report truthfully labels those assets as queued.
+    _worker_finish_details(log)
+    log.flush_progress()
+    result["stage_results"] = _worker_detail_snapshot(log)
+    result["telegram_delivery_status"] = dict(delivery_status)
+    try:
+        _timed_action(log, "Telegram final rapor mesajı", lambda: _send_final_report(
+            loading_id,
+            _final_report(step_status, warnings, errors, result, tone_key,
+                          kullanici_notu=user_video_note, timing=_worker_timing(log)),
+        ))
+        delivery_status["final_report"] = "delivered"
+    except Exception as exc:
+        delivery_status["final_report"] = "failed"
+        log(f"⚠️ Final rapor tamamen gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
+
+    # Preserve the requested asset order after the report: video, caption, Threads.
     _worker_stage(log, "delivery", "running")
     _deliver_text_asset("video", "Telegram video",
                         lambda: _timed_action(log, "Telegram final video upload", lambda: _send_video_with_fallback(final, "", log, warnings)),
@@ -1687,16 +1706,8 @@ def process(path):
         delivery_status["threads"] = "quarantined" if _social_quarantined(result, "threads") else "not_available"
     errors.extend(delivery_errors)
     _worker_stage(log, "delivery", "warning" if delivery_errors else "done", "Varlık bazlı sonuçlar aşağıda")
-    _worker_finish_details(log)
-    log.flush_progress()
     result["stage_results"] = _worker_detail_snapshot(log)
     result["telegram_delivery_status"] = dict(delivery_status)
-    try:
-        _timed_action(log, "Telegram final rapor mesajı", lambda: _send_final_report(loading_id, _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu=user_video_note, timing=_worker_timing(log))))
-        delivery_status["final_report"] = "delivered"
-    except Exception as exc:
-        delivery_status["final_report"] = "failed"
-        log(f"⚠️ Final rapor tamamen gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
     _write_pipeline_result(
         _pipeline_result_document(
