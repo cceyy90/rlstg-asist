@@ -621,6 +621,7 @@ def test_new_tone_fact_quarantine_reaches_real_worker_and_suppresses_fallback(tm
         worker.process_text("örnek")
     assert not any("YASAK" in message for message in sent)
     assert any(("Güvenli Threads" if asset == "caption" else "Güvenli caption") in message for message in sent)
+    assert "Karantinada; gönderilmedi" in reports[0]
     assert "Karantinada; gönderilmedi" in reports[-1]
 
 
