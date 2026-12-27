@@ -12,7 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from telegram.telegram_pipeline_worker import (
     _duo_quality_lines,
+    _extract_media_lines,
     _final_report,
+    _production_metric_lines,
     _pipeline_result_document,
     _qa_final_label,
     _telegram_text_chunks,
@@ -40,6 +42,27 @@ class _TestWorkerLog:
 
 
 class PipelineResultDiagnosticsTests(unittest.TestCase):
+    def test_audio_tts_media_diagnostic_does_not_claim_video_fps(self):
+        lines = _extract_media_lines([
+            "📐 INPUT: 1080x1920 | 30.000 FPS | 32.03s | 🎧 44100 Hz / 2ch / aac",
+            "📐 TTS 1.30x SONRASI: ? | ? FPS | 38.13s | 🎧 48000 Hz / 1ch / pcm_s16le",
+        ])
+        self.assertIn("📐 INPUT: 1080x1920 | 30.000 FPS", lines[0])
+        self.assertIn("TTS 1.30x SONRASI: N/A (ses dosyası) | 38.13s", lines[1])
+        self.assertNotIn("? FPS", lines[1])
+
+    def test_tts_part_metric_is_labeled_as_speech_blocks(self):
+        result = {
+            "production_metrics": {
+                "timing": {}, "selected_format": "DUO", "segment_count": 6,
+                "tts": {"tts_part_count": 6}, "wav_silence": {},
+                "usage": {}, "cost": {},
+            },
+        }
+        lines = _production_metric_lines(result)
+        self.assertIn("konuşma bloğu: 6", lines[0])
+        self.assertNotIn("TTS Part:", lines[0])
+
     def test_unverified_qa_and_critic_reasons_are_visible_in_reports(self):
         unavailable = {
             "overall": "PASS", "qa_pass": True,

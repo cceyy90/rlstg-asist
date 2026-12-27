@@ -5,11 +5,15 @@ olduğu için gerçekçi stderr örnekleriyle doğrulanır.
 """
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.media import _parse_ffmpeg_stderr, _ffprobe_yolu
+from core.media import _parse_ffmpeg_stderr, _ffprobe_yolu, video_ve_sesi_birlestir
 
 # Tipik bir telefon videosu için ffmpeg -i çıktısı (video + audio).
 _SAMPLE_WITH_AUDIO = """Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'data/IMG_8043.MP4':
@@ -65,6 +69,52 @@ class FfmpegStderrParseTests(unittest.TestCase):
     def test_ffprobe_yolu_returns_string_or_empty(self):
         # Bu ortamda ffprobe yoksa bile patlamamalı (boş string döner).
         self.assertIsInstance(_ffprobe_yolu(), str)
+
+
+class MediaSyncCalculationTests(unittest.TestCase):
+    def test_cover_sequence_is_included_when_calculating_1141x_video_speed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            video = Path(directory) / "input.mp4"
+            wav = Path(directory) / "tts.wav"
+            output = Path(directory) / "output.mp4"
+            video.write_bytes(b"video")
+            wav.write_bytes(b"wav")
+            logs = []
+
+            def probe(path):
+                if path == str(video):
+                    return {
+                        "duration": 32.63, "width": 1080, "height": 1920, "fps": 30.0,
+                        "audio_sample_rate": 44100, "audio_channels": 2,
+                        "audio_codec": "aac", "audio_bitrate": 96000,
+                    }
+                if path == str(wav):
+                    return {
+                        "duration": 28.47, "width": 0, "height": 0, "fps": 0.0,
+                        "audio_sample_rate": 48000, "audio_channels": 1,
+                        "audio_codec": "pcm_s16le", "audio_bitrate": 768000,
+                    }
+                return {
+                    "duration": 29.0, "width": 1080, "height": 1920, "fps": 30.0,
+                    "audio_sample_rate": 48000, "audio_channels": 1,
+                    "audio_codec": "aac", "audio_bitrate": 192000,
+                }
+
+            def fake_render(_command, **_kwargs):
+                output.write_bytes(b"rendered")
+                return SimpleNamespace(returncode=0, stderr="")
+
+            with patch("core.media._ffprobe_bilgi_al", side_effect=probe):
+                with patch("core.media._kapakli_senkron_komutu", return_value=["ffmpeg"]) as command:
+                    with patch("core.media.subprocess.run", side_effect=fake_render):
+                        self.assertTrue(video_ve_sesi_birlestir(
+                            str(video), str(wav), str(output), logs.append, kapak={"enabled": True},
+                        ))
+                command.assert_called_once()
+
+            # ceil(28.47) = 29.00s; 0.40s cover intro leaves 28.60s for video.
+            self.assertAlmostEqual(command.call_args.args[4], 29.0)
+            self.assertTrue(any("video hızı 1.141x (hızlandırma)" in line for line in logs))
 
 
 if __name__ == "__main__":

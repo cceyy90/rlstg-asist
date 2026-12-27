@@ -413,7 +413,15 @@ def _loading_text(done, current=None, warnings=0, errors=0, steps=None):
 
 
 def _extract_media_lines(warnings):
-    return [x for x in warnings if x.startswith("📐 ") or x.startswith("🎚️ ")]
+    """Return concise media diagnostics without pretending a WAV has video FPS."""
+    lines = []
+    for warning in warnings:
+        value = str(warning)
+        if value.startswith("📐 TTS ") and ": ? | ? FPS |" in value:
+            value = value.replace(": ? | ? FPS |", ": N/A (ses dosyası) |", 1)
+        if value.startswith("📐 ") or value.startswith("🎚️ "):
+            lines.append(value)
+    return lines
 
 
 def _critic_gecerli_karar_mi(candidate):
@@ -787,7 +795,7 @@ def _production_metric_lines(result, timing=None):
         production = measured_timing.get("pipeline_seconds")
     lines = [
         f"⏱️ Üretim: {seconds(production)} | toplam duvar: {seconds(measured_timing.get('wall_time_seconds'))} | "
-        f"format: {shown(metrics.get('selected_format'))} | segment: {shown(metrics.get('segment_count'))} | TTS Part: {shown(tts.get('tts_part_count'))}",
+        f"format: {shown(metrics.get('selected_format'))} | segment: {shown(metrics.get('segment_count'))} | konuşma bloğu: {shown(tts.get('tts_part_count'))}",
         f"🎙️ TTS: {shown(tts.get('status'))} | model: {shown(tts.get('model'))} | fallback: {shown(fallback.get('status'))} | "
         f"API: {seconds(tts.get('api_seconds'))} | WAV hazırlık: {seconds(tts.get('wav_preparation_seconds'))} | WAV: {seconds(tts.get('wav_duration_seconds'))}",
     ]
