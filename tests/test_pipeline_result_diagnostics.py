@@ -242,22 +242,24 @@ class PipelineResultDiagnosticsTests(unittest.TestCase):
             self.assertNotIn(str(wav_path), json.dumps(document, ensure_ascii=False))
 
 
+    def test_selected_content_mode_is_first_report_detail_for_video_and_text(self):
+        labels = {
+            "eglence": "🎭 Eğlence Ağırlıklı",
+            "dengeli": "⚖️ Dengeli",
+            "bilgi": "🧠 Bilgi Ağırlıklı",
+            "teknik": "📊 Teknik / Detaylı",
+        }
+        for tone_key, label in labels.items():
+            video = _final_report({}, [], [], {}, tone_key)
+            text = _text_final_report({}, [], [], {}, tone_key, {})
+            expected = f"🎯 Seçilen içerik modu: {label}"
+            for report in (video, text):
+                lines = report.splitlines()
+                self.assertEqual(lines[1], expected)
+                self.assertLess(lines.index(expected), lines.index("📌 ÜRETİM ÖZETİ"))
+            self.assertEqual(text.count(expected), 1)
+            self.assertNotIn("🎯 İçerik tonu:", text)
+
+
 if __name__ == "__main__":
     unittest.main()
-
-
-def test_selected_content_mode_is_first_report_detail_for_video_and_text():
-    labels = {
-        "eglence": "🎭 Eğlence Ağırlıklı",
-        "dengeli": "⚖️ Dengeli",
-        "bilgi": "🧠 Bilgi Ağırlıklı",
-        "teknik": "📊 Teknik / Detaylı",
-    }
-    for tone_key, label in labels.items():
-        video = _final_report({}, [], [], {}, tone_key)
-        text = _text_final_report({}, [], [], {}, tone_key, {})
-        expected = f"🎯 Seçilen içerik modu: {label}"
-        for report in (video, text):
-            lines = report.splitlines()
-            assert lines[1] == expected
-            assert lines.index(expected) < lines.index("📌 ÜRETİM ÖZETİ")
