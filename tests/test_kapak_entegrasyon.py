@@ -177,27 +177,27 @@ class TelegramTeslimTests(unittest.TestCase):
 
 
 class TextModeReportTests(unittest.TestCase):
-        def test_text_mode_sends_report_before_assets_and_updates_it_in_place(self):
+    def test_text_mode_sends_report_before_assets_and_updates_it_in_place(self):
         events = []
         logger = _Log()
-    
+
         def send_initial(_text):
             return {"result": {"message_id": 7}}
-    
+
         def send_report(message_id, report, on_page_sent=None):
             events.append(("report", message_id, report))
             if callable(on_page_sent):
                 on_page_sent(message_id)
             return [7]
-    
+
         def update_report(message_ids, report, log=None):
             events.append(("report_update", list(message_ids), report))
             return message_ids
-    
+
         def deliver(key, _label, _callback, status, _errors, _log):
             events.append(("asset", key))
             status[key] = "delivered"
-    
+
         with patch.object(worker, "send_message", side_effect=send_initial), \
              patch.object(worker, "_setup_env", return_value=({}, [], [], "dengeli", "dengeli", logger, lambda *a, **k: None)), \
              patch.object(worker, "metin_pipeline_calistir", return_value={"qa_pass": True}), \
@@ -213,14 +213,14 @@ class TextModeReportTests(unittest.TestCase):
              patch.object(worker, "_update_final_report", side_effect=update_report), \
              patch.object(worker, "_write_pipeline_result"):
             worker.process_text("test metni")
-    
-            self.assertEqual([event[0] for event in events], [
+
+        self.assertEqual([event[0] for event in events], [
             "report", "asset", "asset", "asset", "report_update",
-            ])
-            self.assertIn("'caption': 'pending'", events[0][2])
-            self.assertIn("'caption': 'delivered'", events[-1][2])
-            self.assertIn("'threads': 'delivered'", events[-1][2])
-    
+        ])
+        self.assertIn("'caption': 'pending'", events[0][2])
+        self.assertIn("'caption': 'delivered'", events[-1][2])
+        self.assertIn("'threads': 'delivered'", events[-1][2])
+
 
 if __name__ == "__main__":
     unittest.main()
