@@ -2023,7 +2023,6 @@ def process_text(text):
         except Exception as exc:
             delivery_status["final_report"] = "failed"
             detail = f"Final rapor: {type(exc).__name__}: {str(exc)[:180]}"
-            errors.append(detail)
             delivery_errors.append(detail)
             log(f"⚠️ Text-mode final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
