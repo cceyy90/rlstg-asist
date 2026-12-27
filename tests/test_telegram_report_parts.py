@@ -146,3 +146,66 @@ def test_delivery_report_refresh_never_creates_pages_after_assets():
     edit.assert_called_once_with(42, "1/2\nfirst")
     send.assert_not_called()
     assert any("yeni sayfa gönderilmedi" in line for line in logs)
+
+
+def test_report_warning_count_excludes_media_diagnostics_and_counts_unique_warnings():
+    report = worker._final_report(
+        {}, ["📐 ölçüm teşhisi", "⚠️ gerçek uyarı", "⚠️ gerçek uyarı"], [],
+        {"sync_note": "📐 ölçüm teşhisi"}, "dengeli",
+    )
+    assert "⚠️ Uyarı: 1" in report
+    assert "gerçek uyarı (tekrar: 2)" in report
+    assert "ölçüm teşhisi" not in report
+
+
+def test_numbered_pipeline_steps_follow_actual_stage_results():
+    status = {}
+    worker._sync_pipeline_step_status(status, {
+        "candidates": {"status": "done"},
+        "writer": {"status": "done"},
+        "critic": {"status": "done"},
+        "caption": {"status": "done"},
+        "threads": {"status": "warning"},
+        "qa": {"status": "failed"},
+        "tts": {"status": "skipped"},
+        "wav": {"status": "skipped"},
+        "cover": {"status": "done"},
+        "render": {"status": "done"},
+        "media": {"status": "done"},
+    })
+    assert status[3] == "🟢"
+    assert status[4] == "🟢"
+    assert status[5] == "⚠️"
+    assert status[6] == "🔴"
+    assert status[7] == "⏭️"
+    assert status[8] == "🟢"
+
+
+def test_report_section_splitter_does_not_split_detail_rows_by_emoji():
+    sections = worker._report_sections([
+        "🎬 MEDYA VE TESLİMAT",
+        "📦 Final video: 20 MB",
+        "⏱️ Üretim: 12s",
+        "⚠️ UYARILAR",
+        "• gerçek uyarı",
+    ])
+    assert len(sections) == 2
+    assert "📦 Final video: 20 MB" in sections[0]
+    assert "⏱️ Üretim: 12s" in sections[0]
+
+
+def test_content_report_does_not_repeat_full_caption_or_threads_text():
+    report = "\\n".join(worker._content_report_lines({
+        "qa_pass": True,
+        "reels_aciklamasi": "uzun caption metni",
+        "threads_aciklamasi": "uzun threads metni",
+    }))
+    assert "uzun caption metni" not in report
+    assert "uzun threads metni" not in report
+    assert "Caption: üretildi" in report
+    assert "Threads: üretildi" in report
+
+
+def test_compact_report_lines_truncate_at_word_boundary():
+    result = worker._compact_report_lines(["Başlangıç çok uzun kelime devam"], max_chars=20)
+    assert result == ["Başlangıç çok uzun…"]
