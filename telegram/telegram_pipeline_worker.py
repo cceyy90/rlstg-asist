@@ -948,7 +948,7 @@ def _compact_report_lines(lines, max_chars=520):
 def _report_sections(lines):
     """Group report text by headings so Telegram pages break only between sections."""
     sections, current = [], []
-    headings = ("📌 ", "📚 ", "🔍 ", "🎬 ", "🧩 ", "🧭 ", "🎥 ", "⏱️ ", "⚠️ ", "❌ ")
+    headings = ("📊 ", "📌 ", "📚 ", "🔍 ", "🎬 ", "🧩 ", "🧭 ", "🎥 ", "📦 ", "⏱️ ", "⚠️ ", "❌ ")
     for line in lines:
         if line.startswith(headings) and current:
             sections.append("\n".join(current).strip())
