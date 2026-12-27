@@ -920,7 +920,7 @@ def _content_report_lines(result):
         elif result.get("qa_pass") is True and value:
             # Full text is delivered in its own Telegram message; the report only
             # records availability to avoid duplicating long social copy.
-            lines.append(f"📝 {label}: üretildi; ayrı mesaj olarak teslim edilecek")
+            lines.append(f"📝 {label}: üretildi; ayrı Telegram mesajında yer alır")
     return lines
 
 
