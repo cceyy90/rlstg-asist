@@ -2008,13 +2008,16 @@ def process_text(text):
         except Exception as exc:
             delivery_status["final_report"] = "failed"
             detail = f"Final rapor güncellemesi: {type(exc).__name__}: {str(exc)[:180]}"
-            errors.append(detail)
             delivery_errors.append(detail)
             log(f"⚠️ Text-mode final rapor güncellenemedi: {type(exc).__name__}: {str(exc)[:180]}")
     else:
         # If the report could not be placed first, preserve delivery and send
         # one final report afterwards rather than blocking or dropping assets.
         delivery_status["final_report"] = "delivered"
+        final_report = _text_final_report(
+            step_status, warnings, [*errors, *delivery_errors], result, tone_key,
+            delivery_status, timing=_worker_timing(log),
+        )
         try:
             _timed_action(log, "Telegram text-only final raporu (yedek)", lambda: _send_final_report(loading_id, final_report))
         except Exception as exc:
