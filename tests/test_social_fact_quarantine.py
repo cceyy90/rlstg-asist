@@ -321,6 +321,7 @@ def test_text_worker_reports_quarantine_and_delivers_other_asset(asset):
         worker.process_text("örnek")
     assert not any("YASAK" in message for message in sent)
     assert any(("Güvenli Threads" if asset == "caption" else "Güvenli caption") in message for message in sent)
+    assert "Karantinada; gönderilmedi" in reports[0]
     assert "Karantinada; gönderilmedi" in reports[-1]
     assert documents[0]["telegram_delivery_status"][asset] == "quarantined"
     assert documents[0][asset] == ""
