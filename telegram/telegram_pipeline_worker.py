@@ -1906,12 +1906,23 @@ def process_text(text):
     elif not (result.get("ses_basarili") and result.get("ses_dosyasi") and os.path.isfile(result.get("ses_dosyasi"))):
         step_status[7] = "⚠️"
 
+    caption_message = _text_caption_message(caption, hashtags)
+    title_message = _format_title_options(result.get("kapak_basliklari") or [])
+    if _kapak_dogrulanmadi(result):
+        title_message += "\\n\\n⚠️ Kapak başlığı doğrulanmadı; bunlar yalnızca alternatiflerdir."
+    thread_message = _threads_message(threads)
+    voiceover_message = _text_voiceover_message(result)
+    tts_path = result.get("ses_dosyasi")
+    caption_quarantined = _social_quarantined(result, "caption")
+    threads_quarantined = _social_quarantined(result, "threads")
+    tts_available = bool(result.get("ses_basarili") and tts_path and os.path.isfile(tts_path))
     delivery_status = {
-        "caption": "pending",
+        "caption": "pending" if caption_message and not caption_quarantined else ("quarantined" if caption_quarantined else "not_available"),
         "title_options": "pending",
-        "threads": "pending",
-        "voiceover": "pending",
-        "tts_wave": "pending",
+        "threads": "pending" if thread_message and not threads_quarantined else ("quarantined" if threads_quarantined else "not_available"),
+        "voiceover": "pending" if voiceover_message else "not_available",
+        "tts_wave": "pending" if tts_available else "not_available",
+        "final_report": "pending",
     }
     delivery_errors = []
 
@@ -1938,47 +1949,34 @@ def process_text(text):
         log(f"⚠️ Text-mode final rapor ilk gönderimde başarısız: {type(exc).__name__}: {str(exc)[:180]}")
 
     _worker_stage(log, "delivery", "running")
-    caption_message = _text_caption_message(caption, hashtags)
-    if caption_message and not _social_quarantined(result, "caption"):
+    if caption_message and not caption_quarantined:
         _deliver_text_asset(
             "caption", "caption + hashtag",
             lambda: _timed_action(log, "Telegram caption + hashtag", lambda: _send_telegram_text(caption_message)),
             delivery_status, delivery_errors, log,
         )
-    else:
-        delivery_status["caption"] = "quarantined" if _social_quarantined(result, "caption") else "not_available"
 
-    title_message = _format_title_options(result.get("kapak_basliklari") or [])
-    if _kapak_dogrulanmadi(result):
-        title_message += "\n\n⚠️ Kapak başlığı doğrulanmadı; bunlar yalnızca alternatiflerdir."
     _deliver_text_asset(
         "title_options", "kapak başlığı alternatifleri",
         lambda: _timed_action(log, "Telegram kapak başlığı alternatifleri", lambda: _send_telegram_text(title_message)),
         delivery_status, delivery_errors, log,
     )
 
-    thread_message = _threads_message(threads)
-    if thread_message and not _social_quarantined(result, "threads"):
+    if thread_message and not threads_quarantined:
         _deliver_text_asset(
             "threads", "Threads metni",
             lambda: _timed_action(log, "Telegram Threads metni", lambda: _send_telegram_text(thread_message)),
             delivery_status, delivery_errors, log,
         )
-    else:
-        delivery_status["threads"] = "quarantined" if _social_quarantined(result, "threads") else "not_available"
 
-    voiceover_message = _text_voiceover_message(result)
     if voiceover_message:
         _deliver_text_asset(
             "voiceover", "seslendirme metni",
             lambda: _timed_action(log, "Telegram seslendirme metni", lambda: _send_telegram_text(voiceover_message)),
             delivery_status, delivery_errors, log,
         )
-    else:
-        delivery_status["voiceover"] = "not_available"
 
-    tts_path = result.get("ses_dosyasi")
-    if result.get("ses_basarili") and tts_path and os.path.isfile(tts_path):
+    if tts_available:
         _deliver_text_asset(
             "tts_wave", "TTS WAV dosyası",
             lambda: _timed_action(
@@ -1991,8 +1989,6 @@ def process_text(text):
             ),
             delivery_status, delivery_errors, log,
         )
-    else:
-        delivery_status["tts_wave"] = "not_available"
 
     _worker_stage(log, "delivery", "warning" if delivery_errors else "done")
     result["stage_results"] = _worker_detail_snapshot(log)
