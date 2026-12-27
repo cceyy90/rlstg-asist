@@ -167,10 +167,11 @@ class TelegramTeslimTests(unittest.TestCase):
                 worker.process(video)
 
         turler = [o[0] for o in olaylar]
-        self.assertEqual(["video", "mesaj", "mesaj", "rapor"], turler)
-        self.assertEqual("", olaylar[0][1], "video açıklamasız gitmeli")
-        self.assertEqual("Açıklama metni.\n\n#otoxtra #kia", olaylar[1][1])
-        self.assertEqual("Threads metni.", olaylar[2][1])
+        self.assertEqual(["rapor", "video", "mesaj", "mesaj", "rapor"], turler)
+        self.assertIn("PIPELINE RAPORU", olaylar[0][1])
+        self.assertEqual("", olaylar[1][1], "video açıklamasız gitmeli")
+        self.assertEqual("Açıklama metni.\n\n#otoxtra #kia", olaylar[2][1])
+        self.assertEqual("Threads metni.", olaylar[3][1])
         self.assertFalse(any("KAPAK BAŞLIĞI ALTERNATİFLERİ" in o[1] for o in olaylar if o[0] == "mesaj"))
         self.assertEqual({"saniye": 2.0, "kare_kaynagi": "model"}, belgeler[0]["kapak"])
 
