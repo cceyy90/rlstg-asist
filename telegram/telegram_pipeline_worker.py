@@ -606,7 +606,7 @@ def _qa_issue_lines(qa, limit=6):
     targets = qa.get("regeneration_targets") or qa.get("nonblocking_targets") or []
     if targets:
         lines.append(f"• Hedefler: {', '.join(str(x) for x in targets)}")
-    return lines[:limit]
+    return _compact_report_lines(lines[:limit], max_chars=220)
 
 
 def _tts_hiz_etiketi(carpan=SES_HIZ_CARPANI):
@@ -870,22 +870,36 @@ def _candidate_selection_lines(result):
         return []
     metrics = selection.get("metrics") or {}
     decision = selection.get("decision") or {}
+    reason = _compact_report_lines([_scrub(decision.get("reason", ""))], max_chars=300)
     lines = [
         "🎬 ADAY SEÇİMİ",
         f"• Durum: {selection.get('status', 'unknown')} | aday: {selection.get('winner_id') or 'yok'}",
-        f"• Gerekçe: {_scrub(decision.get('reason', ''))[:300]}",
+        f"• Gerekçe: {reason[0] if reason else 'Belirtilmedi'}",
         f"• Seçici: {decision.get('source', 'unknown')} | Writer: {metrics.get('writer_calls', {})} | Critic: {metrics.get('critic_calls', {})}",
     ]
     if selection.get("status") == "fallback_selected":
         lines.append("⚠️ Normal Critic kalite eşiği geçilmedi; bağımsız güvenlik kontrolüyle fallback seçildi.")
     lines.append(f"• Kurtarma çağrısı: {metrics.get('recovery_calls', 0)} | retry: {metrics.get('recovery_retries', 0)}")
+    grouped = {}
     for item in selection.get("candidates") or []:
-        if isinstance(item, dict):
-            verdict = item.get("recovery_assessment") or item.get("round_one_assessment") or {}
-            category = verdict.get("classification") or item.get("rejection_category")
-            lines.append(f"• {item.get('id', '?')}: {'approved' if item.get('approved') else item.get('rejection_reason', 'unverified')}" +
-                         (f" | {_scrub(str(category))}" if category else ""))
-    return lines
+        if not isinstance(item, dict):
+            continue
+        verdict = item.get("recovery_assessment") or item.get("round_one_assessment") or {}
+        category = verdict.get("classification") or item.get("rejection_category")
+        approved = bool(item.get("approved"))
+        reason_text = "approved" if approved else str(item.get("rejection_reason") or "unverified")
+        key = (approved, reason_text, str(category or ""))
+        grouped.setdefault(key, []).append(str(item.get("id") or "?"))
+    for (approved, reason_text, category), candidate_ids in grouped.items():
+        if approved:
+            lines.append("• Onaylanan aday: " + ", ".join(candidate_ids))
+        else:
+            suffix = f" | {_scrub(category)}" if category else ""
+            lines.append(
+                f"• Reddedilen adaylar ({len(candidate_ids)}): {', '.join(candidate_ids)} — "
+                f"{_scrub(reason_text)}{suffix}"
+            )
+    return _compact_report_lines(lines, max_chars=520)
 
 
 def _content_report_lines(result):
@@ -1040,13 +1054,13 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     lines += [
         "",
         f"🎯 İçerik tonu: {TON_LABELS.get(tone_key, tone_key)}",
-        f"📝 Reels metadata başlığı: {str(result.get('reels_baslik') or 'Üretilmedi')[:120]}",
+        "📝 Reels metadata başlığı: " + _compact_report_lines([str(result.get("reels_baslik") or "Üretilmedi")], 120)[0],
         _kullanici_notu_etiketi(kullanici_notu),
         _secilen_kapak_etiketi(result),
         _kapak_karesi_etiketi(result),
         f"🔥 Ana hikâye kategorisi: {editorial.get('selected_story_category') or 'Bilinmiyor'}",
         f"🧭 İlgi önceliği: {priority_audit.get('status') or 'Bilinmiyor'}",
-        f"🇹🇷 Türkiye ilgi kancası: {str(reels.get('turkiye_ilgi_kancasi') or 'Bilinmiyor')[:180]}",
+        "🇹🇷 Türkiye ilgi kancası: " + _compact_report_lines([str(reels.get("turkiye_ilgi_kancasi") or "Bilinmiyor")], 180)[0],
         f"🗣️ Gerçek voice mode: {result.get('ses_modu') or 'Bilinmiyor'}",
         f"🎙️ Gerçek TTS sesi: {result.get('ses_modu_sesi') or result.get('kullanilan_ses_modeli') or result.get('secilen_ses_ingilizce') or 'Bilinmiyor'}",
         _tts_hiz_etiketi(),
@@ -1231,7 +1245,7 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
     lines += [
         "",
         f"🎯 İçerik tonu: {TON_LABELS.get(tone_key, tone_key)}",
-        f"📝 Reels metadata başlığı: {str(result.get('reels_baslik') or 'Üretilmedi')[:120]}",
+        "📝 Reels metadata başlığı: " + _compact_report_lines([str(result.get("reels_baslik") or "Üretilmedi")], 120)[0],
         f"🗣️ Gerçek voice mode: {result.get('ses_modu') or 'Bilinmiyor'}",
         f"🎙️ Gerçek TTS sesi: {result.get('ses_modu_sesi') or result.get('kullanilan_ses_modeli') or result.get('secilen_ses_ingilizce') or 'Bilinmiyor'}",
         f"✅ QA final: {_qa_final_label(result)}",
