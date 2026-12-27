@@ -959,6 +959,19 @@ def _report_sections(lines):
     return [section for section in sections if section]
 
 
+def _deduplicate_report_lines(lines):
+    """Collapse exact repeated diagnostics while preserving their occurrence count."""
+    ordered, counts = [], {}
+    for line in lines:
+        value = str(line)
+        if value not in counts:
+            ordered.append(value)
+            counts[value] = 1
+        else:
+            counts[value] += 1
+    return [line if counts[line] == 1 else f"{line} (tekrar: {counts[line]})" for line in ordered]
+
+
 def _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu="", timing=None):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
@@ -1020,6 +1033,9 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
         pass
     lines += [f"⚠️ Uyarı: {len(warnings)}", f"❌ Hata: {len(errors)}"]
     media_lines = _extract_media_lines(warnings)
+    sync_note = str(result.get("sync_note") or "")
+    media_lines = [line for line in media_lines if str(line) != sync_note]
+    media_lines = _deduplicate_report_lines(media_lines)
     if media_lines:
         lines += ["", "🎥 MEDYA TEŞHİSİ"] + media_lines
     metric_lines = _production_metric_lines(result, timing)
@@ -1029,9 +1045,9 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
         # Media diagnostics already appear once in their dedicated section.
         remaining_warnings = [x for x in warnings if not str(x).startswith(("📐 ", "🎚️ "))]
         if remaining_warnings:
-            lines += ["", "⚠️ UYARILAR"] + [f"• {x}" for x in remaining_warnings]
+            lines += ["", "⚠️ UYARILAR"] + [f"• {x}" for x in _deduplicate_report_lines(remaining_warnings)]
     if errors:
-        lines += ["", "❌ HATALAR"] + [f"• {x}" for x in errors]
+        lines += ["", "❌ HATALAR"] + [f"• {x}" for x in _deduplicate_report_lines(errors)]
     return "\n".join(lines)
 
 
