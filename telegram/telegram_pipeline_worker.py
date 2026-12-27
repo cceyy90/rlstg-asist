@@ -1998,12 +1998,12 @@ def process_text(text):
     result["stage_results"] = _worker_detail_snapshot(log)
     result["telegram_delivery_status"] = dict(delivery_status)
     _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=True, qa_pass=result.get("qa_pass"))
-    final_report = _text_final_report(
-        step_status, warnings, [*errors, *delivery_errors], result, tone_key,
-        delivery_status, timing=_worker_timing(log),
-    )
     if report_message_ids:
         try:
+            final_report = _text_final_report(
+                step_status, warnings, [*errors, *delivery_errors], result, tone_key,
+                delivery_status, timing=_worker_timing(log),
+            )
             _update_final_report(report_message_ids, final_report, log=log)
         except Exception as exc:
             delivery_status["final_report"] = "failed"
@@ -2014,11 +2014,11 @@ def process_text(text):
         # If the report could not be placed first, preserve delivery and send
         # one final report afterwards rather than blocking or dropping assets.
         delivery_status["final_report"] = "delivered"
-        final_report = _text_final_report(
-            step_status, warnings, [*errors, *delivery_errors], result, tone_key,
-            delivery_status, timing=_worker_timing(log),
-        )
         try:
+            final_report = _text_final_report(
+                step_status, warnings, [*errors, *delivery_errors], result, tone_key,
+                delivery_status, timing=_worker_timing(log),
+            )
             _timed_action(log, "Telegram text-only final raporu (yedek)", lambda: _send_final_report(loading_id, final_report))
         except Exception as exc:
             delivery_status["final_report"] = "failed"
