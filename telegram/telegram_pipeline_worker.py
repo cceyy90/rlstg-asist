@@ -850,7 +850,7 @@ def _editorial_trace_lines(result):
     lines = [
         f"🧭 Editorial seçim: index={index} | {trace.get('selected_name') or 'Bilinmiyor'} "
         f"({trace.get('selected_category') or 'Bilinmiyor'}) | puan={score} | en yüksek={highest} | fark={gap} | {trace.get('status') or 'unknown'}",
-        f"🧭 Seçim gerekçesi: (_compact_report_lines([_scrub(trace.get('selection_rationale') or 'Bilinmiyor')], max_chars=180) or ['Bilinmiyor'])[0]",
+        f"🧭 Seçim gerekçesi: {(_compact_report_lines([_scrub(trace.get('selection_rationale') or 'Bilinmiyor')], max_chars=180) or ['Bilinmiyor'])[0]}",
         "ℹ️ Tekrar riski: model tahmini; yayın geçmişi verilmedi.",
     ]
     codes = trace.get("diagnostics")
