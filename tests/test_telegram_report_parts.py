@@ -217,3 +217,13 @@ def test_qa_fail_overrides_successful_stage_execution_in_numbered_steps():
         status, {"qa": {"status": "done"}}, qa_pass=False,
     )
     assert status[6] == "🔴"
+
+
+def test_telegram_delivery_failure_is_not_duplicated_as_general_warning():
+    report = worker._final_report(
+        {}, ["⚠️ Telegram teslimat başarısız (Telegram video): RuntimeError: 413"],
+        ["Telegram video: RuntimeError: 413"], {}, "dengeli",
+    )
+    assert "⚠️ Uyarı: 0" in report
+    assert "❌ Hata: 1" in report
+    assert report.count("RuntimeError: 413") == 1
