@@ -850,7 +850,7 @@ def _editorial_trace_lines(result):
     lines = [
         f"🧭 Editorial seçim: index={index} | {trace.get('selected_name') or 'Bilinmiyor'} "
         f"({trace.get('selected_category') or 'Bilinmiyor'}) | puan={score} | en yüksek={highest} | fark={gap} | {trace.get('status') or 'unknown'}",
-        f"🧭 Seçim gerekçesi: {_compact_report_lines([_scrub(trace.get('selection_rationale') or 'Bilinmiyor')], max_chars=180)[0]}",
+        f"🧭 Seçim gerekçesi: (_compact_report_lines([_scrub(trace.get('selection_rationale') or 'Bilinmiyor')], max_chars=180) or ['Bilinmiyor'])[0]",
         "ℹ️ Tekrar riski: model tahmini; yayın geçmişi verilmedi.",
     ]
     codes = trace.get("diagnostics")
@@ -1184,8 +1184,11 @@ def _telegram_report_parts(text, limit=TELEGRAM_TEXT_LIMIT):
         reserve = needed
 
 
-def _send_final_report(message_id, text):
-    """Edit the progress message into report page one, then send later pages."""
+def _send_final_report(message_id, text, on_page_sent=None):
+    """Edit the progress message into report page one, then send later pages.
+
+    on_page_sent lets text-only delivery retain IDs if a later page fails.
+    """
     # Reserve room for up to three concise Telegram delivery errors that are
     # only known after assets are sent. The final refresh then fits existing
     # report messages and cannot hide its trailing error section.
@@ -1194,11 +1197,16 @@ def _send_final_report(message_id, text):
         return []
     edit_message(message_id, pages[0][0] + pages[0][1])
     sent_ids = [message_id]
+    if callable(on_page_sent):
+        on_page_sent(message_id)
     for header, body in pages[1:]:
         response = send_message(header + body)
         message = (response or {}).get("result") or {}
         if message.get("message_id"):
-            sent_ids.append(message["message_id"])
+            page_id = message["message_id"]
+            sent_ids.append(page_id)
+            if callable(on_page_sent):
+                on_page_sent(page_id)
     return sent_ids
 
 
@@ -1941,6 +1949,7 @@ def process_text(text):
             lambda: _send_final_report(
                 loading_id,
                 _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=_worker_timing(log)),
+                on_page_sent=lambda message_id: report_message_ids.append(message_id) if message_id not in report_message_ids else None,
             ),
         )
         delivery_status["final_report"] = "delivered"
@@ -2009,19 +2018,31 @@ def process_text(text):
     else:
         # If the report could not be placed first, preserve delivery and send
         # one final report afterwards rather than blocking or dropping assets.
-        delivery_status["final_report"] = "delivered"
+        delivery_status["final_report"] = "pending"
         try:
             final_report = _text_final_report(
                 step_status, warnings, [*errors, *delivery_errors], result, tone_key,
                 delivery_status, timing=_worker_timing(log),
             )
-            _timed_action(log, "Telegram text-only final raporu (yedek)", lambda: _send_final_report(loading_id, final_report))
+            fallback_ids = _timed_action(
+                log,
+                "Telegram text-only final raporu (yedek)",
+                lambda: _send_final_report(
+                    loading_id,
+                    final_report,
+                    on_page_sent=lambda message_id: report_message_ids.append(message_id) if message_id not in report_message_ids else None,
+                ),
+            )
+            if fallback_ids:
+                report_message_ids = list(dict.fromkeys([*report_message_ids, *fallback_ids]))
+                delivery_status["final_report"] = "delivered"
         except Exception as exc:
             delivery_status["final_report"] = "failed"
             detail = f"Final rapor: {type(exc).__name__}: {str(exc)[:180]}"
             delivery_errors.append(detail)
             log(f"⚠️ Text-mode final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
+    result["telegram_delivery_status"] = dict(delivery_status)
     errors.extend(delivery_errors)
     run_status = "telegram_delivery_error" if delivery_errors else "success"
     _write_pipeline_result(
