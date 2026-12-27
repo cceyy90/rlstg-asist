@@ -244,3 +244,20 @@ class PipelineResultDiagnosticsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_selected_content_mode_is_first_report_detail_for_video_and_text():
+    labels = {
+        "eglence": "🎭 Eğlence Ağırlıklı",
+        "dengeli": "⚖️ Dengeli",
+        "bilgi": "🧠 Bilgi Ağırlıklı",
+        "teknik": "📊 Teknik / Detaylı",
+    }
+    for tone_key, label in labels.items():
+        video = _final_report({}, [], [], {}, tone_key)
+        text = _text_final_report({}, [], [], {}, tone_key, {})
+        expected = f"🎯 Seçilen içerik modu: {label}"
+        for report in (video, text):
+            lines = report.splitlines()
+            assert lines[1] == expected
+            assert lines.index(expected) < lines.index("📌 ÜRETİM ÖZETİ")
