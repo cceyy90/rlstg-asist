@@ -155,7 +155,8 @@ def test_report_warning_count_excludes_media_diagnostics_and_counts_unique_warni
     )
     assert "⚠️ Uyarı: 1" in report
     assert "gerçek uyarı (tekrar: 2)" in report
-    assert "ölçüm teşhisi" not in report
+    assert report.count("ölçüm teşhisi") == 1  # sync summary remains; duplicate media section is removed
+    assert "🎥 MEDYA TEŞHİSİ" not in report
 
 
 def test_numbered_pipeline_steps_follow_actual_stage_results():
