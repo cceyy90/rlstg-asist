@@ -110,9 +110,7 @@ class MediaSyncCalculationTests(unittest.TestCase):
                         self.assertTrue(video_ve_sesi_birlestir(
                             str(video), str(wav), str(output), logs.append, kapak={"enabled": True},
                         ))
-                self.assertTrue(video_ve_sesi_birlestir(
-                    str(video), str(wav), str(output), logs.append, kapak={"enabled": True},
-                ))
+                command.assert_called_once()
 
             # ceil(28.47) = 29.00s; 0.40s cover intro leaves 28.60s for video.
             self.assertAlmostEqual(command.call_args.args[4], 29.0)
