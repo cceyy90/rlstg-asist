@@ -1046,7 +1046,12 @@ def _deduplicate_report_lines(lines):
 def _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu="", timing=None):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
-    lines = ["📊 PIPELINE RAPORU", "📌 ÜRETİM ÖZETİ", ""]
+    lines = [
+        "📊 PIPELINE RAPORU",
+        f"🎯 Seçilen içerik modu: {TON_LABELS.get(tone_key, tone_key)}",
+        "📌 ÜRETİM ÖZETİ",
+        "",
+    ]
     stage_results = result.get("stage_results") if isinstance(result.get("stage_results"), dict) else {}
     _sync_pipeline_step_status(step_status, stage_results, text_mode=False, qa_pass=result.get("qa_pass"))
     for i, name in enumerate(PIPELINE_STEPS):
@@ -1058,7 +1063,6 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     priority_audit = editorial.get("_runtime_priority_audit") if isinstance(editorial.get("_runtime_priority_audit"), dict) else {}
     lines += [
         "",
-        f"🎯 İçerik tonu: {TON_LABELS.get(tone_key, tone_key)}",
         "📝 Reels metadata başlığı: " + _compact_report_lines([str(result.get("reels_baslik") or "Üretilmedi")], 120)[0],
         _kullanici_notu_etiketi(kullanici_notu),
         _secilen_kapak_etiketi(result),
@@ -1258,12 +1262,16 @@ def _text_voiceover_message(result):
 def _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=None):
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
-    lines = ["📊 TEXT-ONLY PIPELINE RAPORU", "📌 ÜRETİM ÖZETİ", ""]
+    lines = [
+        "📊 TEXT-ONLY PIPELINE RAPORU",
+        f"🎯 Seçilen içerik modu: {TON_LABELS.get(tone_key, tone_key)}",
+        "📌 ÜRETİM ÖZETİ",
+        "",
+    ]
     for index, name in enumerate(TEXT_PIPELINE_STEPS):
         lines.append(f"{step_status.get(index, '⚪')} {index + 1}/8 {name}")
     lines += [
         "",
-        f"🎯 İçerik tonu: {TON_LABELS.get(tone_key, tone_key)}",
         "📝 Reels metadata başlığı: " + _compact_report_lines([str(result.get("reels_baslik") or "Üretilmedi")], 120)[0],
         f"🗣️ Gerçek voice mode: {result.get('ses_modu') or 'Bilinmiyor'}",
         f"🎙️ Gerçek TTS sesi: {result.get('ses_modu_sesi') or result.get('kullanilan_ses_modeli') or result.get('secilen_ses_ingilizce') or 'Bilinmiyor'}",

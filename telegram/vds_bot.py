@@ -104,6 +104,16 @@ def edit(chat_id, message_id, text):
         log(f"editMessageText hatası: {exc}")
 
 
+def delete_message(chat_id, message_id):
+    """Geçici Telegram mesajını siler; temizlik hatası işi asla etkilemez."""
+    if not chat_id or not message_id:
+        return
+    try:
+        api("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+    except Exception as exc:
+        log(f"deleteMessage hatası (mesaj temizliği üretimi etkilemez): {exc}")
+
+
 def allowed_chats():
     ham = os.environ.get("ALLOWED_CHAT_IDS", "").strip()
     return {x.strip() for x in ham.split(",") if x.strip()} if ham else None
@@ -401,6 +411,7 @@ def job_calistir(job):
         log(f"Geçici klasör oluşturulamadı: {type(exc).__name__}: {exc}")
         send(chat_id, "❌ Geçici çalışma klasörü oluşturulamadı (VDS diski dolu olabilir).\n\n"
                       "Yer açıldıktan sonra videoyu tekrar gönderebilirsin.")
+        delete_message(chat_id, job.get("progress_message_id"))
         return
     env = dict(os.environ)
     env.update({
@@ -421,8 +432,14 @@ def job_calistir(job):
             # Mesajdaki file_size varsa indirmeye başlamadan sınırı kontrol et
             # (TelegramDosyaLimiti aşağıdaki except bloğunda kullanıcıya iletilir).
             _indirme_boyutunu_dogrula(job.get("file_size"))
-            send(chat_id, "📥 Video indiriliyor...")
-            video_indir(job["file_id"], video_yolu)
+            indirme_mesaji = send(chat_id, "📥 Video indiriliyor...")
+            indirme_mesaji_id = (indirme_mesaji.get("message_id")
+                                 if isinstance(indirme_mesaji, dict) else None)
+            try:
+                video_indir(job["file_id"], video_yolu)
+            finally:
+                # İndirme bildirimi yalnızca indirme sürerken görünür kalsın.
+                delete_message(chat_id, indirme_mesaji_id)
             env["VIDEO_FILES"] = video_yolu.as_posix()
         else:
             env["TEXT_INPUT"] = job["text"]
@@ -446,6 +463,8 @@ def job_calistir(job):
                 video_yolu.unlink(missing_ok=True)
             except OSError:
                 pass
+        # Seçim/kuyruk bildirimi işin tamamlanması veya başarısızlığı sonrası kalkar.
+        delete_message(chat_id, job.get("progress_message_id"))
 
 
 def isci():
@@ -515,6 +534,7 @@ def buton_isle(callback):
         return
     ton = veri[1]
     bekleyen["tone"] = ton
+    bekleyen["progress_message_id"] = message_id
     sira = JOBS.qsize() + (1 if STATE["running"] else 0)
     durum = "⏳ Reels pipeline başlatılıyor..." if sira == 0 else f"⏳ Kuyrukta, önünde {sira} iş var."
     try:

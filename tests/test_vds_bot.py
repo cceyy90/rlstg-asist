@@ -322,3 +322,123 @@ def test_timeout_sigtermi_yoksayan_cocugu_da_oldurur(tmp_path):
             proc.kill()
         except OSError:
             pass
+
+
+# --- Geçici Telegram mesajlarının yaşam döngüsü ----------------------------
+
+def test_job_calistir_indirme_mesajini_indirme_biter_bitmez_siler(monkeypatch, tmp_path):
+    olaylar = []
+    is_klasoru = tmp_path / "job"
+
+    def sahte_mkdtemp(**_kwargs):
+        is_klasoru.mkdir()
+        return str(is_klasoru)
+
+    def sahte_send(chat_id, text, **_kwargs):
+        olaylar.append(("send", text))
+        if text == "📥 Video indiriliyor...":
+            return {"message_id": 202}
+        return None
+
+    def sahte_api(method, params=None, **_kwargs):
+        if method == "deleteMessage":
+            olaylar.append(("delete", params["message_id"]))
+        return True
+
+    monkeypatch.setattr(vds_bot.tempfile, "mkdtemp", sahte_mkdtemp)
+    monkeypatch.setattr(vds_bot, "send", sahte_send)
+    monkeypatch.setattr(vds_bot, "api", sahte_api)
+    monkeypatch.setattr(vds_bot, "video_indir", lambda *_a, **_k: olaylar.append(("download", None)))
+    monkeypatch.setattr(vds_bot, "_worker_calistir", lambda *_a, **_k: olaylar.append(("worker", None)) or 0)
+
+    vds_bot.job_calistir(_video_isi(progress_message_id=101))
+
+    assert ("delete", 202) in olaylar
+    assert olaylar.index(("delete", 202)) < olaylar.index(("worker", None))
+    assert olaylar[-1] == ("delete", 101)
+
+
+def test_indirme_hatasi_iki_gecici_mesaji_da_temizler(monkeypatch, tmp_path):
+    silinenler = []
+    is_klasoru = tmp_path / "job"
+    monkeypatch.setattr(vds_bot.tempfile, "mkdtemp",
+                        lambda **_k: (is_klasoru.mkdir() or str(is_klasoru)))
+
+    def sahte_send(_chat_id, text, **_kwargs):
+        return {"message_id": 202} if text == "📥 Video indiriliyor..." else None
+
+    monkeypatch.setattr(vds_bot, "send", sahte_send)
+    monkeypatch.setattr(vds_bot, "api",
+                        lambda method, params=None, **_k: silinenler.append(params["message_id"])
+                        if method == "deleteMessage" else True)
+    monkeypatch.setattr(vds_bot, "video_indir",
+                        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("download failed")))
+    monkeypatch.setattr(vds_bot, "_worker_calistir",
+                        lambda *_a, **_k: pytest.fail("indirme hatasında worker başlatılmamalı"))
+
+    vds_bot.job_calistir(_video_isi(progress_message_id=101))
+
+    assert silinenler == [202, 101]
+
+
+def test_mesaj_silme_hatasi_uretim_isini_etkilemez(monkeypatch, tmp_path):
+    is_klasoru = tmp_path / "job"
+    monkeypatch.setattr(vds_bot.tempfile, "mkdtemp",
+                        lambda **_k: (is_klasoru.mkdir() or str(is_klasoru)))
+    monkeypatch.setattr(vds_bot, "send",
+                        lambda _chat_id, text, **_k: {"message_id": 202}
+                        if text == "📥 Video indiriliyor..." else None)
+    monkeypatch.setattr(vds_bot, "api",
+                        lambda method, **_k: (_ for _ in ()).throw(RuntimeError("Telegram delete failed"))
+                        if method == "deleteMessage" else True)
+    monkeypatch.setattr(vds_bot, "video_indir", lambda *_a, **_k: None)
+    calisan = []
+    monkeypatch.setattr(vds_bot, "_worker_calistir",
+                        lambda *_a, **_k: calisan.append(True) or 0)
+
+    vds_bot.job_calistir(_video_isi(progress_message_id=101))
+
+    assert calisan == [True]
+
+
+def test_gecici_klasor_olusturma_hatasinda_secim_mesaji_silinir(monkeypatch):
+    silinenler = []
+    monkeypatch.setattr(vds_bot.tempfile, "mkdtemp",
+                        lambda **_k: (_ for _ in ()).throw(OSError(28, "No space left")))
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
+    monkeypatch.setattr(vds_bot, "api",
+                        lambda method, params=None, **_k: silinenler.append(params["message_id"])
+                        if method == "deleteMessage" else True)
+
+    vds_bot.job_calistir({"chat_id": 42, "update_id": "1", "type": "text",
+                          "text": "x", "tone": "dengeli", "progress_message_id": 101})
+
+    assert silinenler == [101]
+
+
+def test_buton_secim_mesaj_id_kuyruk_isine_tasinir(monkeypatch):
+    bekleyen = {"77": {"chat_id": 42, "update_id": "77", "type": "text",
+                       "text": "örnek", "created": time.time()}}
+    kuyruk = []
+
+    class SahteKuyruk:
+        def qsize(self):
+            return 0
+
+        def put(self, job):
+            kuyruk.append(job)
+
+    monkeypatch.setattr(vds_bot, "PENDING", bekleyen)
+    monkeypatch.setattr(vds_bot, "JOBS", SahteKuyruk())
+    monkeypatch.setattr(vds_bot, "STATE", {"running": False})
+    monkeypatch.setattr(vds_bot, "api", lambda *_a, **_k: True)
+    monkeypatch.setattr(vds_bot, "edit", lambda *_a, **_k: None)
+
+    vds_bot.buton_isle({
+        "id": "callback-1",
+        "data": "mode:dengeli:77",
+        "message": {"chat": {"id": 42}, "message_id": 501},
+    })
+
+    assert len(kuyruk) == 1
+    assert kuyruk[0]["progress_message_id"] == 501
