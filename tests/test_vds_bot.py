@@ -414,3 +414,32 @@ def test_gecici_klasor_olusturma_hatasinda_secim_mesaji_silinir(monkeypatch):
                           "text": "x", "tone": "dengeli", "progress_message_id": 101})
 
     assert silinenler == [101]
+
+
+
+def test_buton_secim_mesaj_idisini_kuyruk_isine_tasir(monkeypatch):
+    bekleyen = {"77": {"chat_id": 42, "update_id": "77", "type": "text",
+                       "text": "örnek", "created": time.time()}}
+    kuyruk = []
+
+    class SahteKuyruk:
+        def qsize(self):
+            return 0
+
+        def put(self, job):
+            kuyruk.append(job)
+
+    monkeypatch.setattr(vds_bot, "PENDING", bekleyen)
+    monkeypatch.setattr(vds_bot, "JOBS", SahteKuyruk())
+    monkeypatch.setattr(vds_bot, "STATE", {"running": False})
+    monkeypatch.setattr(vds_bot, "api", lambda *_a, **_k: True)
+    monkeypatch.setattr(vds_bot, "edit", lambda *_a, **_k: None)
+
+    vds_bot.buton_isle({
+        "id": "callback-1",
+        "data": "mode:dengeli:77",
+        "message": {"chat": {"id": 42}, "message_id": 501},
+    })
+
+    assert len(kuyruk) == 1
+    assert kuyruk[0]["progress_message_id"] == 501
