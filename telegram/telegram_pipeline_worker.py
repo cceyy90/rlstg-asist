@@ -814,7 +814,7 @@ def _production_metric_lines(result, timing=None):
             if isinstance(count, int) and not isinstance(count, bool):
                 total_tokens += count
         lines.append(
-            f"📡 Model çağrıları: {sum(profiles.values())} gözlenen | "
+            f"📡 Model çağrıları: {sum(profiles.values())} gözlenen ({shown(usage.get('status'))}) | "
             + ", ".join(f"{name}: {count}" for name, count in sorted(profiles.items()))
             + f" | token: {total_tokens if total_tokens else 'ölçülemedi'}"
         )
