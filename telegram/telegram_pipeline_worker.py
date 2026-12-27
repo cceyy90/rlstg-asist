@@ -2042,6 +2042,21 @@ def process_text(text):
             delivery_errors.append(detail)
             log(f"⚠️ Text-mode final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
+        # If page one was placed before a later page failed, refresh that
+        # existing page with the truthful failed state instead of sending a duplicate.
+        if report_message_ids:
+            try:
+                failed_report = _text_final_report(
+                    step_status, warnings, [*errors, *delivery_errors], result, tone_key,
+                    delivery_status, timing=_worker_timing(log),
+                )
+                _update_final_report(report_message_ids, failed_report, log=log)
+            except Exception as refresh_exc:
+                detail = f"Yedek rapor güncellemesi: {type(refresh_exc).__name__}: {str(refresh_exc)[:180]}"
+                delivery_errors.append(detail)
+                delivery_status["final_report"] = "failed"
+                log(f"⚠️ Yedek rapor güncellenemedi: {type(refresh_exc).__name__}: {str(refresh_exc)[:180]}")
+
     result["telegram_delivery_status"] = dict(delivery_status)
     errors.extend(delivery_errors)
     run_status = "telegram_delivery_error" if delivery_errors else "success"
