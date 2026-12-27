@@ -1915,6 +1915,28 @@ def process_text(text):
     }
     delivery_errors = []
 
+    # Text mode follows the same report-first contract as video mode. Publish
+    # the report while every asset is still honestly marked as pending.
+    _worker_finish_details(log)
+    log.flush_progress()
+    result["stage_results"] = _worker_detail_snapshot(log)
+    _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=True, qa_pass=result.get("qa_pass"))
+    result["telegram_delivery_status"] = dict(delivery_status)
+    report_message_ids = []
+    try:
+        report_message_ids = _timed_action(
+            log,
+            "Telegram text-only final rapor mesajı",
+            lambda: _send_final_report(
+                loading_id,
+                _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=_worker_timing(log)),
+            ),
+        )
+        delivery_status["final_report"] = "delivered"
+    except Exception as exc:
+        delivery_status["final_report"] = "failed"
+        log(f"⚠️ Text-mode final rapor ilk gönderimde başarısız: {type(exc).__name__}: {str(exc)[:180]}")
+
     _worker_stage(log, "delivery", "running")
     caption_message = _text_caption_message(caption, hashtags)
     if caption_message and not _social_quarantined(result, "caption"):
@@ -1973,22 +1995,36 @@ def process_text(text):
         delivery_status["tts_wave"] = "not_available"
 
     _worker_stage(log, "delivery", "warning" if delivery_errors else "done")
-    _worker_finish_details(log)
-    log.flush_progress()
     result["stage_results"] = _worker_detail_snapshot(log)
+    result["telegram_delivery_status"] = dict(delivery_status)
     _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=True, qa_pass=result.get("qa_pass"))
     errors.extend(delivery_errors)
-    delivery_status["final_report"] = "pending"
-    try:
-        final_report = _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=_worker_timing(log))
-        _timed_action(log, "Telegram text-only final raporu", lambda: _send_final_report(loading_id, final_report))
+
+    final_report = _text_final_report(
+        step_status, warnings, [*errors, *delivery_errors], result, tone_key,
+        delivery_status, timing=_worker_timing(log),
+    )
+    if report_message_ids:
+        try:
+            _update_final_report(report_message_ids, final_report, log=log)
+        except Exception as exc:
+            delivery_status["final_report"] = "failed"
+            detail = f"Final rapor güncellemesi: {type(exc).__name__}: {str(exc)[:180]}"
+            errors.append(detail)
+            delivery_errors.append(detail)
+            log(f"⚠️ Text-mode final rapor güncellenemedi: {type(exc).__name__}: {str(exc)[:180]}")
+    else:
+        # If the report could not be placed first, preserve delivery and send
+        # one final report afterwards rather than blocking or dropping assets.
         delivery_status["final_report"] = "delivered"
-    except Exception as exc:
-        delivery_status["final_report"] = "failed"
-        detail = f"Final rapor: {type(exc).__name__}: {str(exc)[:180]}"
-        errors.append(detail)
-        delivery_errors.append(detail)
-        log(f"⚠️ Text-mode final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
+        try:
+            _timed_action(log, "Telegram text-only final raporu (yedek)", lambda: _send_final_report(loading_id, final_report))
+        except Exception as exc:
+            delivery_status["final_report"] = "failed"
+            detail = f"Final rapor: {type(exc).__name__}: {str(exc)[:180]}"
+            errors.append(detail)
+            delivery_errors.append(detail)
+            log(f"⚠️ Text-mode final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
     run_status = "telegram_delivery_error" if delivery_errors else "success"
     _write_pipeline_result(
