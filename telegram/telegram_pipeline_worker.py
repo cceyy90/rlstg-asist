@@ -786,11 +786,46 @@ def _production_metric_lines(result, timing=None):
     if production is None:
         production = measured_timing.get("pipeline_seconds")
     lines = [
-        f"⏱️ Üretim: {seconds(production)} | duvar: {seconds(measured_timing.get('wall_time_seconds'))} | "
+        f"⏱️ Üretim: {seconds(production)} | toplam duvar: {seconds(measured_timing.get('wall_time_seconds'))} | "
         f"format: {shown(metrics.get('selected_format'))} | segment: {shown(metrics.get('segment_count'))} | TTS Part: {shown(tts.get('tts_part_count'))}",
         f"🎙️ TTS: {shown(tts.get('status'))} | model: {shown(tts.get('model'))} | fallback: {shown(fallback.get('status'))} | "
         f"API: {seconds(tts.get('api_seconds'))} | WAV hazırlık: {seconds(tts.get('wav_preparation_seconds'))} | WAV: {seconds(tts.get('wav_duration_seconds'))}",
     ]
+    stages = measured_timing.get("stages") if isinstance(measured_timing.get("stages"), list) else []
+    if stages:
+        stage_summary = " | ".join(
+            f"{item.get('name', 'Aşama')}: {seconds(item.get('seconds'))}"
+            for item in stages if isinstance(item, dict)
+        )
+        if stage_summary:
+            lines.append("🧭 Aşama süreleri: " + stage_summary)
+    records = usage.get("records") if isinstance(usage.get("records"), list) else []
+    if records:
+        profiles, models, total_tokens = {}, set(), 0
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            profile = str(record.get("profile") or "unknown")
+            profiles[profile] = profiles.get(profile, 0) + 1
+            if record.get("model"):
+                models.add(str(record["model"]))
+            token_data = record.get("usage") if isinstance(record.get("usage"), dict) else {}
+            count = token_data.get("total_token_count")
+            if isinstance(count, int) and not isinstance(count, bool):
+                total_tokens += count
+        lines.append(
+            f"📡 Model çağrıları: {sum(profiles.values())} gözlenen | "
+            + ", ".join(f"{name}: {count}" for name, count in sorted(profiles.items()))
+            + f" | token: {total_tokens if total_tokens else 'ölçülemedi'}"
+        )
+        if models:
+            lines.append("🤖 Kullanılan modeller: " + ", ".join(sorted(models)))
+        if usage.get("dropped"):
+            lines.append(f"⚠️ Kullanım kaydı tamponundan düşen kayıt: {usage.get('dropped')}")
+    lines.append(
+        "ℹ️ SDK içi otomatik tekrarlar: "
+        + ("bilinmiyor" if usage.get("sdk_internal_retries") is None else str(usage.get("sdk_internal_retries")))
+    )
     if silence:
         lines.append(f"🔇 WAV sessizlik: {shown(silence.get('internal_count'))} iç | {seconds(silence.get('internal_total_seconds'))} | token: {shown(usage.get('status'))} | maliyet: {shown(cost.get('status'))}")
     else:
@@ -955,7 +990,7 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
         *([_duo_aday_satiri(result)] if _duo_aday_satiri(result) else []),
         f"🎚️ Senkron: {result.get('sync_note') or _senkron_varsayilani(result)}",
     ]
-    lines += ["", "📚 İÇERİK VE KALİTE", *_compact_report_lines(_content_report_lines(result))]
+    lines += ["", "📚 İÇERİK VE KALİTE", *_content_report_lines(result)]
     qa_lines = _qa_issue_lines(result.get("qa_result"))
     if qa_lines:
         lines += ["", "🔍 QA BULGULARI"] + qa_lines
@@ -968,7 +1003,7 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     editorial_lines = _editorial_trace_lines(result)
     if editorial_lines:
         lines += ["", *editorial_lines]
-    lines += ["", "🎬 MEDYA VE TESLİMAT", *_compact_report_lines(_stage_report_lines(result), 180),
+    lines += ["", "🎬 MEDYA VE TESLİMAT", *_stage_report_lines(result),
               "📦 TELEGRAM TESLİMATI (RAPORDAN SONRA)", *_video_delivery_lines(result.get("telegram_delivery_status"))]
     if input_media:
         lines.append(f"📥 Input: {input_media.get('width','?')}x{input_media.get('height','?')} | {input_media.get('fps',0):.3f} FPS | {input_media.get('duration',0):.2f}s")
@@ -984,7 +1019,7 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     except Exception:
         pass
     lines += [f"⚠️ Uyarı: {len(warnings)}", f"❌ Hata: {len(errors)}"]
-    media_lines = _compact_report_lines(_extract_media_lines(warnings), 220)
+    media_lines = _extract_media_lines(warnings)
     if media_lines:
         lines += ["", "🎥 MEDYA TEŞHİSİ"] + media_lines
     metric_lines = _production_metric_lines(result, timing)
@@ -994,9 +1029,9 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
         # Media diagnostics already appear once in their dedicated section.
         remaining_warnings = [x for x in warnings if not str(x).startswith(("📐 ", "🎚️ "))]
         if remaining_warnings:
-            lines += ["", "⚠️ UYARILAR"] + _compact_report_lines([f"• {x}" for x in remaining_warnings], 260)
+            lines += ["", "⚠️ UYARILAR"] + [f"• {x}" for x in remaining_warnings]
     if errors:
-        lines += ["", "❌ HATALAR"] + _compact_report_lines([f"• {x}" for x in errors], 300)
+        lines += ["", "❌ HATALAR"] + [f"• {x}" for x in errors]
     return "\n".join(lines)
 
 
