@@ -416,8 +416,7 @@ def test_gecici_klasor_olusturma_hatasinda_secim_mesaji_silinir(monkeypatch):
     assert silinenler == [101]
 
 
-
-def test_buton_secim_mesaj_idisini_kuyruk_isine_tasir(monkeypatch):
+def test_buton_secim_mesaj_id_kuyruk_isine_tasinir(monkeypatch):
     bekleyen = {"77": {"chat_id": 42, "update_id": "77", "type": "text",
                        "text": "örnek", "created": time.time()}}
     kuyruk = []
