@@ -139,10 +139,10 @@ def test_stage_progress_edits_existing_message_without_sending_new_messages():
 
 def test_delivery_report_refresh_never_creates_pages_after_assets():
     logs = []
-    with patch.object(worker, "_telegram_report_parts", return_value=[("1/2\\n", "first"), ("2/2\\n", "second")]), \\
-         patch.object(worker, "edit_message") as edit, \\
+    with patch.object(worker, "_telegram_report_parts", return_value=[("1/2\n", "first"), ("2/2\n", "second")]), \
+         patch.object(worker, "edit_message") as edit, \
          patch.object(worker, "send_message") as send:
         worker._update_final_report([42], "updated", log=logs.append)
-    edit.assert_called_once_with(42, "1/2\\nfirst")
+    edit.assert_called_once_with(42, "1/2\nfirst")
     send.assert_not_called()
     assert any("yeni sayfa gönderilmedi" in line for line in logs)
