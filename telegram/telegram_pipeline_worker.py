@@ -1272,7 +1272,6 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
         lines.append(f"{step_status.get(index, '⚪')} {index + 1}/8 {name}")
     lines += [
         "",
-        f"🎯 İçerik tonu: {TON_LABELS.get(tone_key, tone_key)}",
         "📝 Reels metadata başlığı: " + _compact_report_lines([str(result.get("reels_baslik") or "Üretilmedi")], 120)[0],
         f"🗣️ Gerçek voice mode: {result.get('ses_modu') or 'Bilinmiyor'}",
         f"🎙️ Gerçek TTS sesi: {result.get('ses_modu_sesi') or result.get('kullanilan_ses_modeli') or result.get('secilen_ses_ingilizce') or 'Bilinmiyor'}",
