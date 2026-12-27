@@ -179,7 +179,6 @@ class TelegramTeslimTests(unittest.TestCase):
 def test_text_mode_sends_report_before_assets_and_updates_it_in_place():
     events = []
     logger = _Log()
-    delivery = {}
 
     def send_initial(_text):
         return {"result": {"message_id": 7}}
