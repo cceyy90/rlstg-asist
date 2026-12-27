@@ -228,3 +228,25 @@ def test_telegram_delivery_failure_is_not_duplicated_as_general_warning():
     assert "⚠️ Uyarı: 0" in report
     assert "❌ Hata: 1" in report
     assert report.count("RuntimeError: 413") == 1
+
+
+def test_send_final_report_keeps_partial_page_ids_when_a_later_page_fails():
+    captured_ids = []
+
+    def fail_second_page(_text):
+        raise RuntimeError("Telegram second page failed")
+
+    with patch.object(worker, "_telegram_report_parts", return_value=[
+        ("1/2\n", "first page"),
+        ("2/2\n", "second page"),
+    ]), patch.object(worker, "edit_message") as edit, patch.object(
+        worker, "send_message", side_effect=fail_second_page,
+    ):
+        with pytest.raises(RuntimeError, match="second page failed"):
+            worker._send_final_report(
+                42, "report",
+                on_page_sent=captured_ids.append,
+            )
+
+    edit.assert_called_once_with(42, "1/2\nfirst page")
+    assert captured_ids == [42]

@@ -850,7 +850,7 @@ def _editorial_trace_lines(result):
     lines = [
         f"🧭 Editorial seçim: index={index} | {trace.get('selected_name') or 'Bilinmiyor'} "
         f"({trace.get('selected_category') or 'Bilinmiyor'}) | puan={score} | en yüksek={highest} | fark={gap} | {trace.get('status') or 'unknown'}",
-        f"🧭 Seçim gerekçesi: {_compact_report_lines([_scrub(trace.get('selection_rationale') or 'Bilinmiyor')], max_chars=180)[0]}",
+        f"🧭 Seçim gerekçesi: {(_compact_report_lines([_scrub(trace.get('selection_rationale') or 'Bilinmiyor')], max_chars=180) or ['Bilinmiyor'])[0]}",
         "ℹ️ Tekrar riski: model tahmini; yayın geçmişi verilmedi.",
     ]
     codes = trace.get("diagnostics")
@@ -1184,8 +1184,11 @@ def _telegram_report_parts(text, limit=TELEGRAM_TEXT_LIMIT):
         reserve = needed
 
 
-def _send_final_report(message_id, text):
-    """Edit the progress message into report page one, then send later pages."""
+def _send_final_report(message_id, text, on_page_sent=None):
+    """Edit the progress message into report page one, then send later pages.
+
+    on_page_sent lets text-only delivery retain IDs if a later page fails.
+    """
     # Reserve room for up to three concise Telegram delivery errors that are
     # only known after assets are sent. The final refresh then fits existing
     # report messages and cannot hide its trailing error section.
@@ -1194,11 +1197,16 @@ def _send_final_report(message_id, text):
         return []
     edit_message(message_id, pages[0][0] + pages[0][1])
     sent_ids = [message_id]
+    if callable(on_page_sent):
+        on_page_sent(message_id)
     for header, body in pages[1:]:
         response = send_message(header + body)
         message = (response or {}).get("result") or {}
         if message.get("message_id"):
-            sent_ids.append(message["message_id"])
+            page_id = message["message_id"]
+            sent_ids.append(page_id)
+            if callable(on_page_sent):
+                on_page_sent(page_id)
     return sent_ids
 
 
@@ -1906,57 +1914,78 @@ def process_text(text):
     elif not (result.get("ses_basarili") and result.get("ses_dosyasi") and os.path.isfile(result.get("ses_dosyasi"))):
         step_status[7] = "⚠️"
 
+    caption_message = _text_caption_message(caption, hashtags)
+    title_message = _format_title_options(result.get("kapak_basliklari") or [])
+    if _kapak_dogrulanmadi(result):
+        title_message += "\n\n⚠️ Kapak başlığı doğrulanmadı; bunlar yalnızca alternatiflerdir."
+    thread_message = _threads_message(threads)
+    voiceover_message = _text_voiceover_message(result)
+    tts_path = result.get("ses_dosyasi")
+    caption_quarantined = _social_quarantined(result, "caption")
+    threads_quarantined = _social_quarantined(result, "threads")
+    tts_available = bool(result.get("ses_basarili") and tts_path and os.path.isfile(tts_path))
     delivery_status = {
-        "caption": "pending",
+        "caption": "pending" if caption_message and not caption_quarantined else ("quarantined" if caption_quarantined else "not_available"),
         "title_options": "pending",
-        "threads": "pending",
-        "voiceover": "pending",
-        "tts_wave": "pending",
+        "threads": "pending" if thread_message and not threads_quarantined else ("quarantined" if threads_quarantined else "not_available"),
+        "voiceover": "pending" if voiceover_message else "not_available",
+        "tts_wave": "pending" if tts_available else "not_available",
+        "final_report": "pending",
     }
     delivery_errors = []
 
+    # Text mode follows the same report-first contract as video mode. Publish
+    # the report while every asset is still honestly marked as pending.
+    _worker_finish_details(log)
+    log.flush_progress()
+    result["stage_results"] = _worker_detail_snapshot(log)
+    _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=True, qa_pass=result.get("qa_pass"))
+    result["telegram_delivery_status"] = dict(delivery_status)
+    report_message_ids = []
+    try:
+        report_message_ids = _timed_action(
+            log,
+            "Telegram text-only final rapor mesajı",
+            lambda: _send_final_report(
+                loading_id,
+                _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=_worker_timing(log)),
+                on_page_sent=lambda message_id: report_message_ids.append(message_id) if message_id not in report_message_ids else None,
+            ),
+        )
+        delivery_status["final_report"] = "delivered"
+    except Exception as exc:
+        delivery_status["final_report"] = "failed"
+        log(f"⚠️ Text-mode final rapor ilk gönderimde başarısız: {type(exc).__name__}: {str(exc)[:180]}")
+
     _worker_stage(log, "delivery", "running")
-    caption_message = _text_caption_message(caption, hashtags)
-    if caption_message and not _social_quarantined(result, "caption"):
+    if caption_message and not caption_quarantined:
         _deliver_text_asset(
             "caption", "caption + hashtag",
             lambda: _timed_action(log, "Telegram caption + hashtag", lambda: _send_telegram_text(caption_message)),
             delivery_status, delivery_errors, log,
         )
-    else:
-        delivery_status["caption"] = "quarantined" if _social_quarantined(result, "caption") else "not_available"
 
-    title_message = _format_title_options(result.get("kapak_basliklari") or [])
-    if _kapak_dogrulanmadi(result):
-        title_message += "\n\n⚠️ Kapak başlığı doğrulanmadı; bunlar yalnızca alternatiflerdir."
     _deliver_text_asset(
         "title_options", "kapak başlığı alternatifleri",
         lambda: _timed_action(log, "Telegram kapak başlığı alternatifleri", lambda: _send_telegram_text(title_message)),
         delivery_status, delivery_errors, log,
     )
 
-    thread_message = _threads_message(threads)
-    if thread_message and not _social_quarantined(result, "threads"):
+    if thread_message and not threads_quarantined:
         _deliver_text_asset(
             "threads", "Threads metni",
             lambda: _timed_action(log, "Telegram Threads metni", lambda: _send_telegram_text(thread_message)),
             delivery_status, delivery_errors, log,
         )
-    else:
-        delivery_status["threads"] = "quarantined" if _social_quarantined(result, "threads") else "not_available"
 
-    voiceover_message = _text_voiceover_message(result)
     if voiceover_message:
         _deliver_text_asset(
             "voiceover", "seslendirme metni",
             lambda: _timed_action(log, "Telegram seslendirme metni", lambda: _send_telegram_text(voiceover_message)),
             delivery_status, delivery_errors, log,
         )
-    else:
-        delivery_status["voiceover"] = "not_available"
 
-    tts_path = result.get("ses_dosyasi")
-    if result.get("ses_basarili") and tts_path and os.path.isfile(tts_path):
+    if tts_available:
         _deliver_text_asset(
             "tts_wave", "TTS WAV dosyası",
             lambda: _timed_action(
@@ -1969,27 +1998,67 @@ def process_text(text):
             ),
             delivery_status, delivery_errors, log,
         )
-    else:
-        delivery_status["tts_wave"] = "not_available"
 
     _worker_stage(log, "delivery", "warning" if delivery_errors else "done")
-    _worker_finish_details(log)
-    log.flush_progress()
     result["stage_results"] = _worker_detail_snapshot(log)
+    result["telegram_delivery_status"] = dict(delivery_status)
     _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=True, qa_pass=result.get("qa_pass"))
-    errors.extend(delivery_errors)
-    delivery_status["final_report"] = "pending"
-    try:
-        final_report = _text_final_report(step_status, warnings, errors, result, tone_key, delivery_status, timing=_worker_timing(log))
-        _timed_action(log, "Telegram text-only final raporu", lambda: _send_final_report(loading_id, final_report))
-        delivery_status["final_report"] = "delivered"
-    except Exception as exc:
-        delivery_status["final_report"] = "failed"
-        detail = f"Final rapor: {type(exc).__name__}: {str(exc)[:180]}"
-        errors.append(detail)
-        delivery_errors.append(detail)
-        log(f"⚠️ Text-mode final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
+    if report_message_ids:
+        try:
+            final_report = _text_final_report(
+                step_status, warnings, [*errors, *delivery_errors], result, tone_key,
+                delivery_status, timing=_worker_timing(log),
+            )
+            _update_final_report(report_message_ids, final_report, log=log)
+        except Exception as exc:
+            delivery_status["final_report"] = "failed"
+            detail = f"Final rapor güncellemesi: {type(exc).__name__}: {str(exc)[:180]}"
+            delivery_errors.append(detail)
+            log(f"⚠️ Text-mode final rapor güncellenemedi: {type(exc).__name__}: {str(exc)[:180]}")
+    else:
+        # If the report could not be placed first, preserve delivery and send
+        # one final report afterwards rather than blocking or dropping assets.
+        delivery_status["final_report"] = "pending"
+        try:
+            final_report = _text_final_report(
+                step_status, warnings, [*errors, *delivery_errors], result, tone_key,
+                delivery_status, timing=_worker_timing(log),
+            )
+            fallback_ids = _timed_action(
+                log,
+                "Telegram text-only final raporu (yedek)",
+                lambda: _send_final_report(
+                    loading_id,
+                    final_report,
+                    on_page_sent=lambda message_id: report_message_ids.append(message_id) if message_id not in report_message_ids else None,
+                ),
+            )
+            if fallback_ids:
+                report_message_ids = list(dict.fromkeys([*report_message_ids, *fallback_ids]))
+                delivery_status["final_report"] = "delivered"
+        except Exception as exc:
+            delivery_status["final_report"] = "failed"
+            detail = f"Final rapor: {type(exc).__name__}: {str(exc)[:180]}"
+            delivery_errors.append(detail)
+            log(f"⚠️ Text-mode final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
+        # If page one was placed before a later page failed, refresh that
+        # existing page with the truthful failed state instead of sending a duplicate.
+        if report_message_ids:
+            try:
+                failed_report = _text_final_report(
+                    step_status, warnings, [*errors, *delivery_errors], result, tone_key,
+                    delivery_status, timing=_worker_timing(log),
+                )
+                _update_final_report(report_message_ids, failed_report, log=log)
+            except Exception as refresh_exc:
+                detail = f"Yedek rapor güncellemesi: {type(refresh_exc).__name__}: {str(refresh_exc)[:180]}"
+                delivery_errors.append(detail)
+                delivery_status["final_report"] = "failed"
+                log(f"⚠️ Yedek rapor güncellenemedi: {type(refresh_exc).__name__}: {str(refresh_exc)[:180]}")
+
+    result["telegram_delivery_status"] = dict(delivery_status)
+    errors.extend(delivery_errors)
     run_status = "telegram_delivery_error" if delivery_errors else "success"
     _write_pipeline_result(
         _pipeline_result_document(

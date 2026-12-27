@@ -226,9 +226,9 @@ class PipelineResultDiagnosticsTests(unittest.TestCase):
             self.assertTrue(any("KAPAK BAŞLIĞI ALTERNATİFLERİ" in item for item in sent_messages))
             self.assertTrue(any("Bu örnek seslendirme metnidir." in item for item in sent_messages))
             self.assertEqual(send_document.call_count, 1)
-            self.assertEqual(len(edited_reports), 1)
-            self.assertIn("TEXT-ONLY PIPELINE RAPORU", edited_reports[0])
-            self.assertIn("8/8", edited_reports[0])
+            self.assertEqual(len(edited_reports), 2)
+            self.assertIn("TEXT-ONLY PIPELINE RAPORU", edited_reports[-1])
+            self.assertIn("8/8", edited_reports[-1])
 
             document = written_documents[0]
             self.assertEqual(document["run_status"], "telegram_delivery_error")
