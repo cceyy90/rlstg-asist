@@ -315,23 +315,6 @@ def edit_message(message_id, text):
     return r.json()
 
 
-def delete_message(message_id):
-    """Delete only a message id created by this worker in the configured chat."""
-    if not message_id:
-        return False
-    response = requests.post(
-        f"{_base()}/deleteMessage",
-        data={"chat_id": _chat_id(), "message_id": int(message_id)},
-        timeout=30,
-    )
-    if not response.ok:
-        raise _telegram_api_hatasi(response, "deleteMessage")
-    payload = response.json()
-    if payload.get("ok") is not True:
-        raise RuntimeError("Telegram deleteMessage başarısız.")
-    return True
-
-
 def send_video(path, caption):
     caption = str(caption or "")
     if len(caption) > TELEGRAM_VIDEO_CAPTION_LIMIT:
@@ -1435,19 +1418,6 @@ def _setup_env(steps, loading_id):
     log.mark_production_end = mark_production_end
     log.timing_snapshot = timing_snapshot
     return step_status, warnings, errors, tone_key, selected_tone, log, progress
-
-
-def _cleanup_auxiliary_messages(message_ids, log=None):
-    """Best-effort cleanup of transient messages created by this pipeline only."""
-    for message_id in sorted(set(message_ids or [])):
-        try:
-            delete_message(message_id)
-        except Exception as exc:
-            if callable(log):
-                try:
-                    log(f"⚠️ Geçici Telegram mesajı silinemedi (id={message_id}): {type(exc).__name__}")
-                except Exception:
-                    pass
 
 
 def _ensure_social_outputs(result, warnings):
