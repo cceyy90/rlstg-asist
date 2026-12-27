@@ -1909,7 +1909,7 @@ def process_text(text):
     caption_message = _text_caption_message(caption, hashtags)
     title_message = _format_title_options(result.get("kapak_basliklari") or [])
     if _kapak_dogrulanmadi(result):
-        title_message += "\\n\\n⚠️ Kapak başlığı doğrulanmadı; bunlar yalnızca alternatiflerdir."
+        title_message += "\n\n⚠️ Kapak başlığı doğrulanmadı; bunlar yalnızca alternatiflerdir."
     thread_message = _threads_message(threads)
     voiceover_message = _text_voiceover_message(result)
     tts_path = result.get("ses_dosyasi")
