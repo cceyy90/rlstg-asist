@@ -104,9 +104,12 @@ class MediaSyncCalculationTests(unittest.TestCase):
                 output.write_bytes(b"rendered")
                 return SimpleNamespace(returncode=0, stderr="")
 
-            with patch("core.media._ffprobe_bilgi_al", side_effect=probe), \\
-                 patch("core.media._kapakli_senkron_komutu", return_value=["ffmpeg"]) as command, \\
-                 patch("core.media.subprocess.run", side_effect=fake_render):
+            with patch("core.media._ffprobe_bilgi_al", side_effect=probe):
+                with patch("core.media._kapakli_senkron_komutu", return_value=["ffmpeg"]) as command:
+                    with patch("core.media.subprocess.run", side_effect=fake_render):
+                        self.assertTrue(video_ve_sesi_birlestir(
+                            str(video), str(wav), str(output), logs.append, kapak={"enabled": True},
+                        ))
                 self.assertTrue(video_ve_sesi_birlestir(
                     str(video), str(wav), str(output), logs.append, kapak={"enabled": True},
                 ))
