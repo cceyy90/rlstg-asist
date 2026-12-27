@@ -92,7 +92,9 @@ def test_failed_delivery_does_not_hide_or_prevent_other_assets(monkeypatch, tmp_
     assert document["qa_pass"] is True
     assert len(report_updates) == 1
     assert "❌ HATALAR" in report_updates[0]
-    assert f"Telegram {asset}: RuntimeError:" in report_updates[0]
+    expected_label = {"video": "Telegram video", "caption": "Telegram Caption",
+                      "threads": "Telegram Threads metni"}[asset]
+    assert f"{expected_label}: RuntimeError:" in report_updates[0]
 
 
 def test_delivery_report_does_not_claim_threads_publication():
