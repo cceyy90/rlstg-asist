@@ -895,7 +895,7 @@ def _stage_report_lines(result):
     labels = {"candidates": "Aday üretimi ve seçimi", "writer": "Writer", "critic": "Critic", "caption": "Caption üretimi", "threads": "Threads metni üretimi", "qa": "QA", "tts": "TTS", "wav": "WAV süre kontrolü", "vertical": "Dikey kompozisyon",
               "cover": "Kapak", "subtitles": "Altyazı", "render": "FFmpeg render",
               "fallback": "Yedek render", "media": "Medya kontrolü",
-              "compression": "Telegram boyut kontrolü", "delivery": "Telegram teslimatı"}
+              "compression": "Telegram boyut kontrolü"}
     states = {"pending": "⏳ Bekliyor", "running": "🔄 Çalışıyor", "done": "✅ Tamamlandı",
               "warning": "⚠️ Uyarıyla tamamlandı", "skipped": "⏭️ Atlandı", "failed": "❌ Başarısız"}
     stages = result.get("stage_results") if isinstance(result.get("stage_results"), dict) else {}
