@@ -1998,8 +1998,6 @@ def process_text(text):
     result["stage_results"] = _worker_detail_snapshot(log)
     result["telegram_delivery_status"] = dict(delivery_status)
     _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=True, qa_pass=result.get("qa_pass"))
-    errors.extend(delivery_errors)
-
     final_report = _text_final_report(
         step_status, warnings, [*errors, *delivery_errors], result, tone_key,
         delivery_status, timing=_worker_timing(log),
@@ -2026,6 +2024,7 @@ def process_text(text):
             delivery_errors.append(detail)
             log(f"⚠️ Text-mode final rapor gönderilemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
+    errors.extend(delivery_errors)
     run_status = "telegram_delivery_error" if delivery_errors else "success"
     _write_pipeline_result(
         _pipeline_result_document(
