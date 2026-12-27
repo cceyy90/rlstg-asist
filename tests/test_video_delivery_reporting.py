@@ -54,6 +54,7 @@ def video_worker(monkeypatch, tmp_path, report_failure=None, failed_asset=None):
     monkeypatch.setattr(worker, "video_duration", lambda *_: 30)
     monkeypatch.setattr(worker, "_telegram_video_boyutunu_dogrula_ve_sikistir", lambda path, *_: path)
     monkeypatch.setattr(worker, "_send_video_with_fallback", send_video)
+    monkeypatch.setattr(worker, "_send_final_report", lambda *_: calls.append("report"))
     monkeypatch.setattr(worker, "_write_pipeline_result", lambda doc, *_: documents.append(doc))
     if report_failure == "build":
         monkeypatch.setattr(worker, "_final_report", Mock(side_effect=ValueError("build failed")))
@@ -67,7 +68,8 @@ def video_worker(monkeypatch, tmp_path, report_failure=None, failed_asset=None):
 def test_report_failure_does_not_repeat_or_fail_video_production(monkeypatch, tmp_path, failure):
     pipeline, calls, document = video_worker(monkeypatch, tmp_path, report_failure=failure)
     pipeline.assert_called_once()
-    assert calls[:3] == ["video", "caption", "threads"]
+    expected = ["video", "caption", "threads"] if failure == "build" else ["report", "video", "caption", "threads"]
+    assert calls == expected
     assert document["run_status"] == "success"
     assert document["telegram_delivery_status"] == {
         "video": "delivered", "caption": "delivered", "threads": "delivered", "final_report": "failed"}
@@ -77,7 +79,7 @@ def test_report_failure_does_not_repeat_or_fail_video_production(monkeypatch, tm
 def test_failed_delivery_does_not_hide_or_prevent_other_assets(monkeypatch, tmp_path, asset):
     pipeline, calls, document = video_worker(monkeypatch, tmp_path, failed_asset=asset)
     pipeline.assert_called_once()
-    assert calls[:3] == ["video", "caption", "threads"]
+    assert calls == ["report", "video", "caption", "threads"]
     statuses = document["telegram_delivery_status"]
     assert statuses[asset] == "failed"
     for other in {"video", "caption", "threads"} - {asset}:
