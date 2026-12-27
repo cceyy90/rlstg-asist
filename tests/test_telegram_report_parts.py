@@ -127,3 +127,12 @@ def test_production_health_report_includes_stage_time_and_observed_usage():
 def test_duplicate_diagnostics_are_counted_not_silently_dropped():
     lines = worker._deduplicate_report_lines(["timeout", "timeout", "429", "timeout"])
     assert lines == ["timeout (tekrar: 3)", "429"]
+
+def test_stage_progress_edits_existing_message_without_sending_new_messages():
+    with patch.object(worker, "edit_message") as edit, patch.object(worker, "send_message") as send:
+        _, _, _, _, _, log, _ = worker._setup_env(worker.PIPELINE_STEPS, 77)
+        log.stage("writer", "done")
+        log.flush_progress()
+        edit.assert_called_once()
+        assert edit.call_args.args[0] == 77
+        send.assert_not_called()
