@@ -1330,8 +1330,6 @@ def _setup_env(steps, loading_id):
         detailed_steps = {k: v for k, v in detailed_steps.items() if k in {"candidates", "writer", "critic", "caption", "threads", "qa", "tts", "wav", "delivery"}}
     detail_status = {key: ("pending", "") for key in detailed_steps}
     detail_lock = threading.RLock()
-    auxiliary_message_ids = set()
-    auxiliary_ids_lock = threading.RLock()
     symbols = {"pending": "⏳ Bekliyor", "running": "🔄 Çalışıyor", "done": "✅ Tamamlandı",
                "warning": "⚠️ Uyarıyla tamamlandı", "skipped": "⏭️ Atlandı", "failed": "❌ Başarısız"}
     editor = _LoadingEditor(
@@ -1364,15 +1362,7 @@ def _setup_env(steps, loading_id):
             lines.extend(f"{symbols[state]} · {label}" + (f" — {note}" if note else "")
                          for key, label in detailed_steps.items()
                          for state, note in [detail_status[key]])
-            response = send_message("\n".join(lines))
-            message = (response or {}).get("result") or {}
-            if message.get("message_id"):
-                with auxiliary_ids_lock:
-                    auxiliary_message_ids.add(message["message_id"])
-
-    def auxiliary_snapshot():
-        with auxiliary_ids_lock:
-            return set(auxiliary_message_ids)
+            editor.submit("\n".join(lines))
 
     def finish_details():
         with detail_lock:
@@ -1447,7 +1437,6 @@ def _setup_env(steps, loading_id):
         log("=" * 72)
 
     log.stage = stage
-    log.auxiliary_message_ids = auxiliary_snapshot
     log.finish_details = finish_details
     log.detail_snapshot = detail_snapshot
     log.finish_timing = finish_timing
