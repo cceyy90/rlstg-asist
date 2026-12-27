@@ -312,6 +312,24 @@ def edit_message(message_id, text):
     r = requests.post(f"{_base()}/editMessageText", data={"chat_id": _chat_id(), "message_id": message_id, "text": text}, timeout=60)
     if not r.ok:
         raise _telegram_api_hatasi(r, "editMessageText")
+    return r.json()
+
+
+def delete_message(message_id):
+    """Delete only a message id created by this worker in the configured chat."""
+    if not message_id:
+        return False
+    response = requests.post(
+        f"{_base()}/deleteMessage",
+        data={"chat_id": _chat_id(), "message_id": int(message_id)},
+        timeout=30,
+    )
+    if not response.ok:
+        raise _telegram_api_hatasi(response, "deleteMessage")
+    payload = response.json()
+    if payload.get("ok") is not True:
+        raise RuntimeError("Telegram deleteMessage başarısız.")
+    return True
 
 
 def send_video(path, caption):
@@ -876,9 +894,34 @@ def _video_delivery_lines(delivery):
     if not isinstance(delivery, dict):
         return []
     labels = {"video": "Video", "caption": "Caption", "threads": "Threads metni (Telegram)", "final_report": "Final rapor"}
-    states = {"pending": "⏳ Bekliyor", "delivered": "✅ Gönderildi", "failed": "❌ Gönderilemedi",
+    states = {"pending": "📤 Rapor sonrasında gönderilecek", "delivered": "✅ Gönderildi", "failed": "❌ Gönderilemedi",
               "not_available": "⏭️ Üretilmedi", "quarantined": "⛔ Karantinada; gönderilmedi"}
     return [f"• {label}: {states.get(delivery.get(key), 'Bilinmiyor')}" for key, label in labels.items()]
+
+
+def _compact_report_lines(lines, max_chars=520):
+    """Bound verbose diagnostics while preserving their identity and leading context."""
+    compact = []
+    for line in lines:
+        value = str(line).strip()
+        if not value:
+            continue
+        compact.append(value if len(value) <= max_chars else value[:max_chars - 1].rstrip() + "…")
+    return compact
+
+
+def _report_sections(lines):
+    """Group report text by headings so Telegram pages break only between sections."""
+    sections, current = [], []
+    headings = ("📌 ", "📚 ", "🔍 ", "🎬 ", "🧩 ", "🧭 ", "🎥 ", "⏱️ ", "⚠️ ", "❌ ")
+    for line in lines:
+        if line.startswith(headings) and current:
+            sections.append("\n".join(current).strip())
+            current = []
+        current.append(line)
+    if current:
+        sections.append("\n".join(current).strip())
+    return [section for section in sections if section]
 
 
 def _final_report(step_status, warnings, errors, result, tone_key, kullanici_notu="", timing=None):
@@ -912,7 +955,7 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
         *([_duo_aday_satiri(result)] if _duo_aday_satiri(result) else []),
         f"🎚️ Senkron: {result.get('sync_note') or _senkron_varsayilani(result)}",
     ]
-    lines += ["", "📚 İÇERİK VE KALİTE", *_content_report_lines(result)]
+    lines += ["", "📚 İÇERİK VE KALİTE", *_compact_report_lines(_content_report_lines(result))]
     qa_lines = _qa_issue_lines(result.get("qa_result"))
     if qa_lines:
         lines += ["", "🔍 QA BULGULARI"] + qa_lines
@@ -925,7 +968,8 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     editorial_lines = _editorial_trace_lines(result)
     if editorial_lines:
         lines += ["", *editorial_lines]
-    lines += ["", "🎬 MEDYA VE TESLİMAT", *_stage_report_lines(result), *_video_delivery_lines(result.get("telegram_delivery_status"))]
+    lines += ["", "🎬 MEDYA VE TESLİMAT", *_compact_report_lines(_stage_report_lines(result), 180),
+              "📦 TELEGRAM TESLİMATI (RAPORDAN SONRA)", *_video_delivery_lines(result.get("telegram_delivery_status"))]
     if input_media:
         lines.append(f"📥 Input: {input_media.get('width','?')}x{input_media.get('height','?')} | {input_media.get('fps',0):.3f} FPS | {input_media.get('duration',0):.2f}s")
     if output_media:
@@ -940,21 +984,24 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     except Exception:
         pass
     lines += [f"⚠️ Uyarı: {len(warnings)}", f"❌ Hata: {len(errors)}"]
-    media_lines = _extract_media_lines(warnings)
+    media_lines = _compact_report_lines(_extract_media_lines(warnings), 220)
     if media_lines:
         lines += ["", "🎥 MEDYA TEŞHİSİ"] + media_lines
     metric_lines = _production_metric_lines(result, timing)
     if metric_lines:
         lines += ["", *metric_lines]
     if warnings:
-        lines += ["", "⚠️ UYARILAR"] + [f"• {x}" for x in warnings]
+        # Media diagnostics already appear once in their dedicated section.
+        remaining_warnings = [x for x in warnings if not str(x).startswith(("📐 ", "🎚️ "))]
+        if remaining_warnings:
+            lines += ["", "⚠️ UYARILAR"] + _compact_report_lines([f"• {x}" for x in remaining_warnings], 260)
     if errors:
-        lines += ["", "❌ HATALAR"] + [f"• {x}" for x in errors]
+        lines += ["", "❌ HATALAR"] + _compact_report_lines([f"• {x}" for x in errors], 300)
     return "\n".join(lines)
 
 
 def _telegram_text_chunks(text, limit=TELEGRAM_TEXT_LIMIT):
-    """Lossless plain-text chunks; count UTF-16 units conservatively for Telegram."""
+    """Lossless chunks preferring line/word boundaries; count UTF-16 code units."""
     if limit < 2:
         raise ValueError("Telegram parça sınırı en az 2 olmalı.")
     remaining = str(text or "")
@@ -973,33 +1020,56 @@ def _telegram_text_chunks(text, limit=TELEGRAM_TEXT_LIMIT):
             if split_at < end // 2:
                 split_at = remaining.rfind(" ", 0, end + 1)
             if split_at > 0:
-                end = min(split_at, end)
+                end = split_at
         chunks.append(remaining[:end])
         remaining = remaining[end:]
     return chunks
 
 
-def _send_final_report(message_id, text):
-    """Edit the progress message for part one, then send remaining plain-text parts.
-
-    Reserve header space and recompute if the number of digits changes. Exceptions
-    propagate so callers can record a partial delivery rather than claim success.
-    """
+def _telegram_report_parts(text, limit=TELEGRAM_TEXT_LIMIT):
+    """Pack complete semantic sections into pages; split only oversized sections."""
     reserve = 16
     while True:
-        parts = _telegram_text_chunks(text, TELEGRAM_TEXT_LIMIT - reserve)
-        total = len(parts)
-        if not parts:
-            return
+        page_limit = limit - reserve
+        sections = _report_sections(str(text or "").splitlines())
+        bodies, current = [], ""
+        for section in sections:
+            candidate = (current + "\n\n" + section).strip() if current else section
+            if len(candidate.encode("utf-16-le")) // 2 <= page_limit:
+                current = candidate
+                continue
+            if current:
+                bodies.append(current)
+                current = ""
+            if len(section.encode("utf-16-le")) // 2 <= page_limit:
+                current = section
+            else:
+                pieces = _telegram_text_chunks(section, page_limit)
+                bodies.extend(pieces[:-1])
+                current = pieces[-1] if pieces else ""
+        if current:
+            bodies.append(current)
+        total = len(bodies)
         headers = [f"{i}/{total}\n" for i in range(1, total + 1)]
-        required = max(len(header) for header in headers)
-        if required <= reserve:
-            break
-        reserve = required
-    edit_message(message_id, headers[0] + parts[0])
-    for header, part in zip(headers[1:], parts[1:]):
-        send_message(header + part)
+        needed = max((len(header) for header in headers), default=0)
+        if needed <= reserve:
+            return list(zip(headers, bodies))
+        reserve = needed
 
+
+def _send_final_report(message_id, text):
+    """Edit the progress message into report page one, then send later pages."""
+    pages = _telegram_report_parts(text)
+    if not pages:
+        return []
+    edit_message(message_id, pages[0][0] + pages[0][1])
+    sent_ids = [message_id]
+    for header, body in pages[1:]:
+        response = send_message(header + body)
+        message = (response or {}).get("result") or {}
+        if message.get("message_id"):
+            sent_ids.append(message["message_id"])
+    return sent_ids
 
 def _send_telegram_text(text):
     """Send all parts of a long result; `send_message` must never truncate it."""
