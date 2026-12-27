@@ -931,7 +931,11 @@ def _video_delivery_lines(delivery):
     labels = {"video": "Video", "caption": "Caption", "threads": "Threads metni (Telegram)"}
     states = {"pending": "📤 Raporun ardından gönderilecek", "delivered": "✅ Gönderildi", "failed": "❌ Gönderilemedi",
               "not_available": "⏭️ Üretilmedi", "quarantined": "⛔ Karantinada; gönderilmedi"}
-    return [f"• {label}: {states.get(delivery.get(key), 'Bilinmiyor')}" for key, label in labels.items()]
+    lines = [f"• {label}: {states.get(delivery.get(key), 'Bilinmiyor')}" for key, label in labels.items()]
+    failed = [label for key, label in labels.items() if delivery.get(key) == "failed"]
+    if failed:
+        lines.append("❌ Telegram teslimatında başarısız: " + ", ".join(failed))
+    return lines
 
 
 def _compact_report_lines(lines, max_chars=520):
@@ -1127,14 +1131,10 @@ def _update_final_report(message_ids, text, log=None):
     """Refresh already-sent report pages in place; never move them behind assets."""
     ids = list(message_ids or [])
     pages = _telegram_report_parts(text)
-    for index, (header, body) in enumerate(pages):
-        if index < len(ids):
-            edit_message(ids[index], header + body)
-        else:
-            response = send_message(header + body)
-            message = (response or {}).get("result") or {}
-            if message.get("message_id"):
-                ids.append(message["message_id"])
+    if len(pages) > len(ids) and callable(log):
+        log("⚠️ Teslimat sonrası rapor sayfa sayısı arttı; mesaj sırası bozulmasın diye yeni sayfa gönderilmedi.")
+    for index, (header, body) in enumerate(pages[:len(ids)]):
+        edit_message(ids[index], header + body)
     for message_id in ids[len(pages):]:
         try:
             delete_message(message_id)
@@ -1753,7 +1753,6 @@ def process(path):
                             delivery_status, delivery_errors, log)
     else:
         delivery_status["threads"] = "quarantined" if _social_quarantined(result, "threads") else "not_available"
-    errors.extend(delivery_errors)
     _worker_stage(log, "delivery", "warning" if delivery_errors else "done", "Varlık bazlı sonuçlar aşağıda")
     result["stage_results"] = _worker_detail_snapshot(log)
     result["telegram_delivery_status"] = dict(delivery_status)
@@ -1769,6 +1768,7 @@ def process(path):
             delivery_status["final_report"] = "failed"
             log(f"⚠️ Final rapor teslimat sonuçlarıyla güncellenemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
+    errors.extend(delivery_errors)
     _write_pipeline_result(
         _pipeline_result_document(
             orijinal.name, tone_key, result=result, warnings=warnings, errors=errors,
