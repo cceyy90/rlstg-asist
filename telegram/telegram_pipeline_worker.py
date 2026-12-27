@@ -1110,7 +1110,7 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     media_lines = _deduplicate_report_lines(media_lines)
     remaining_warnings = [x for x in warnings if not str(x).startswith(("📐 ", "🎚️ "))]
     remaining_warnings = _deduplicate_report_lines(remaining_warnings)
-    report_errors = _compact_report_lines(_deduplicate_report_lines(errors), max_chars=360)
+    report_errors = _compact_report_lines(_deduplicate_report_lines(errors), max_chars=120)
     lines += [f"⚠️ Uyarı: {len(remaining_warnings)}", f"❌ Hata: {len(report_errors)}"]
     if media_lines:
         lines += ["", "🎥 MEDYA TEŞHİSİ"] + media_lines
@@ -1183,7 +1183,10 @@ def _telegram_report_parts(text, limit=TELEGRAM_TEXT_LIMIT):
 
 def _send_final_report(message_id, text):
     """Edit the progress message into report page one, then send later pages."""
-    pages = _telegram_report_parts(text)
+    # Reserve room for up to three concise Telegram delivery errors that are
+    # only known after assets are sent. The final refresh then fits existing
+    # report messages and cannot hide its trailing error section.
+    pages = _telegram_report_parts(text, limit=TELEGRAM_TEXT_LIMIT - 420)
     if not pages:
         return []
     edit_message(message_id, pages[0][0] + pages[0][1])
@@ -1289,7 +1292,7 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
     for key, label in delivery_labels.items():
         lines.append(f"• {label}: {display_status.get(delivery_status.get(key), 'Bilinmiyor')}")
     report_warnings = _deduplicate_report_lines(warnings)
-    report_errors = _compact_report_lines(_deduplicate_report_lines(errors), max_chars=360)
+    report_errors = _compact_report_lines(_deduplicate_report_lines(errors), max_chars=120)
     lines += [f"⚠️ Uyarı: {len(report_warnings)}", f"❌ Hata: {len(report_errors)}"]
     metric_lines = _production_metric_lines(result, timing)
     if metric_lines:
