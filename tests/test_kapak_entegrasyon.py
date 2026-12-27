@@ -183,8 +183,10 @@ def test_text_mode_sends_report_before_assets_and_updates_it_in_place():
     def send_initial(_text):
         return {"result": {"message_id": 7}}
 
-    def send_report(message_id, report):
+    def send_report(message_id, report, on_page_sent=None):
         events.append(("report", message_id, report))
+        if callable(on_page_sent):
+            on_page_sent(message_id)
         return [7]
 
     def update_report(message_ids, report, log=None):
