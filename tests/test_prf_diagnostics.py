@@ -435,7 +435,7 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual("unknown", partial["production_metrics"]["cost"]["status"])
         for report in (_final_report({}, [], [], {}, "dengeli", timing={"production_seconds": 5, "wall_time_seconds": 6}),
                        _text_final_report({}, [], [], {}, "dengeli", {}, timing={"production_seconds": 5, "wall_time_seconds": 6})):
-            self.assertIn("Üretim: 5.00s | duvar: 6.00s", report)
+            self.assertIn("Üretim: 5.00s | toplam duvar: 6.00s", report)
             self.assertIn("maliyet: unknown", report)
             self.assertIn("WAV sessizlik: ?", report)
 
