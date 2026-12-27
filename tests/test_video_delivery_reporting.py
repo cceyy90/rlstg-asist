@@ -59,7 +59,10 @@ def video_worker(monkeypatch, tmp_path, report_failure=None, failed_asset=None):
     if report_failure == "build":
         monkeypatch.setattr(worker, "_final_report", Mock(side_effect=ValueError("build failed")))
     if report_failure == "send":
-        monkeypatch.setattr(worker, "_send_final_report", Mock(side_effect=RuntimeError("send failed")))
+        def fail_report(*_args):
+            calls.append("report")
+            raise RuntimeError("send failed")
+        monkeypatch.setattr(worker, "_send_final_report", Mock(side_effect=fail_report))
     worker.process(source)
     return pipeline, calls, documents[0]
 
