@@ -209,3 +209,11 @@ def test_content_report_does_not_repeat_full_caption_or_threads_text():
 def test_compact_report_lines_truncate_at_word_boundary():
     result = worker._compact_report_lines(["Başlangıç çok uzun kelime devam"], max_chars=20)
     assert result == ["Başlangıç çok uzun…"]
+
+
+def test_qa_fail_overrides_successful_stage_execution_in_numbered_steps():
+    status = {}
+    worker._sync_pipeline_step_status(
+        status, {"qa": {"status": "done"}}, qa_pass=False,
+    )
+    assert status[6] == "🔴"
