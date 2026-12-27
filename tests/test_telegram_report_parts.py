@@ -89,14 +89,14 @@ def test_text_report_build_error_does_not_abort_completed_pipeline():
     assert documents[0]["telegram_delivery_status"]["final_report"] == "failed"
 
 def test_report_pages_keep_headings_and_sections_together():
-    text = "📊 RAPOR\\n📌 ÖZET\\nözet\\n\\n📚 KALİTE\\n" + ("kalite satırı\\n" * 300) + "\\n🎬 MEDYA\\nmedya"
+    text = "📊 RAPOR\n📌 ÖZET\nözet\n\n📚 KALİTE\n" + ("kalite satırı\n" * 300) + "\n🎬 MEDYA\nmedya"
     pages = worker._telegram_report_parts(text, limit=700)
     assert len(pages) >= 2
     reconstructed = []
     for header, body in pages:
         assert len((header + body).encode("utf-16-le")) // 2 <= 700
         reconstructed.append(body)
-    joined = "\\n\\n".join(reconstructed)
+    joined = "\n\n".join(reconstructed)
     assert "📌 ÖZET" in joined
     assert "📚 KALİTE" in joined
     assert "🎬 MEDYA" in joined
@@ -118,7 +118,7 @@ def test_production_health_report_includes_stage_time_and_observed_usage():
             "cost": {"status": "unknown"}
         }
     })
-    joined = "\\n".join(lines)
+    joined = "\n".join(lines)
     assert "Forensic: 3.50s" in joined
     assert "Model çağrıları: 1 gözlenen" in joined
     assert "token: 123" in joined
