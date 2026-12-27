@@ -989,7 +989,7 @@ def _report_sections(lines):
     return [section for section in sections if section]
 
 
-def _sync_pipeline_step_status(step_status, stage_results, text_mode=False):
+def _sync_pipeline_step_status(step_status, stage_results, text_mode=False, qa_pass=None):
     """Reflect actual detailed-stage outcomes in the numbered production checklist."""
     groups = [
         (3, ("candidates", "writer", "critic")),
@@ -1023,6 +1023,11 @@ def _sync_pipeline_step_status(step_status, stage_results, text_mode=False):
         else:
             status = "done"
         step_status[index] = symbols[status]
+    # QA can finish executing normally while its quality verdict is FAIL.
+    if qa_pass is False:
+        step_status[6] = "🔴"
+    elif qa_pass is True and step_status.get(6) not in {"⚠️", "🔴"}:
+        step_status[6] = "🟢"
 
 
 def _deduplicate_report_lines(lines):
@@ -1043,7 +1048,7 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     errors = [_scrub(x) for x in (errors or [])]
     lines = ["📊 PIPELINE RAPORU", "📌 ÜRETİM ÖZETİ", ""]
     stage_results = result.get("stage_results") if isinstance(result.get("stage_results"), dict) else {}
-    _sync_pipeline_step_status(step_status, stage_results, text_mode=False)
+    _sync_pipeline_step_status(step_status, stage_results, text_mode=False, qa_pass=result.get("qa_pass"))
     for i, name in enumerate(PIPELINE_STEPS):
         lines.append(f"{step_status.get(i, '⚪')} {i+1}/{len(PIPELINE_STEPS)} {name}")
     input_media = result.get("input_media") or {}
@@ -1822,7 +1827,7 @@ def process(path):
     _worker_stage(log, "delivery", "warning" if delivery_errors else "done", "Varlık bazlı sonuçlar aşağıda")
     result["stage_results"] = _worker_detail_snapshot(log)
     result["telegram_delivery_status"] = dict(delivery_status)
-    _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=False)
+    _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=False, qa_pass=result.get("qa_pass"))
     if report_message_ids:
         try:
             _update_final_report(
@@ -1962,7 +1967,7 @@ def process_text(text):
     _worker_finish_details(log)
     log.flush_progress()
     result["stage_results"] = _worker_detail_snapshot(log)
-    _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=True)
+    _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=True, qa_pass=result.get("qa_pass"))
     errors.extend(delivery_errors)
     delivery_status["final_report"] = "pending"
     try:
