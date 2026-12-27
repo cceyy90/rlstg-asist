@@ -904,7 +904,9 @@ def _content_report_lines(result):
         if _social_quarantined(result, key):
             lines.append(f"⛔ {label}: karantinada; gönderilmedi")
         elif result.get("qa_pass") is True and value:
-            lines.append(f"📝 {label}: {_scrub(str(value))}")
+            # Full text is delivered in its own Telegram message; the report only
+            # records availability to avoid duplicating long social copy.
+            lines.append(f"📝 {label}: üretildi; ayrı mesaj olarak teslim edilecek")
     return lines
 
 
@@ -939,28 +941,74 @@ def _video_delivery_lines(delivery):
 
 
 def _compact_report_lines(lines, max_chars=520):
-    """Bound verbose diagnostics while preserving their identity and leading context."""
+    """Shorten verbose report lines at a word boundary without hiding the truncation."""
     compact = []
     for line in lines:
         value = str(line).strip()
         if not value:
             continue
-        compact.append(value if len(value) <= max_chars else value[:max_chars - 1].rstrip() + "…")
+        if len(value) > max_chars:
+            cut = value.rfind(" ", 0, max_chars - 1)
+            if cut < max_chars // 2:
+                cut = max_chars - 1
+            value = value[:cut].rstrip() + "…"
+        compact.append(value)
     return compact
 
 
 def _report_sections(lines):
-    """Group report text by headings so Telegram pages break only between sections."""
+    """Split only at actual section headings, never at emoji-prefixed detail rows."""
+    headings = {
+        "📊 PIPELINE RAPORU", "📌 ÜRETİM ÖZETİ", "📚 İÇERİK VE KALİTE",
+        "🔍 QA BULGULARI", "🎬 ADAY SEÇİMİ", "🎬 MEDYA VE TESLİMAT",
+        "📦 TELEGRAM TESLİMATI (RAPORDAN SONRA)", "🎥 MEDYA TEŞHİSİ",
+        "⚠️ UYARILAR", "❌ HATALAR", "📦 TELEGRAM TESLİMAT DURUMU",
+    }
     sections, current = [], []
-    headings = ("📊 ", "📌 ", "📚 ", "🔍 ", "🎬 ", "🧩 ", "🧭 ", "🎥 ", "📦 ", "⏱️ ", "⚠️ ", "❌ ")
     for line in lines:
-        if line.startswith(headings) and current:
+        if line in headings and current:
             sections.append("\n".join(current).strip())
             current = []
         current.append(line)
     if current:
         sections.append("\n".join(current).strip())
     return [section for section in sections if section]
+
+
+def _sync_pipeline_step_status(step_status, stage_results, text_mode=False):
+    """Reflect actual detailed-stage outcomes in the numbered production checklist."""
+    groups = [
+        (3, ("candidates", "writer", "critic")),
+        (4, ("caption",)),
+        (5, ("threads",)),
+        (6, ("qa",)),
+        (7, ("tts", "wav")),
+        (8, ("vertical", "cover", "subtitles", "render", "fallback", "media", "compression")),
+    ]
+    symbols = {"done": "🟢", "warning": "⚠️", "failed": "🔴", "skipped": "⏭️", "running": "🔄", "pending": "⚪"}
+    for index, keys in groups:
+        if text_mode and index == 8:
+            continue
+        states = [
+            stage_results.get(key, {}).get("status")
+            for key in keys if isinstance(stage_results.get(key), dict)
+        ]
+        states = [state for state in states if state in symbols]
+        if not states:
+            continue
+        if "failed" in states:
+            status = "failed"
+        elif "warning" in states:
+            status = "warning"
+        elif "running" in states:
+            status = "running"
+        elif "pending" in states:
+            status = "pending"
+        elif all(state == "skipped" for state in states):
+            status = "skipped"
+        else:
+            status = "done"
+        step_status[index] = symbols[status]
 
 
 def _deduplicate_report_lines(lines):
@@ -980,6 +1028,8 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     warnings = [_scrub(x) for x in (warnings or [])]
     errors = [_scrub(x) for x in (errors or [])]
     lines = ["📊 PIPELINE RAPORU", "📌 ÜRETİM ÖZETİ", ""]
+    stage_results = result.get("stage_results") if isinstance(result.get("stage_results"), dict) else {}
+    _sync_pipeline_step_status(step_status, stage_results, text_mode=False)
     for i, name in enumerate(PIPELINE_STEPS):
         lines.append(f"{step_status.get(i, '⚪')} {i+1}/{len(PIPELINE_STEPS)} {name}")
     input_media = result.get("input_media") or {}
@@ -1035,23 +1085,23 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
                 lines.append("⚠️ Telegram limit aşıldı; otomatik sıkıştırma uygulandıysa yukarıdaki uyarılara bak.")
     except Exception:
         pass
-    lines += [f"⚠️ Uyarı: {len(warnings)}", f"❌ Hata: {len(errors)}"]
     media_lines = _extract_media_lines(warnings)
     sync_note = str(result.get("sync_note") or "")
     media_lines = [line for line in media_lines if str(line) != sync_note]
     media_lines = _deduplicate_report_lines(media_lines)
+    remaining_warnings = [x for x in warnings if not str(x).startswith(("📐 ", "🎚️ "))]
+    remaining_warnings = _deduplicate_report_lines(remaining_warnings)
+    report_errors = _compact_report_lines(_deduplicate_report_lines(errors), max_chars=360)
+    lines += [f"⚠️ Uyarı: {len(remaining_warnings)}", f"❌ Hata: {len(report_errors)}"]
     if media_lines:
         lines += ["", "🎥 MEDYA TEŞHİSİ"] + media_lines
     metric_lines = _production_metric_lines(result, timing)
     if metric_lines:
         lines += ["", *metric_lines]
-    if warnings:
-        # Media diagnostics already appear once in their dedicated section.
-        remaining_warnings = [x for x in warnings if not str(x).startswith(("📐 ", "🎚️ "))]
-        if remaining_warnings:
-            lines += ["", "⚠️ UYARILAR"] + [f"• {x}" for x in _deduplicate_report_lines(remaining_warnings)]
-    if errors:
-        lines += ["", "❌ HATALAR"] + [f"• {x}" for x in _deduplicate_report_lines(errors)]
+    if remaining_warnings:
+        lines += ["", "⚠️ UYARILAR"] + [f"• {x}" for x in _compact_report_lines(remaining_warnings, max_chars=520)]
+    if report_errors:
+        lines += ["", "❌ HATALAR"] + [f"• {x}" for x in report_errors]
     return "\n".join(lines)
 
 
@@ -1219,14 +1269,16 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
     }
     for key, label in delivery_labels.items():
         lines.append(f"• {label}: {display_status.get(delivery_status.get(key), 'Bilinmiyor')}")
-    lines += [f"⚠️ Uyarı: {len(warnings)}", f"❌ Hata: {len(errors)}"]
+    report_warnings = _deduplicate_report_lines(warnings)
+    report_errors = _compact_report_lines(_deduplicate_report_lines(errors), max_chars=360)
+    lines += [f"⚠️ Uyarı: {len(report_warnings)}", f"❌ Hata: {len(report_errors)}"]
     metric_lines = _production_metric_lines(result, timing)
     if metric_lines:
         lines += ["", *metric_lines]
-    if warnings:
-        lines += ["", "⚠️ UYARILAR"] + [f"• {item}" for item in warnings]
-    if errors:
-        lines += ["", "❌ HATALAR"] + [f"• {item}" for item in errors]
+    if report_warnings:
+        lines += ["", "⚠️ UYARILAR"] + [f"• {item}" for item in _compact_report_lines(report_warnings, max_chars=520)]
+    if report_errors:
+        lines += ["", "❌ HATALAR"] + [f"• {item}" for item in report_errors]
     return "\n".join(lines)
 
 
@@ -1756,11 +1808,12 @@ def process(path):
     _worker_stage(log, "delivery", "warning" if delivery_errors else "done", "Varlık bazlı sonuçlar aşağıda")
     result["stage_results"] = _worker_detail_snapshot(log)
     result["telegram_delivery_status"] = dict(delivery_status)
+    _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=False)
     if report_message_ids:
         try:
             _update_final_report(
                 report_message_ids,
-                _final_report(step_status, warnings, errors, result, tone_key,
+                _final_report(step_status, warnings, [*errors, *delivery_errors], result, tone_key,
                               kullanici_notu=user_video_note, timing=_worker_timing(log)),
                 log=log,
             )
@@ -1895,6 +1948,7 @@ def process_text(text):
     _worker_finish_details(log)
     log.flush_progress()
     result["stage_results"] = _worker_detail_snapshot(log)
+    _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=True)
     errors.extend(delivery_errors)
     delivery_status["final_report"] = "pending"
     try:
