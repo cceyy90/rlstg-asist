@@ -196,7 +196,7 @@ def test_report_section_splitter_does_not_split_detail_rows_by_emoji():
 
 
 def test_content_report_does_not_repeat_full_caption_or_threads_text():
-    report = "\\n".join(worker._content_report_lines({
+    report = "\n".join(worker._content_report_lines({
         "qa_pass": True,
         "reels_aciklamasi": "uzun caption metni",
         "threads_aciklamasi": "uzun threads metni",
