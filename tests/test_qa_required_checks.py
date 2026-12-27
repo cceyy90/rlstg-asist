@@ -511,6 +511,7 @@ def test_eksik_kontrol_karantinasi_text_worker_teslimatinda_uygulanir(tmp_path, 
     assert not any("YASAK" in message for message in sent)
     assert any(("Güvenli Threads" if asset == "caption" else "Güvenli caption") in message for message in sent)
     assert "Karantinada; gönderilmedi" in reports[0]
+    assert "Karantinada; gönderilmedi" in reports[-1]
     assert documents[0][asset] == ""
     assert documents[0]["telegram_delivery_status"][asset] == "quarantined"
 
