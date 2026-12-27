@@ -1108,7 +1108,10 @@ def _final_report(step_status, warnings, errors, result, tone_key, kullanici_not
     sync_note = str(result.get("sync_note") or "")
     media_lines = [line for line in media_lines if str(line) != sync_note]
     media_lines = _deduplicate_report_lines(media_lines)
-    remaining_warnings = [x for x in warnings if not str(x).startswith(("📐 ", "🎚️ "))]
+    remaining_warnings = [
+        x for x in warnings
+        if not str(x).startswith(("📐 ", "🎚️ ", "⚠️ Telegram teslimat başarısız ("))
+    ]
     remaining_warnings = _deduplicate_report_lines(remaining_warnings)
     report_errors = _compact_report_lines(_deduplicate_report_lines(errors), max_chars=100)
     lines += [f"⚠️ Uyarı: {len(remaining_warnings)}", f"❌ Hata: {len(report_errors)}"]
@@ -1291,7 +1294,10 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
     }
     for key, label in delivery_labels.items():
         lines.append(f"• {label}: {display_status.get(delivery_status.get(key), 'Bilinmiyor')}")
-    report_warnings = _deduplicate_report_lines(warnings)
+    report_warnings = _deduplicate_report_lines([
+        item for item in warnings
+        if not str(item).startswith("⚠️ Telegram teslimat başarısız (")
+    ])
     report_errors = _compact_report_lines(_deduplicate_report_lines(errors), max_chars=100)
     lines += [f"⚠️ Uyarı: {len(report_warnings)}", f"❌ Hata: {len(report_errors)}"]
     metric_lines = _production_metric_lines(result, timing)
