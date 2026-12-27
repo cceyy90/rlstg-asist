@@ -176,5 +176,49 @@ class TelegramTeslimTests(unittest.TestCase):
         self.assertEqual({"saniye": 2.0, "kare_kaynagi": "model"}, belgeler[0]["kapak"])
 
 
+def test_text_mode_sends_report_before_assets_and_updates_it_in_place():
+    events = []
+    logger = _Log()
+    delivery = {}
+
+    def send_initial(_text):
+        return {"result": {"message_id": 7}}
+
+    def send_report(message_id, report):
+        events.append(("report", message_id, report))
+        return [7]
+
+    def update_report(message_ids, report, log=None):
+        events.append(("report_update", list(message_ids), report))
+        return message_ids
+
+    def deliver(key, _label, _callback, status, _errors, _log):
+        events.append(("asset", key))
+        status[key] = "delivered"
+
+    with patch.object(worker, "send_message", side_effect=send_initial), \
+         patch.object(worker, "_setup_env", return_value=({}, [], [], "dengeli", "dengeli", logger, lambda *a, **k: None)), \
+         patch.object(worker, "metin_pipeline_calistir", return_value={"qa_pass": True}), \
+         patch.object(worker, "_ensure_social_outputs", return_value=("caption", ["tag"], "threads")), \
+         patch.object(worker, "_worker_stage"), \
+         patch.object(worker, "_worker_finish_details"), \
+         patch.object(worker, "_worker_detail_snapshot", return_value={}), \
+         patch.object(worker, "_sync_pipeline_step_status"), \
+         patch.object(worker, "_mark_production_end"), \
+         patch.object(worker, "_deliver_text_asset", side_effect=deliver), \
+         patch.object(worker, "_text_final_report", side_effect=lambda *a, **k: repr(a[5].copy())), \
+         patch.object(worker, "_send_final_report", side_effect=send_report), \
+         patch.object(worker, "_update_final_report", side_effect=update_report), \
+         patch.object(worker, "_write_pipeline_result"):
+        worker.process_text("test metni")
+
+    assert [event[0] for event in events] == [
+        "report", "asset", "asset", "asset", "report_update",
+    ]
+    assert events[0][2].find("'caption': 'pending'") >= 0
+    assert events[-1][2].find("'caption': 'delivered'") >= 0
+    assert events[-1][2].find("'threads': 'delivered'") >= 0
+
+
 if __name__ == "__main__":
     unittest.main()
