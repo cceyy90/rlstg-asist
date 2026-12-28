@@ -673,6 +673,18 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
         qa_state = {"overall": "PASS", "regeneration_targets": []}
         caption_state = {"reels_aciklamasi": "Açıklama", "reels_hashtagleri": []}
         threads_state = {"threads_aciklamasi": "Threads"}
+
+        # Simulate a worker interruption after TTS is durably stored but before QA.
+        with patch("core.controlled_pipeline.pipeline_core._arka_planda", return_value=object()), \
+             patch("core.controlled_pipeline.pipeline_core._caption_state_normalize", side_effect=RuntimeError("worker restart")):
+            with pytest.raises(RuntimeError):
+                flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
+        interrupted = store.read(sid)
+        assert interrupted["status"] == "HATA_KURTARILABILIR"
+        resumed_session = flow.resume(sid, interrupted["revision"])
+        assert resumed_session["status"] == "C_CALISIYOR"
+        tts_calls_before_resume = len(agentic.call_args_list)
+
         with patch("core.controlled_pipeline.pipeline_core._arka_planda", return_value=object()), \
              patch("core.controlled_pipeline.pipeline_core._threads_future_sonucu", return_value=(threads_state, "threads-model")), \
              patch("core.controlled_pipeline.pipeline_core._caption_state_normalize", return_value=caption_state), \
@@ -687,6 +699,7 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
              patch("core.controlled_pipeline.pipeline_core._kapak_qa_durumunu_uygula", return_value=(reels_state, qa_state)), \
              patch("core.controlled_pipeline.pipeline_core._kapak_qa_adayi", return_value={"ust": "TEST KAPAK", "alt": "Alt başlık"}):
             cover_result = flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
+        assert len(agentic.call_args_list) == tts_calls_before_resume
         assert cover_result["manifest"]["status"] == "KAPAK_BEKLIYOR"
         assert agentic.call_args_list[1].kwargs["approved_checkpoint"] == checkpoint
 
