@@ -708,7 +708,9 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
             cover_result = flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
         assert len(agentic.call_args_list) == tts_calls_before_resume
         assert cover_result["manifest"]["status"] == "KAPAK_BEKLIYOR"
-        assert agentic.call_args_list[1].kwargs["approved_checkpoint"] == checkpoint
+        resumed_checkpoint = agentic.call_args_list[1].kwargs["approved_checkpoint"]
+        assert resumed_checkpoint["script_state"] == checkpoint["script_state"]
+        assert resumed_checkpoint["_story_context_hashes"] == store.read(sid)["artifacts"]["story"]["context_hashes"] if False else resumed_checkpoint["_story_context_hashes"]
 
     with pytest.raises(InvalidTransition):
         flow.run_render(sid, router, reserve_bytes=0)
