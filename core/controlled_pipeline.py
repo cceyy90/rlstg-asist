@@ -107,6 +107,22 @@ class ControlledPipeline:
         ):
             raise SessionError(f"Güncel {approval_key} onayı doğrulanamadı.")
 
+    def _verify_cover_binding(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        cover = self._load_json(manifest["session_id"], "cover")
+        reels_record = (manifest.get("artifacts") or {}).get("reels_state")
+        if (
+            not isinstance(reels_record, dict)
+            or cover.get("reels_state_hash") != reels_record.get("sha256")
+            or self.store._verified_named_artifact(
+                manifest, "reels_state", cover.get("reels_state_hash")
+            ) != "reels_state"
+        ):
+            raise SessionError("Onaylanan kapak, render edilecek reels_state ile eşleşmiyor.")
+        reels_state = self._load_json(manifest["session_id"], "reels_state")
+        if cover.get("selected") != pipeline_core._kapak_qa_adayi(reels_state):
+            raise SessionError("Render kapak seçimi, onaylanan kapak artifact'iyle aynı değil.")
+        return cover
+
     def _require_text_approval(self, manifest: dict[str, Any]) -> None:
         approval = (manifest.get("approvals") or {}).get("text")
         text_hash = approval.get("text_hash") if isinstance(approval, dict) else None
@@ -352,6 +368,7 @@ class ControlledPipeline:
             except SessionError:
                 existing_cover = existing_qa = None
             if existing_cover is not None and isinstance(existing_qa, dict) and existing_qa.get("overall") == "PASS":
+                self._verify_cover_binding(current_manifest)
                 manifest = self.store.transition(session_id, self.store.read(session_id)["revision"], "KAPAK_BEKLIYOR")
                 return {"manifest": manifest, "qa_pass": True, "cover": existing_cover}
 
@@ -538,6 +555,7 @@ class ControlledPipeline:
 
         try:
             self._require_artifact_approval(manifest, "cover", "cover")
+            self._verify_cover_binding(manifest)
             # A completed render artifact is safe to reuse after a worker restart.
             try:
                 existing_video = self._artifact_path(manifest, "final_video")
@@ -557,19 +575,8 @@ class ControlledPipeline:
             self._require_artifact_approval(manifest, "cover", "cover")
             story = self._load_json(session_id, "story")
             self._verify_story_context(manifest, story)
-            cover = self._load_json(session_id, "cover")
-            reels_record = (manifest.get("artifacts") or {}).get("reels_state")
-            if (
-                not isinstance(reels_record, dict)
-                or cover.get("reels_state_hash") != reels_record.get("sha256")
-                or self.store._verified_named_artifact(
-                    manifest, "reels_state", cover.get("reels_state_hash")
-                ) != "reels_state"
-            ):
-                raise SessionError("Onaylanan kapak, render edilecek reels_state ile eşleşmiyor.")
+            cover = self._verify_cover_binding(manifest)
             reels_state = self._load_json(session_id, "reels_state")
-            if cover.get("selected") != pipeline_core._kapak_qa_adayi(reels_state):
-                raise SessionError("Render kapak seçimi, onaylanan kapak artifact'iyle aynı değil.")
             duo_plan = self._load_json(session_id, "duo_plan")
             duo_script = self._load_json(session_id, "duo_script")
             caption_state = self._load_json(session_id, "caption_state")
