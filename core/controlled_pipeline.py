@@ -110,10 +110,16 @@ class ControlledPipeline:
     def _require_text_approval(self, manifest: dict[str, Any]) -> None:
         approval = (manifest.get("approvals") or {}).get("text")
         text_hash = approval.get("text_hash") if isinstance(approval, dict) else None
+        checkpoint = (manifest.get("artifacts") or {}).get("script_checkpoint")
         if (
             not approval
             or approval.get("artifact_name") != "text"
             or approval.get("input_hash") != manifest.get("input_hash")
+            or not isinstance(checkpoint, dict)
+            or approval.get("checkpoint_hash") != checkpoint.get("sha256")
+            or self.store._verified_named_artifact(
+                manifest, "script_checkpoint", checkpoint.get("sha256")
+            ) != "script_checkpoint"
             or self.store._verified_text_artifact(manifest, text_hash) != "text"
         ):
             raise SessionError("TTS için güncel, hash-doğrulanmış metin onayı bulunamadı.")
@@ -495,14 +501,15 @@ class ControlledPipeline:
                 }
 
             reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(reels_state, qa_state)
+            manifest = self._register_json(session_id, "reels_state", reels_state)
+            manifest = self._register_json(session_id, "qa_state", qa_state)
             selected_cover = pipeline_core._kapak_qa_adayi(reels_state)
             cover = {
                 "selected": selected_cover,
                 "alternatives": (reels_state or {}).get("kapak_basliklari") or [],
                 "qa_status": (qa_state.get("cover_asset_status") or {}).get("status"),
+                "reels_state_hash": manifest["artifacts"]["reels_state"]["sha256"],
             }
-            manifest = self._register_json(session_id, "reels_state", reels_state)
-            manifest = self._register_json(session_id, "qa_state", qa_state)
             manifest = self._register_json(session_id, "cover", cover)
             manifest = self.store.transition(session_id, manifest["revision"], "KAPAK_BEKLIYOR")
             return {
@@ -551,6 +558,15 @@ class ControlledPipeline:
             story = self._load_json(session_id, "story")
             self._verify_story_context(manifest, story)
             cover = self._load_json(session_id, "cover")
+            reels_record = (manifest.get("artifacts") or {}).get("reels_state")
+            if (
+                not isinstance(reels_record, dict)
+                or cover.get("reels_state_hash") != reels_record.get("sha256")
+                or self.store._verified_named_artifact(
+                    manifest, "reels_state", cover.get("reels_state_hash")
+                ) != "reels_state"
+            ):
+                raise SessionError("Onaylanan kapak, render edilecek reels_state ile eşleşmiyor.")
             reels_state = self._load_json(session_id, "reels_state")
             if cover.get("selected") != pipeline_core._kapak_qa_adayi(reels_state):
                 raise SessionError("Render kapak seçimi, onaylanan kapak artifact'iyle aynı değil.")
