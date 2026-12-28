@@ -677,27 +677,30 @@ class ControlledPipeline:
                     "kare_gerekcesi": preview.get("kare_gerekcesi"), "ust": preview.get("ust"),
                     "alt": preview.get("alt"), "baslik_kaynagi": preview.get("baslik_kaynagi"),
                 }
-            payload = pipeline_core._render_video_stage(
-                router=router, temp_input_video=str(source),
-                sure_saniye=float(metadata["sure_saniye"]),
-                video_state=video_state, fact_state=fact_state, editorial_state=editorial_state,
-                reels_state=reels_state, caption_state=caption_state, threads_state=threads_state,
-                ses_basarili=True, ses_dosyasi=str(audio_path),
-                legacy_voice=context.get("legacy_voice", "Autonoe"),
-                model_reels=context.get("model_reels", "agentic"),
-                kullanilan_ses_modeli=context.get("tts_model"),
-                model_threads=context.get("model_threads", "unknown"),
-                ses_modu=context.get("ses_modu", "DUO"),
-                qa_rounds=0, qa_state=qa_state, qa_pass=True,
-                duo_plan=duo_plan, duo_script=duo_script,
-                log_ekle=log, ilerlemeyi_guncelle=ilerlemeyi_guncelle,
-                dikey_kompozisyon=bool(context.get("dikey_kompozisyon")),
-                kullanici_notu=context.get("production_notes", ""),
-                pipeline_started=diagnostic(time.perf_counter), state=state,
-                prepared_cover=prepared_cover, prepared_cover_dir=str(prepared_cover_dir) if prepared_cover_dir else None,
-            )
-            if prepared_cover_dir:
-                shutil.rmtree(prepared_cover_dir, ignore_errors=True)
+            try:
+                payload = pipeline_core._render_video_stage(
+                    router=router, temp_input_video=str(source),
+                    sure_saniye=float(metadata["sure_saniye"]),
+                    video_state=video_state, fact_state=fact_state, editorial_state=editorial_state,
+                    reels_state=reels_state, caption_state=caption_state, threads_state=threads_state,
+                    ses_basarili=True, ses_dosyasi=str(audio_path),
+                    legacy_voice=context.get("legacy_voice", "Autonoe"),
+                    model_reels=context.get("model_reels", "agentic"),
+                    kullanilan_ses_modeli=context.get("tts_model"),
+                    model_threads=context.get("model_threads", "unknown"),
+                    ses_modu=context.get("ses_modu", "DUO"),
+                    qa_rounds=0, qa_state=qa_state, qa_pass=True,
+                    duo_plan=duo_plan, duo_script=duo_script,
+                    log_ekle=log, ilerlemeyi_guncelle=ilerlemeyi_guncelle,
+                    dikey_kompozisyon=bool(context.get("dikey_kompozisyon")),
+                    kullanici_notu=context.get("production_notes", ""),
+                    pipeline_started=diagnostic(time.perf_counter), state=state,
+                    prepared_cover=prepared_cover,
+                    prepared_cover_dir=str(prepared_cover_dir) if prepared_cover_dir else None,
+                )
+            finally:
+                if prepared_cover_dir:
+                    shutil.rmtree(prepared_cover_dir, ignore_errors=True)
             final_path = Path(str(payload.get("final_video") or ""))
             if not final_path.is_file():
                 raise SessionError("FFmpeg final video üretmedi; teslim hazır durumu verilmiyor.")
