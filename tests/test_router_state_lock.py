@@ -39,7 +39,24 @@ class RouterSharedStateLockTests(unittest.TestCase):
         setattr(router, mapping_name, mapping)
         read_result = []
         thread_errors = []
-        writer_started = threading.Event()
+        writer_attempting_lock = threading.Event()
+        writer_done = threading.Event()
+
+        class _ObservedLock:
+            def __init__(self):
+                self._lock = threading.Lock()
+
+            def __enter__(self):
+                if threading.current_thread().name == "state-writer":
+                    writer_attempting_lock.set()
+                self._lock.acquire()
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                self._lock.release()
+                return False
+
+        router._state_lock = _ObservedLock()
 
         def read():
             try:
@@ -49,18 +66,20 @@ class RouterSharedStateLockTests(unittest.TestCase):
 
         def write():
             try:
-                writer_started.set()
                 writer(router)
             except BaseException as exc:
                 thread_errors.append(exc)
+            finally:
+                writer_done.set()
 
         with patch("core.router.time.time", return_value=100.0):
             read_thread = threading.Thread(target=read)
             read_thread.start()
             self.assertTrue(mapping.value_read.wait(timeout=2), "reader did not reach stale value")
-            write_thread = threading.Thread(target=write)
+            write_thread = threading.Thread(target=write, name="state-writer")
             write_thread.start()
-            self.assertTrue(writer_started.wait(timeout=2), "writer did not start")
+            self.assertTrue(writer_attempting_lock.wait(timeout=2), "writer did not attempt the state lock")
+            self.assertFalse(writer_done.wait(timeout=0.05), "writer was not blocked by the reader's lock")
             mapping.release_read.set()
             read_thread.join(timeout=2)
             write_thread.join(timeout=2)
@@ -87,6 +106,14 @@ class RouterSharedStateLockTests(unittest.TestCase):
             lambda router: router._ban("key-a", "model-a", 500, "key"),
         )
 
+    def test_expired_key_model_ban_cleanup_cannot_erase_concurrent_renewal(self):
+        self._assert_refresh_survives_expired_cleanup(
+            "blacklist",
+            "key-a+model-a",
+            lambda router: router._is_key_banned("key-a", "model-a"),
+            lambda router: router._ban("key-a", "model-a", 500, "combo"),
+        )
+
     def test_expired_slow_model_cleanup_cannot_erase_concurrent_refresh(self):
         self._assert_refresh_survives_expired_cleanup(
             "_slow_models",
@@ -94,6 +121,21 @@ class RouterSharedStateLockTests(unittest.TestCase):
             lambda router: router._is_slow("model-a"),
             lambda router: router._mark_slow("model-a"),
         )
+
+    def test_shared_state_methods_support_router_without_init(self):
+        router = SmartRouter.__new__(SmartRouter)
+        router.blacklist = {}
+        router._slow_models = {}
+
+        router._ban("key-a", "model-a", 500, "model")
+        self.assertTrue(router._is_model_banned("model-a"))
+        router._ban("key-a", "model-b", 500, "key")
+        self.assertTrue(router._is_key_banned("key-a", "model-b"))
+        router._ban("key-a", "model-c", 500, "combo")
+        self.assertTrue(router._is_key_banned("key-a", "model-c"))
+        router._mark_slow("model-a")
+        self.assertTrue(router._is_slow("model-a"))
+        self.assertFalse(router.yakin_zamanda_asiri_yuk_var_mi())
 
     def test_parallel_shared_state_reads_and_writes_complete(self):
         router = SmartRouter()
