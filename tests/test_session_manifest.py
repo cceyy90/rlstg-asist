@@ -746,7 +746,7 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
         assert Path(prepared["kapak_jpg"]).read_bytes() == b"approved-cover-jpg"
         assert Path(prepared["katman_png"]).read_bytes() == b"approved-cover-layer"
         rendered.write_bytes(b"final-video")
-        return {"final_video": str(rendered)}
+        return {"final_video": str(rendered), "kapak": {"approved": True}}
 
     with patch("core.controlled_pipeline.pipeline_core._render_video_stage", side_effect=fake_render):
         result = flow.run_render(sid, router, reserve_bytes=0)
