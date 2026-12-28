@@ -617,7 +617,7 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
 
     with patch("core.controlled_pipeline.pipeline_core._forensic_analiz_calistir", return_value=(video_state, "forensic")), \
          patch("core.controlled_pipeline.pipeline_core._research_calistir", return_value=(fact_state, "research")), \
-         patch("core.controlled_pipeline.pipeline_core.pipeline_core.bilgi_yogunlugunu_olc", return_value=axis), \
+         patch("core.controlled_pipeline.pipeline_core.bilgi_yogunlugunu_olc", return_value=axis), \
          patch("core.controlled_pipeline.pipeline_core._editorial_calistir", return_value=(editorial_state, "editorial")):
         story_result = flow.run_story(sid, router)
     assert story_result["manifest"]["status"] == "HIKAYE_BEKLIYOR"
