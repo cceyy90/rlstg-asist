@@ -593,3 +593,116 @@ def test_story_and_cover_approvals_survive_harmless_activity_touches(tmp_path):
     session = store.touch_user_activity(sid, session["revision"])
     session = store.transition(sid, session["revision"], "E_KUYRUKTA")
     assert session["status"] == "E_KUYRUKTA"
+
+
+def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path):
+    from unittest.mock import patch
+
+    from core.controlled_pipeline import ControlledPipeline
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"original-video")
+    store = SessionManifestStore(tmp_path / "sessions")
+    flow = ControlledPipeline(store)
+    session = flow.create_session(
+        777, source, sure_saniye=30, reserve_bytes=0,
+        production_notes="Kullanıcı notu", content_tone="dengeli",
+    )
+    sid = session["session_id"]
+    router = object()
+    video_state = {"video_identity": {"exact_model": "Test"}, "observed_facts": ["gözlem"]}
+    fact_state = {"verified_facts": ["kanıt"]}
+    editorial_state = {"story": "hikâye"}
+    axis = {"eksen": "gözlem", "eksen_etiketi": "Gözlem", "gerekce": "test"}
+
+    with patch("core.controlled_pipeline.pipeline_core._forensic_analiz_calistir", return_value=(video_state, "forensic")), \
+         patch("core.controlled_pipeline.pipeline_core._research_calistir", return_value=(fact_state, "research")), \
+         patch("core.controlled_pipeline.pipeline_core.pipeline_core.bilgi_yogunlugunu_olc", return_value=axis), \
+         patch("core.controlled_pipeline.pipeline_core._editorial_calistir", return_value=(editorial_state, "editorial")):
+        story_result = flow.run_story(sid, router)
+    assert story_result["manifest"]["status"] == "HIKAYE_BEKLIYOR"
+
+    with pytest.raises(InvalidTransition):
+        flow.run_script(sid, router)
+
+    session = flow.approve_story(sid, story_result["manifest"]["revision"])
+    assert session["status"] == "B_KUYRUKTA"
+
+    reels_state = {
+        "seslendirme_metni": "Onaylanacak senaryo metni.",
+        "kapak_basliklari": [{"ust": "TEST KAPAK", "alt": "Alt başlık"}],
+    }
+    duo_plan = {"mode": "DUO"}
+    duo_script = {"segments": [{"speaker": "female", "text": "Merhaba."}]}
+    checkpoint = {
+        "script_state": {"segments": [{"speaker": "female", "text": "Merhaba."}]},
+        "critic": {"status": "approved"},
+        "selection": None,
+        "mode": "DUO",
+        "detective_state": {},
+        "hook_state": {},
+        "tts_measurements": [],
+    }
+    wav = tmp_path / "tts.wav"
+
+    def fake_agentic(*_args, **kwargs):
+        if kwargs.get("defer_tts"):
+            return (
+                reels_state, "agentic", duo_plan, duo_script, False, None, "DUO", "",
+                {"controlled_pending": True, "checkpoint": checkpoint},
+            )
+        wav.write_bytes(b"fake-wav")
+        return (
+            reels_state, "agentic", duo_plan, duo_script, True, "fake-tts", "DUO",
+            str(wav), {"reels_aciklamasi": "Açıklama", "reels_baslik": "Başlık"},
+        )
+
+    with patch("core.controlled_pipeline.agentic_icerik_uretimi", side_effect=fake_agentic) as agentic:
+        script_result = flow.run_script(sid, router)
+        assert script_result["manifest"]["status"] == "METIN_ONAYI_BEKLIYOR"
+        assert agentic.call_args_list[0].kwargs["defer_tts"] is True
+
+        with pytest.raises(InvalidTransition):
+            flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
+
+        session = flow.approve_script(
+            sid, script_result["manifest"]["revision"], script_result["text_hash"],
+        )
+        assert session["status"] == "C_KUYRUKTA"
+
+        qa_state = {"overall": "PASS", "regeneration_targets": []}
+        caption_state = {"reels_aciklamasi": "Açıklama", "reels_hashtagleri": []}
+        threads_state = {"threads_aciklamasi": "Threads"}
+        with patch("core.controlled_pipeline.pipeline_core._arka_planda", return_value=object()), \
+             patch("core.controlled_pipeline.pipeline_core._threads_future_sonucu", return_value=(threads_state, "threads-model")), \
+             patch("core.controlled_pipeline.pipeline_core._caption_state_normalize", return_value=caption_state), \
+             patch("core.controlled_pipeline.pipeline_core._caption_eksikse_tamamla", return_value=(caption_state, "agentic")), \
+             patch("core.controlled_pipeline.pipeline_core._otv_sosyal_kilitle", return_value=(caption_state, threads_state)), \
+             patch("core.controlled_pipeline.pipeline_core._kapak_qa_icin_sec", return_value=reels_state), \
+             patch("core.controlled_pipeline.pipeline_core._social_producer_info", return_value={"source": "test"}), \
+             patch("core.controlled_pipeline.pipeline_core._qa_calistir", return_value=(qa_state, "qa-model")), \
+             patch("core.controlled_pipeline.pipeline_core._otv_qa_zorla", return_value=qa_state), \
+             patch("core.controlled_pipeline.pipeline_core._solo_duo_qa_korumasini_uygula", return_value=qa_state), \
+             patch("core.controlled_pipeline.pipeline_core._qa_sonucunu_coz", return_value=("PASS", [], {})), \
+             patch("core.controlled_pipeline.pipeline_core._kapak_qa_durumunu_uygula", return_value=(reels_state, qa_state)), \
+             patch("core.controlled_pipeline.pipeline_core._kapak_qa_adayi", return_value={"ust": "TEST KAPAK", "alt": "Alt başlık"}):
+            cover_result = flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
+        assert cover_result["manifest"]["status"] == "KAPAK_BEKLIYOR"
+        assert agentic.call_args_list[1].kwargs["approved_checkpoint"] == checkpoint
+
+    with pytest.raises(InvalidTransition):
+        flow.run_render(sid, router, reserve_bytes=0)
+
+    session = flow.approve_cover(sid, cover_result["manifest"]["revision"])
+    assert session["status"] == "E_KUYRUKTA"
+
+    rendered = tmp_path / "rendered.mp4"
+
+    def fake_render(**_kwargs):
+        rendered.write_bytes(b"final-video")
+        return {"final_video": str(rendered)}
+
+    with patch("core.controlled_pipeline.pipeline_core._render_video_stage", side_effect=fake_render):
+        result = flow.run_render(sid, router, reserve_bytes=0)
+    assert result["manifest"]["status"] == "TESLIM_HAZIR"
+    assert Path(result["final_video"]).read_bytes() == b"final-video"
