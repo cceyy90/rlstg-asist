@@ -119,12 +119,12 @@ class _ControlledSelectionRouter(_AgenticRouter):
                 "feedback": "",
             }, "selection-test"
         if "segments" in props:
-            if "SOLO_MALE" in prompt:
-                speakers = ("male", "male")
-            elif "SOLO_FEMALE" in prompt:
-                speakers = ("female", "female")
-            else:
+            if "Autonoe" in prompt and "Charon" in prompt:
                 speakers = ("female", "male")
+            elif "Charon" in prompt:
+                speakers = ("male", "male")
+            else:
+                speakers = ("female", "female")
             return {
                 "segments": [
                     {
