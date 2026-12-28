@@ -2773,77 +2773,20 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
     return reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, False
 
 
-# --- Halka açık girişler ------------------------------------------------------------
+def _render_video_stage(
+    router, temp_input_video, sure_saniye, video_state, fact_state, editorial_state,
+    reels_state, caption_state, threads_state, ses_basarili, ses_dosyasi,
+    legacy_voice, model_reels, kullanilan_ses_modeli, model_threads, ses_modu,
+    qa_rounds, qa_state, qa_pass, duo_plan, duo_script, log_ekle,
+    ilerlemeyi_guncelle=None, dikey_kompozisyon=False, kullanici_notu="",
+    pipeline_started=None, state=None, prepared_cover=None, prepared_cover_dir=None,
+):
+    """Shared final QA guard, cover/subtitle preparation and FFmpeg render.
 
-def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_analiz_notlari, metin_uretim_notlari, sure_saniye, icerik_tonu, secilen_ses_ingilizce, log_ekle, ilerlemeyi_guncelle=None, dikey_kompozisyon=False, gemini_dosya_yolu=None):
-    """Video üretim hattı.
-
-    `temp_input_video` HER ZAMAN orijinal yüksek kaliteli dosyadır: render ve
-    kapak karesi ondan üretilir. `video_bytes` yalnızca Gemini (Forensic)
-    analizine giden baytlardır; ayrı bir analiz kopyasından gelebilir.
-    `dikey_kompozisyon=True` ise 9:16 kompozisyon render sırasında orijinal
-    kareye filtre olarak uygulanır (bkz. core.dikey) — ara dosya üretilmez.
-    `gemini_dosya_yolu`, `video_bytes`'ın diskteki karşılığıdır: baytlar satır
-    içi tavana sığmazsa Gemini Files API'ye bu dosya yüklenir (gönderim yine
-    aynı GenerateContent analiz akışıdır).
+    AUTO calls this with the exact same state and order as before. Controlled
+    sessions call the same renderer only after their persisted approvals.
     """
-    pipeline_started = diagnostic(time.perf_counter)
-    sure_saniye = _resolve_video_duration_strict(sure_saniye, temp_input_video)
-    if sure_saniye is None:
-        state = {"duration_error": "video_duration_unavailable"}
-        log_ekle("❌ Video süresi güvenilir biçimde okunamadı; pipeline güvenli şekilde durduruldu.")
-        return _payload(
-            {}, {}, {}, False, "", secilen_ses_ingilizce if isinstance(secilen_ses_ingilizce, str) else "Autonoe",
-            "hata", None, "hata", "Bilinmiyor", 0, "", temp_input_video, {}, {}, {}, {},
-            {"overall": "FAIL", "regeneration_targets": ["DURATION_FAIL"], "reason": "video_duration_unavailable"},
-            False, state, pipeline_started=pipeline_started, router=router,
-        )
-
-    state = {'content_tone': str(icerik_tonu or 'dengeli').strip().lower()}
-    log_ekle(f"🎯 İçerik türü runtime kilidi aktif: {state['content_tone']}")
-    # Kullanıcının notu TEK kanonik metne indirgenir ve her aşamaya aynı değer
-    # gider (eski worker öneki temizlenir); Forensic'ten Final QA'ya kadar.
-    kullanici_notu = kullanici_notu_temizle(video_analiz_notlari) or kullanici_notu_temizle(metin_uretim_notlari)
-    state['kullanici_notu'] = kullanici_notu
-    _ilerleme(ilerlemeyi_guncelle, 1); log_ekle('🎥 Video analiz ediliyor (Forensic)...')
-    video_state, _ = _forensic_analiz_calistir(router, video_bytes, mime_type, kullanici_notu, sure_saniye, log_ekle, dosya_yolu=gemini_dosya_yolu); state['video_state'] = video_state
-    _ilerleme(ilerlemeyi_guncelle, 2); log_ekle('🔎 Gerçekler doğrulanıyor (Research / Fact Lock)...')
-    fact_state, _ = _research_calistir(router, video_state, log_ekle, kullanici_notu=kullanici_notu); state['fact_state'] = fact_state
-    # Anlatı ekseni deterministik ölçülür (modele sorulmaz): doğrulanmış dış
-    # kanıt yoksa hikâye videoda görülen olaydan kurulur, teknik açıklama
-    # uydurulmaz. Editorial/Detective/Hook/Writer/Critic/QA aynı kilidi görür.
-    _eksen = bilgi_yogunlugunu_olc(video_state, fact_state)
-    state['anlati_ekseni'] = _eksen
-    log_ekle(f"🧭 Anlatı ekseni: {_eksen['eksen']} ({_eksen['eksen_etiketi']}) — {_eksen['gerekce']}")
-    _ilerleme(ilerlemeyi_guncelle, 3); log_ekle('🧠 Hikâye seçiliyor (Editorial Brain)...')
-    editorial_state, _ = _editorial_calistir(router, video_state, fact_state, kullanici_notu, log_ekle, icerik_tonu)
-    # Video için mod tahmini yapılmaz; Writer adayları iki formatta üretilir.
-    _ilerleme(ilerlemeyi_guncelle, 4); log_ekle('🎙️ DUO ve SOLO adayları hazırlanıyor...')
-    legacy_voice = secilen_ses_ingilizce if isinstance(secilen_ses_ingilizce, str) and secilen_ses_ingilizce.strip() else 'Autonoe'
-    reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, qa_pass = _qa_regeneration_loop(
-        router, video_state, fact_state, editorial_state, {}, {}, {}, {}, {}, sure_saniye, icerik_tonu, legacy_voice, log_ekle, production_notes=kullanici_notu,
-        dual_format_selection=True,
-    )
-    if isinstance(duo_script, dict) and isinstance(duo_script.get("selection"), dict):
-        secim = duo_script["selection"]
-        editorial_state = dict(_object_state_or_empty(editorial_state))
-        editorial_state["anlatim_modu_karari"] = {
-            "mode": (duo_plan or {}).get("mode"), "source": "candidate_selection",
-            "reason": (secim.get("decision") or {}).get("reason", ""),
-            "status": secim.get("status"),
-        }
-    state['editorial_state'] = editorial_state; state['anlatim_modu_karari'] = _mod_karari_al(editorial_state)
-    state['reels_state'] = reels_state; state['duo_plan'] = duo_plan; state['duo_script'] = duo_script; state['ses_modu'] = ses_modu; state['qa_regeneration_rounds'] = qa_rounds; state['qa_pass'] = qa_pass
-    if ses_basarili and ses_dosyasi and os.path.exists(ses_dosyasi):
-        stable_tts = gecici_dosya_yolu('pipeline_tts_stable', 'wav')
-        try:
-            shutil.copy2(ses_dosyasi, stable_tts)
-            ses_dosyasi = stable_tts
-            state['ses_dosyasi_son'] = ses_dosyasi
-            log_ekle('🔒 TTS dosyası pipeline sonuna kadar korunmak üzere sabitlendi.')
-        except Exception as exc:
-            log_ekle(f'⚠️ TTS sabitleme başarısız; mevcut dosya kullanılmaya devam edilecek: {str(exc)[:150]}')
-
+    state = state if isinstance(state, dict) else {}
     _ilerleme(ilerlemeyi_guncelle, 5); state['caption_state'] = caption_state
     _ilerleme(ilerlemeyi_guncelle, 6); state['threads_state'] = threads_state
     _ilerleme(ilerlemeyi_guncelle, 7); state['qa_state_final'] = qa_state
@@ -2883,14 +2826,23 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
         log_ekle("⚠️ Kapak başlığı doğrulanmadı; kare çıkarımı ve kapak sekansı atlandı, video kapaksız devam ediyor.")
     if KAPAK_AKTIF and not kapak_dogrulanmadi:
         _stage(log_ekle, "cover", "running")
-        kapak_klasoru = tempfile.mkdtemp(prefix='kapak_')
-        try:
-            kapak = _run_timed(
-                log_ekle, "Kapak sekansı (başlık + kare + görsel)",
-                lambda: kapak_hazirla(router, temp_input_video, sure_saniye, reels_state, video_state, fact_state, editorial_state, kullanici_notu, log_ekle, kapak_klasoru, kare_filtre=dikey_filtre),
-            )
-        except Exception as exc:
-            log_ekle(f"⚠️ Kapak sekansı hazırlanamadı; kapaksız devam ediliyor: {type(exc).__name__}: {str(exc)[:160]}")
+        if prepared_cover is not None:
+            # Controlled sessions pass the exact approved preview; an empty
+            # mapping means preview preparation failed and must not be repeated.
+            if prepared_cover:
+                kapak = dict(prepared_cover)
+                kapak_klasoru = prepared_cover_dir
+                if not kapak_klasoru:
+                    raise ValueError("Onaylı kapak için geçici render klasörü gerekli.")
+        else:
+            kapak_klasoru = tempfile.mkdtemp(prefix='kapak_')
+            try:
+                kapak = _run_timed(
+                    log_ekle, "Kapak sekansı (başlık + kare + görsel)",
+                    lambda: kapak_hazirla(router, temp_input_video, sure_saniye, reels_state, video_state, fact_state, editorial_state, kullanici_notu, log_ekle, kapak_klasoru, kare_filtre=dikey_filtre),
+                )
+            except Exception as exc:
+                log_ekle(f"⚠️ Kapak sekansı hazırlanamadı; kapaksız devam ediliyor: {type(exc).__name__}: {str(exc)[:160]}")
     if kapak and dikey_filtre and (int(kapak.get("genislik") or 0), int(kapak.get("yukseklik") or 0)) != (HEDEF_W, HEDEF_H):
         # Kapak karesi kompozisyonsuz çıkmışsa kapaklı render videoyu 9:16'ya
         # sıkıştırırdı; kapaksız render kompozisyonu bozmaz.
@@ -2977,6 +2929,108 @@ def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_an
                      output_media=output_media, pipeline_started=pipeline_started, router=router)
     sonuc['kapak'] = {k: v for k, v in (kapak or {}).items() if k not in ('kapak_jpg', 'katman_png')}
     return sonuc
+
+
+# --- Halka açık girişler ------------------------------------------------------------
+
+def pipeline_calistir(router, video_bytes, mime_type, temp_input_video, video_analiz_notlari, metin_uretim_notlari, sure_saniye, icerik_tonu, secilen_ses_ingilizce, log_ekle, ilerlemeyi_guncelle=None, dikey_kompozisyon=False, gemini_dosya_yolu=None):
+    """Video üretim hattı.
+
+    `temp_input_video` HER ZAMAN orijinal yüksek kaliteli dosyadır: render ve
+    kapak karesi ondan üretilir. `video_bytes` yalnızca Gemini (Forensic)
+    analizine giden baytlardır; ayrı bir analiz kopyasından gelebilir.
+    `dikey_kompozisyon=True` ise 9:16 kompozisyon render sırasında orijinal
+    kareye filtre olarak uygulanır (bkz. core.dikey) — ara dosya üretilmez.
+    `gemini_dosya_yolu`, `video_bytes`'ın diskteki karşılığıdır: baytlar satır
+    içi tavana sığmazsa Gemini Files API'ye bu dosya yüklenir (gönderim yine
+    aynı GenerateContent analiz akışıdır).
+    """
+    pipeline_started = diagnostic(time.perf_counter)
+    sure_saniye = _resolve_video_duration_strict(sure_saniye, temp_input_video)
+    if sure_saniye is None:
+        state = {"duration_error": "video_duration_unavailable"}
+        log_ekle("❌ Video süresi güvenilir biçimde okunamadı; pipeline güvenli şekilde durduruldu.")
+        return _payload(
+            {}, {}, {}, False, "", secilen_ses_ingilizce if isinstance(secilen_ses_ingilizce, str) else "Autonoe",
+            "hata", None, "hata", "Bilinmiyor", 0, "", temp_input_video, {}, {}, {}, {},
+            {"overall": "FAIL", "regeneration_targets": ["DURATION_FAIL"], "reason": "video_duration_unavailable"},
+            False, state, pipeline_started=pipeline_started, router=router,
+        )
+
+    state = {'content_tone': str(icerik_tonu or 'dengeli').strip().lower()}
+    log_ekle(f"🎯 İçerik türü runtime kilidi aktif: {state['content_tone']}")
+    # Kullanıcının notu TEK kanonik metne indirgenir ve her aşamaya aynı değer
+    # gider (eski worker öneki temizlenir); Forensic'ten Final QA'ya kadar.
+    kullanici_notu = kullanici_notu_temizle(video_analiz_notlari) or kullanici_notu_temizle(metin_uretim_notlari)
+    state['kullanici_notu'] = kullanici_notu
+    _ilerleme(ilerlemeyi_guncelle, 1); log_ekle('🎥 Video analiz ediliyor (Forensic)...')
+    video_state, _ = _forensic_analiz_calistir(router, video_bytes, mime_type, kullanici_notu, sure_saniye, log_ekle, dosya_yolu=gemini_dosya_yolu); state['video_state'] = video_state
+    _ilerleme(ilerlemeyi_guncelle, 2); log_ekle('🔎 Gerçekler doğrulanıyor (Research / Fact Lock)...')
+    fact_state, _ = _research_calistir(router, video_state, log_ekle, kullanici_notu=kullanici_notu); state['fact_state'] = fact_state
+    # Anlatı ekseni deterministik ölçülür (modele sorulmaz): doğrulanmış dış
+    # kanıt yoksa hikâye videoda görülen olaydan kurulur, teknik açıklama
+    # uydurulmaz. Editorial/Detective/Hook/Writer/Critic/QA aynı kilidi görür.
+    _eksen = bilgi_yogunlugunu_olc(video_state, fact_state)
+    state['anlati_ekseni'] = _eksen
+    log_ekle(f"🧭 Anlatı ekseni: {_eksen['eksen']} ({_eksen['eksen_etiketi']}) — {_eksen['gerekce']}")
+    _ilerleme(ilerlemeyi_guncelle, 3); log_ekle('🧠 Hikâye seçiliyor (Editorial Brain)...')
+    editorial_state, _ = _editorial_calistir(router, video_state, fact_state, kullanici_notu, log_ekle, icerik_tonu)
+    # Video için mod tahmini yapılmaz; Writer adayları iki formatta üretilir.
+    _ilerleme(ilerlemeyi_guncelle, 4); log_ekle('🎙️ DUO ve SOLO adayları hazırlanıyor...')
+    legacy_voice = secilen_ses_ingilizce if isinstance(secilen_ses_ingilizce, str) and secilen_ses_ingilizce.strip() else 'Autonoe'
+    reels_state, model_reels, duo_plan, duo_script, ses_basarili, kullanilan_ses_modeli, ses_modu, ses_dosyasi, caption_state, threads_state, qa_state, qa_rounds, model_caption, model_threads, qa_pass = _qa_regeneration_loop(
+        router, video_state, fact_state, editorial_state, {}, {}, {}, {}, {}, sure_saniye, icerik_tonu, legacy_voice, log_ekle, production_notes=kullanici_notu,
+        dual_format_selection=True,
+    )
+    if isinstance(duo_script, dict) and isinstance(duo_script.get("selection"), dict):
+        secim = duo_script["selection"]
+        editorial_state = dict(_object_state_or_empty(editorial_state))
+        editorial_state["anlatim_modu_karari"] = {
+            "mode": (duo_plan or {}).get("mode"), "source": "candidate_selection",
+            "reason": (secim.get("decision") or {}).get("reason", ""),
+            "status": secim.get("status"),
+        }
+    state['editorial_state'] = editorial_state; state['anlatim_modu_karari'] = _mod_karari_al(editorial_state)
+    state['reels_state'] = reels_state; state['duo_plan'] = duo_plan; state['duo_script'] = duo_script; state['ses_modu'] = ses_modu; state['qa_regeneration_rounds'] = qa_rounds; state['qa_pass'] = qa_pass
+    if ses_basarili and ses_dosyasi and os.path.exists(ses_dosyasi):
+        stable_tts = gecici_dosya_yolu('pipeline_tts_stable', 'wav')
+        try:
+            shutil.copy2(ses_dosyasi, stable_tts)
+            ses_dosyasi = stable_tts
+            state['ses_dosyasi_son'] = ses_dosyasi
+            log_ekle('🔒 TTS dosyası pipeline sonuna kadar korunmak üzere sabitlendi.')
+        except Exception as exc:
+            log_ekle(f'⚠️ TTS sabitleme başarısız; mevcut dosya kullanılmaya devam edilecek: {str(exc)[:150]}')
+
+    return _render_video_stage(
+        router=router,
+        temp_input_video=temp_input_video,
+        sure_saniye=sure_saniye,
+        video_state=video_state,
+        fact_state=fact_state,
+        editorial_state=editorial_state,
+        reels_state=reels_state,
+        caption_state=caption_state,
+        threads_state=threads_state,
+        ses_basarili=ses_basarili,
+        ses_dosyasi=ses_dosyasi,
+        legacy_voice=legacy_voice,
+        model_reels=model_reels,
+        kullanilan_ses_modeli=kullanilan_ses_modeli,
+        model_threads=model_threads,
+        ses_modu=ses_modu,
+        qa_rounds=qa_rounds,
+        qa_state=qa_state,
+        qa_pass=qa_pass,
+        duo_plan=duo_plan,
+        duo_script=duo_script,
+        log_ekle=log_ekle,
+        ilerlemeyi_guncelle=ilerlemeyi_guncelle,
+        dikey_kompozisyon=dikey_kompozisyon,
+        kullanici_notu=kullanici_notu,
+        pipeline_started=pipeline_started,
+        state=state,
+    )
 
 
 def metin_pipeline_calistir(router, metin, icerik_tonu, secilen_ses_ingilizce, log_ekle, ilerlemeyi_guncelle=None, sure_saniye=30):

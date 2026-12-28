@@ -353,10 +353,11 @@ class SessionManifestStore:
     def touch_user_activity(self, session_id: str, expected_revision: int) -> dict[str, Any]:
         def mutate(manifest):
             manifest["last_user_activity_at"] = time.time()
-            approval = manifest.get("approvals", {}).get("text")
-            if approval and approval.get("input_hash") == manifest.get("input_hash"):
-                # A harmless activity touch must not invalidate an unchanged approval.
-                approval["revision"] = int(manifest["revision"]) + 1
+            for approval_key in ("text", "story", "cover"):
+                approval = manifest.get("approvals", {}).get(approval_key)
+                if approval and approval.get("input_hash") == manifest.get("input_hash"):
+                    # A harmless activity touch must not invalidate unchanged approvals.
+                    approval["revision"] = int(manifest["revision"]) + 1
         return self._write_update(session_id, expected_revision, mutate)
 
     def update_metadata(self, session_id: str, expected_revision: int,
@@ -416,14 +417,47 @@ class SessionManifestStore:
                 approval = manifest.get("approvals", {}).get("text")
                 approved_hash = approval.get("text_hash") if approval else None
                 approved_name = approval.get("artifact_name") if approval else None
+                checkpoint = (manifest.get("artifacts") or {}).get("script_checkpoint")
                 if (
                     not approval
                     or approval.get("input_hash") != manifest.get("input_hash")
                     or approval.get("revision") != manifest.get("revision")
                     or not approved_hash
                     or self._verified_text_artifact(manifest, approved_hash) != approved_name
+                    or (
+                        manifest.get("metadata", {}).get("controlled_pipeline") is True
+                        and (
+                            not isinstance(checkpoint, dict)
+                            or approval.get("checkpoint_hash") != checkpoint.get("sha256")
+                            or self._verified_named_artifact(
+                                manifest, "script_checkpoint", checkpoint.get("sha256")
+                            ) != "script_checkpoint"
+                        )
+                    )
                 ):
-                    raise InvalidTransition("Güncel kaynak ve kayıtlı metin artifact hash'i onaylanmadan C aşaması başlayamaz.")
+                    raise InvalidTransition("Güncel kaynak, senaryo ve checkpoint onayı doğrulanmadan C aşaması başlayamaz.")
+
+            if manifest.get("metadata", {}).get("controlled_pipeline") is True:
+                required_approval = None
+                if current == "HIKAYE_BEKLIYOR" and new_status == "B_KUYRUKTA":
+                    required_approval = "story"
+                elif current == "KAPAK_BEKLIYOR" and new_status == "E_KUYRUKTA":
+                    required_approval = "cover"
+                if required_approval:
+                    approval = manifest.get("approvals", {}).get(required_approval)
+                    artifact_name = approval.get("artifact_name") if approval else None
+                    artifact_hash = approval.get("artifact_hash") if approval else None
+                    if (
+                        not approval
+                        or approval.get("approved") is not True
+                        or approval.get("input_hash") != manifest.get("input_hash")
+                        or approval.get("revision") != manifest.get("revision")
+                        or not artifact_name
+                        or self._verified_named_artifact(manifest, artifact_name, artifact_hash) is None
+                    ):
+                        raise InvalidTransition(
+                            f"Güncel {required_approval} artifact'i hash ile onaylanmadan aşama başlatılamaz."
+                        )
             manifest["status"] = new_status
             if error is not None:
                 manifest["last_error"] = _safe_error_text(error)
@@ -467,6 +501,74 @@ class SessionManifestStore:
                 continue
         return None
 
+    def _verified_named_artifact(self, manifest: dict[str, Any],
+                                 artifact_name: str, artifact_hash: str | None) -> str | None:
+        """Verify one exact manifest artifact against its bytes and current input."""
+        if not re.fullmatch(r"[0-9a-f]{64}", str(artifact_hash or "")):
+            return None
+        record = (manifest.get("artifacts") or {}).get(str(artifact_name))
+        if not isinstance(record, dict):
+            return None
+        if record.get("sha256") != artifact_hash or record.get("input_hash") != manifest.get("input_hash"):
+            return None
+        session_dir = self._session_dir(manifest["session_id"]).resolve()
+        relative = Path(record.get("path", ""))
+        if relative.is_absolute() or ".." in relative.parts:
+            return None
+        raw_path = session_dir / relative
+        cursor = raw_path
+        while cursor != session_dir and session_dir in cursor.parents:
+            if cursor.is_symlink():
+                return None
+            cursor = cursor.parent
+        try:
+            path = raw_path.resolve()
+            path.relative_to(session_dir)
+            if path.is_file() and sha256_file(path) == artifact_hash:
+                return str(artifact_name)
+        except (OSError, ValueError):
+            return None
+        return None
+
+    def approve_artifact(self, session_id: str, expected_revision: int,
+                         approval_key: str, artifact_name: str) -> dict[str, Any]:
+        """Approve a registered story or cover artifact for a controlled session."""
+        allowed = {
+            "story": ("HIKAYE_BEKLIYOR", "story"),
+            "cover": ("KAPAK_BEKLIYOR", "cover"),
+        }
+        if approval_key not in allowed or allowed[approval_key][1] != artifact_name:
+            raise InvalidTransition("Yalnız kayıtlı story/cover onayları desteklenir.")
+        required_status, _ = allowed[approval_key]
+
+        def mutate(manifest):
+            if manifest.get("metadata", {}).get("controlled_pipeline") is not True:
+                raise InvalidTransition("Artifact onayı yalnız kontrollü oturumlarda kullanılabilir.")
+            if manifest.get("status") != required_status:
+                raise InvalidTransition(f"{approval_key} yalnız {required_status} durumunda onaylanabilir.")
+            record = (manifest.get("artifacts") or {}).get(artifact_name)
+            artifact_hash = record.get("sha256") if isinstance(record, dict) else None
+            if not manifest.get("input_hash") or self._verified_named_artifact(
+                manifest, artifact_name, artifact_hash
+            ) is None:
+                raise InvalidTransition("Onaylanacak artifact güncel kaynak için kayıtlı ve SHA-256 doğrulanmış olmalı.")
+            manifest.setdefault("approvals", {})[approval_key] = {
+                "approved": True,
+                "revision": int(manifest["revision"]) + 1,
+                "input_hash": manifest["input_hash"],
+                "artifact_name": artifact_name,
+                "artifact_hash": artifact_hash,
+                "approved_at": time.time(),
+            }
+            manifest["last_user_activity_at"] = time.time()
+        return self._write_update(session_id, expected_revision, mutate)
+
+    def approve_story(self, session_id: str, expected_revision: int) -> dict[str, Any]:
+        return self.approve_artifact(session_id, expected_revision, "story", "story")
+
+    def approve_cover(self, session_id: str, expected_revision: int) -> dict[str, Any]:
+        return self.approve_artifact(session_id, expected_revision, "cover", "cover")
+
     def approve_text(self, session_id: str, expected_revision: int,
                      text_hash: str) -> dict[str, Any]:
         def mutate(manifest):
@@ -478,12 +580,21 @@ class SessionManifestStore:
             artifact_name = self._verified_text_artifact(manifest, text_hash)
             if artifact_name is None:
                 raise InvalidTransition("Onaylanacak metin artifact'i kayıtlı ve SHA-256 doğrulanmış olmalı.")
+            checkpoint_hash = None
+            if manifest.get("metadata", {}).get("controlled_pipeline") is True:
+                checkpoint = (manifest.get("artifacts") or {}).get("script_checkpoint")
+                checkpoint_hash = checkpoint.get("sha256") if isinstance(checkpoint, dict) else None
+                if self._verified_named_artifact(
+                    manifest, "script_checkpoint", checkpoint_hash
+                ) != "script_checkpoint":
+                    raise InvalidTransition("Kontrollü metin onayı için senaryo checkpoint'i doğrulanamadı.")
             manifest.setdefault("approvals", {})["text"] = {
                 "approved": True,
                 "revision": int(manifest["revision"]) + 1,
                 "input_hash": expected_hash,
                 "artifact_name": artifact_name,
                 "text_hash": text_hash,
+                "checkpoint_hash": checkpoint_hash,
                 "approved_at": time.time(),
             }
             manifest["last_user_activity_at"] = time.time()

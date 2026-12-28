@@ -32,6 +32,13 @@ def _session_to_text_approval(store, session):
 
 
 def _register_and_approve_text(store, session):
+    if (session.get("metadata") or {}).get("controlled_pipeline") is True:
+        checkpoint_path = store._session_dir(session["session_id"]) / "script_checkpoint.json"
+        checkpoint_path.write_text('{"script_state":{},"critic":{"status":"approved"}}', encoding="utf-8")
+        session = store.register_artifact(
+            session["session_id"], session["revision"], "script_checkpoint", checkpoint_path,
+            session["input_hash"],
+        )
     text_path = store._session_dir(session["session_id"]) / "approved.txt"
     text_path.write_text("approved script", encoding="utf-8")
     session = store.register_artifact(
@@ -499,3 +506,305 @@ def test_user_activity_touch_keeps_unchanged_approval_valid(tmp_path):
 
     session = store.transition(session["session_id"], session["revision"], "C_KUYRUKTA")
     assert session["status"] == "C_KUYRUKTA"
+
+
+def test_controlled_session_requires_hash_bound_story_text_and_cover_approvals(tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"controlled-source")
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(
+        501, source_path=source, metadata={"controlled_pipeline": True}
+    )
+    sid = session["session_id"]
+
+    session = store.transition(sid, session["revision"], "A_CALISIYOR")
+    session = store.transition(sid, session["revision"], "HIKAYE_BEKLIYOR")
+    with pytest.raises(InvalidTransition):
+        store.transition(sid, session["revision"], "B_KUYRUKTA")
+
+    story_path = store._session_dir(sid) / "story.json"
+    story_path.write_text('{"story":"approved"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "story", story_path)
+    session = store.approve_story(sid, session["revision"])
+    session = store.transition(sid, session["revision"], "B_KUYRUKTA")
+    session = store.transition(sid, session["revision"], "B_CALISIYOR")
+    session = store.transition(sid, session["revision"], "SENARYO_BEKLIYOR")
+    session = store.transition(sid, session["revision"], "METIN_ONAYI_BEKLIYOR")
+    session = _register_and_approve_text(store, session)
+    session = store.transition(sid, session["revision"], "C_KUYRUKTA")
+    session = store.transition(sid, session["revision"], "C_CALISIYOR")
+    session = store.transition(sid, session["revision"], "KAPAK_BEKLIYOR")
+
+    with pytest.raises(InvalidTransition):
+        store.transition(sid, session["revision"], "E_KUYRUKTA")
+    cover_path = store._session_dir(sid) / "cover.json"
+    cover_path.write_text('{"cover":"approved"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "cover", cover_path)
+    session = store.approve_cover(sid, session["revision"])
+    session = store.transition(sid, session["revision"], "E_KUYRUKTA")
+    assert session["status"] == "E_KUYRUKTA"
+
+
+def test_controlled_story_approval_rejects_tampered_artifact(tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(502, source_path=source, metadata={"controlled_pipeline": True})
+    sid = session["session_id"]
+    session = store.transition(sid, session["revision"], "A_CALISIYOR")
+    session = store.transition(sid, session["revision"], "HIKAYE_BEKLIYOR")
+    story_path = store._session_dir(sid) / "story.json"
+    story_path.write_text('{"story":"original"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "story", story_path)
+    story_path.write_text('{"story":"tampered"}', encoding="utf-8")
+    with pytest.raises(InvalidTransition):
+        store.approve_story(sid, session["revision"])
+
+
+def test_uncontrolled_legacy_session_keeps_existing_transition_contract(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(503)
+    session = store.transition(session["session_id"], session["revision"], "A_CALISIYOR")
+    session = store.transition(session["session_id"], session["revision"], "HIKAYE_BEKLIYOR")
+    session = store.transition(session["session_id"], session["revision"], "B_KUYRUKTA")
+    assert session["status"] == "B_KUYRUKTA"
+
+
+def test_story_and_cover_approvals_survive_harmless_activity_touches(tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(504, source_path=source, metadata={"controlled_pipeline": True})
+    sid = session["session_id"]
+
+    session = store.transition(sid, session["revision"], "A_CALISIYOR")
+    session = store.transition(sid, session["revision"], "HIKAYE_BEKLIYOR")
+    story_path = store._session_dir(sid) / "story.json"
+    story_path.write_text('{"story":"story"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "story", story_path)
+    session = store.approve_story(sid, session["revision"])
+    session = store.touch_user_activity(sid, session["revision"])
+    session = store.transition(sid, session["revision"], "B_KUYRUKTA")
+    session = store.transition(sid, session["revision"], "B_CALISIYOR")
+    session = store.transition(sid, session["revision"], "SENARYO_BEKLIYOR")
+    session = store.transition(sid, session["revision"], "METIN_ONAYI_BEKLIYOR")
+    session = _register_and_approve_text(store, session)
+    session = store.transition(sid, session["revision"], "C_KUYRUKTA")
+    session = store.transition(sid, session["revision"], "C_CALISIYOR")
+    session = store.transition(sid, session["revision"], "KAPAK_BEKLIYOR")
+
+    cover_path = store._session_dir(sid) / "cover.json"
+    cover_path.write_text('{"cover":"cover"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "cover", cover_path)
+    session = store.approve_cover(sid, session["revision"])
+    session = store.touch_user_activity(sid, session["revision"])
+    session = store.transition(sid, session["revision"], "E_KUYRUKTA")
+    assert session["status"] == "E_KUYRUKTA"
+
+
+def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path):
+    from unittest.mock import patch
+
+    from core.controlled_pipeline import ControlledPipeline
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"original-video")
+    store = SessionManifestStore(tmp_path / "sessions")
+    flow = ControlledPipeline(store)
+    session = flow.create_session(
+        777, source, sure_saniye=30, reserve_bytes=0,
+        production_notes="Kullanıcı notu", content_tone="dengeli",
+    )
+    sid = session["session_id"]
+    router = object()
+    video_state = {"video_identity": {"exact_model": "Test"}, "observed_facts": ["gözlem"]}
+    fact_state = {"verified_facts": ["kanıt"]}
+    editorial_state = {"story": "hikâye"}
+    axis = {"eksen": "gözlem", "eksen_etiketi": "Gözlem", "gerekce": "test"}
+
+    with patch("core.controlled_pipeline.pipeline_core._forensic_analiz_calistir", return_value=(video_state, "forensic")), \
+         patch("core.controlled_pipeline.pipeline_core._research_calistir", return_value=(fact_state, "research")), \
+         patch("core.controlled_pipeline.pipeline_core.bilgi_yogunlugunu_olc", return_value=axis), \
+         patch("core.controlled_pipeline.pipeline_core._editorial_calistir", return_value=(editorial_state, "editorial")):
+        story_result = flow.run_story(sid, router)
+    assert story_result["manifest"]["status"] == "HIKAYE_BEKLIYOR"
+
+    with pytest.raises(InvalidTransition):
+        flow.run_script(sid, router)
+
+    session = flow.approve_story(sid, story_result["manifest"]["revision"])
+    assert session["status"] == "B_KUYRUKTA"
+
+    reels_state = {
+        "seslendirme_metni": "Onaylanacak senaryo metni.",
+        "kapak_basliklari": [{"ust": "TEST KAPAK", "alt": "Alt başlık"}],
+    }
+    duo_plan = {"mode": "DUO"}
+    duo_script = {"segments": [{"speaker": "female", "text": "Merhaba."}]}
+    checkpoint = {
+        "script_state": {"segments": [{"speaker": "female", "text": "Merhaba."}]},
+        "critic": {"status": "approved"},
+        "selection": None,
+        "mode": "DUO",
+        "detective_state": {},
+        "hook_state": {},
+        "tts_measurements": [],
+    }
+    wav = tmp_path / "tts.wav"
+
+    def fake_cover(_router, _video_path, _duration, _reels, _video, _fact, _editorial,
+                    _notes, _log, folder, kare_filtre=None):
+        folder = Path(folder)
+        jpg = folder / "kapak.jpg"
+        png = folder / "katman.png"
+        jpg.write_bytes(b"approved-cover-jpg")
+        png.write_bytes(b"approved-cover-layer")
+        return {
+            "kapak_jpg": str(jpg), "katman_png": str(png),
+            "genislik": 1080, "yukseklik": 1920, "saniye": 1.0,
+            "kare_kaynagi": "test", "kare_gerekcesi": "test gerekçesi",
+            "ust": "TEST KAPAK", "alt": "Alt başlık", "baslik_kaynagi": "hook",
+        }
+
+    def fake_agentic(*_args, **kwargs):
+        if kwargs.get("defer_tts"):
+            return (
+                reels_state, "agentic", duo_plan, duo_script, False, None, "DUO", "",
+                {"controlled_pending": True, "checkpoint": checkpoint},
+            )
+        wav.write_bytes(b"fake-wav")
+        return (
+            reels_state, "agentic", duo_plan, duo_script, True, "fake-tts", "DUO",
+            str(wav), {"reels_aciklamasi": "Açıklama", "reels_baslik": "Başlık"},
+        )
+
+    with patch("core.controlled_pipeline.agentic_icerik_uretimi", side_effect=fake_agentic) as agentic:
+        script_result = flow.run_script(sid, router)
+        assert script_result["manifest"]["status"] == "METIN_ONAYI_BEKLIYOR"
+        assert agentic.call_args_list[0].kwargs["defer_tts"] is True
+
+        with pytest.raises(InvalidTransition):
+            flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
+
+        session = flow.approve_script(
+            sid, script_result["manifest"]["revision"], script_result["text_hash"],
+        )
+        assert session["status"] == "C_KUYRUKTA"
+        approved_manifest = store.read(sid)
+        assert approved_manifest["approvals"]["text"]["checkpoint_hash"] == approved_manifest["artifacts"]["script_checkpoint"]["sha256"]
+
+        qa_state = {"overall": "PASS", "regeneration_targets": [], "qa_unavailable": False}
+        caption_state = {"reels_aciklamasi": "Açıklama", "reels_hashtagleri": []}
+        threads_state = {"threads_aciklamasi": "Threads"}
+
+        # Simulate a worker interruption after TTS is durably stored but before QA.
+        with patch("core.controlled_pipeline.pipeline_core._arka_planda", return_value=object()), \
+             patch("core.controlled_pipeline.pipeline_core._caption_state_normalize", side_effect=RuntimeError("worker restart")):
+            with pytest.raises(RuntimeError):
+                flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
+        interrupted = store.read(sid)
+        assert interrupted["status"] == "HATA_KURTARILABILIR"
+        resumed_session = flow.resume(sid, interrupted["revision"])
+        assert resumed_session["status"] == "C_CALISIYOR"
+        tts_calls_before_resume = len(agentic.call_args_list)
+
+        with patch("core.controlled_pipeline.pipeline_core._arka_planda", return_value=object()), \
+             patch("core.controlled_pipeline.pipeline_core._threads_future_sonucu", return_value=(threads_state, "threads-model")), \
+             patch("core.controlled_pipeline.pipeline_core._caption_state_normalize", return_value=caption_state), \
+             patch("core.controlled_pipeline.pipeline_core._caption_eksikse_tamamla", return_value=(caption_state, "agentic")), \
+             patch("core.controlled_pipeline.pipeline_core._otv_sosyal_kilitle", return_value=(caption_state, threads_state)), \
+             patch("core.controlled_pipeline.pipeline_core._kapak_qa_icin_sec", return_value=reels_state), \
+             patch("core.controlled_pipeline.pipeline_core._social_producer_info", return_value={"source": "test"}), \
+             patch("core.controlled_pipeline.pipeline_core._qa_calistir", return_value=(qa_state, "qa-model")), \
+             patch("core.controlled_pipeline.pipeline_core._otv_qa_zorla", return_value=qa_state), \
+             patch("core.controlled_pipeline.pipeline_core._solo_duo_qa_korumasini_uygula", return_value=qa_state), \
+             patch("core.controlled_pipeline.pipeline_core._qa_sonucunu_coz", return_value=("PASS", [], {})), \
+             patch("core.controlled_pipeline.pipeline_core._kapak_qa_durumunu_uygula", return_value=(reels_state, qa_state)), \
+             patch("core.controlled_pipeline.pipeline_core._kapak_qa_adayi", return_value={"ust": "TEST KAPAK", "alt": "Alt başlık", "vurgu": ""}), \
+             patch("core.controlled_pipeline.pipeline_core.KAPAK_AKTIF", True), \
+             patch("core.controlled_pipeline.pipeline_core.kapak_hazirla", side_effect=fake_cover):
+            cover_result = flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
+        assert len(agentic.call_args_list) == tts_calls_before_resume
+        assert cover_result["manifest"]["status"] == "KAPAK_BEKLIYOR"
+        assert cover_result["cover"]["reels_state_hash"] == cover_result["manifest"]["artifacts"]["reels_state"]["sha256"]
+        assert cover_result["cover"]["visual_preview"]["jpg_sha256"] == cover_result["manifest"]["artifacts"]["cover_preview_jpg"]["sha256"]
+        assert cover_result["cover"]["visual_preview"]["png_sha256"] == cover_result["manifest"]["artifacts"]["cover_preview_png"]["sha256"]
+        resumed_checkpoint = agentic.call_args_list[1].kwargs["approved_checkpoint"]
+        assert resumed_checkpoint["script_state"] == checkpoint["script_state"]
+        assert resumed_checkpoint["_story_context_hashes"] == story_result["story"]["context_hashes"]
+
+    with pytest.raises(InvalidTransition):
+        flow.run_render(sid, router, reserve_bytes=0)
+
+    session = flow.approve_cover(sid, cover_result["manifest"]["revision"])
+    assert session["status"] == "E_KUYRUKTA"
+
+    rendered = tmp_path / "rendered.mp4"
+
+    def fake_render(**kwargs):
+        prepared = kwargs["prepared_cover"]
+        assert Path(prepared["kapak_jpg"]).read_bytes() == b"approved-cover-jpg"
+        assert Path(prepared["katman_png"]).read_bytes() == b"approved-cover-layer"
+        rendered.write_bytes(b"final-video")
+        return {"final_video": str(rendered), "kapak": {"approved": True}}
+
+    with patch("core.controlled_pipeline.pipeline_core._render_video_stage", side_effect=fake_render):
+        result = flow.run_render(sid, router, reserve_bytes=0)
+    assert result["manifest"]["status"] == "TESLIM_HAZIR"
+    assert Path(result["final_video"]).read_bytes() == b"final-video"
+
+
+
+def test_controlled_pipeline_qa_pass_is_strict_and_fail_closed():
+    from core.controlled_pipeline import ControlledPipeline
+
+    assert ControlledPipeline._qa_state_passed({
+        "overall": "PASS", "regeneration_targets": [], "qa_unavailable": False,
+    })
+    for value in (None, True, "true", "false", 0, 1, "", [], {}):
+        assert not ControlledPipeline._qa_state_passed({
+            "overall": "PASS", "regeneration_targets": [], "qa_unavailable": value,
+        })
+    for targets in (None, (), {}, "[]", ["COVER_FAIL"]):
+        assert not ControlledPipeline._qa_state_passed({
+            "overall": "PASS", "regeneration_targets": targets, "qa_unavailable": False,
+        })
+    assert not ControlledPipeline._qa_state_passed({
+        "overall": "PASS", "qa_unavailable": False,
+    })
+
+
+def test_controlled_json_artifact_write_is_immutable_when_registration_fails(tmp_path):
+    from unittest.mock import patch
+
+    from core.controlled_pipeline import ControlledPipeline
+
+    store = SessionManifestStore(tmp_path / "sessions")
+    flow = ControlledPipeline(store)
+    session = store.create_session(778, metadata={"controlled_pipeline": True})
+    sid = session["session_id"]
+    first = flow._register_json(sid, "checkpoint", {"version": 1})
+    old_record = first["artifacts"]["checkpoint"]
+    old_path = store._session_dir(sid) / old_record["path"]
+    old_bytes = old_path.read_bytes()
+
+    with patch.object(store, "register_artifact", side_effect=RuntimeError("simulated CAS failure")):
+        with pytest.raises(RuntimeError):
+            flow._register_json(sid, "checkpoint", {"version": 2})
+
+    current = store.read(sid)
+    assert current["artifacts"]["checkpoint"] == old_record
+    assert old_path.read_bytes() == old_bytes
+    assert store._verified_named_artifact(
+        current, "checkpoint", old_record["sha256"],
+    ) == "checkpoint"
+
+
+
+def test_controlled_pipeline_qa_unavailable_normalization_is_fail_closed():
+    from core.controlled_pipeline import ControlledPipeline
+
+    assert not ControlledPipeline._normalize_qa_unavailable({})
+    assert not ControlledPipeline._normalize_qa_unavailable({"qa_unavailable": False})
+    for value in (None, True, 0, 1, "", "false", "true", [], {}):
+        assert ControlledPipeline._normalize_qa_unavailable({"qa_unavailable": value})
