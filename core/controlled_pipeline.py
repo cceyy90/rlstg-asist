@@ -8,13 +8,11 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
 from core import pipeline as pipeline_core
 from core.agentic import agentic_icerik_uretimi
-from core.production_metrics import diagnostic
 from core.session_manifest import (
     InvalidTransition,
     SessionError,
@@ -697,7 +695,7 @@ class ControlledPipeline:
                     log_ekle=log, ilerlemeyi_guncelle=ilerlemeyi_guncelle,
                     dikey_kompozisyon=bool(context.get("dikey_kompozisyon")),
                     kullanici_notu=context.get("production_notes", ""),
-                    pipeline_started=diagnostic(time.perf_counter), state=state,
+                    pipeline_started=None, state=state,
                     prepared_cover=prepared_cover,
                     prepared_cover_dir=str(prepared_cover_dir) if prepared_cover_dir else None,
                 )
