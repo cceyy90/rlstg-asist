@@ -251,6 +251,8 @@ class SessionManifestStore:
                         raise FileNotFoundError(source)
                     destination = session_dir / f"source{source.suffix.lower()}"
                     shutil.copy2(source, destination)
+                    with destination.open("rb") as copied:
+                        os.fsync(copied.fileno())
                     input_hash = sha256_file(destination)
                     source_record = {
                         "path": destination.name,
@@ -395,11 +397,13 @@ class SessionManifestStore:
             raise SessionError("Kaynak video normal bir dosya olmalı.")
         check_disk_space(self.root, source.stat().st_size, reserve_bytes)
         session_dir = self._session_dir(session_id).resolve()
-        destination = session_dir / f"source{source.suffix.lower()}"
-        temporary = session_dir / f".{destination.name}.{uuid.uuid4().hex}.tmp"
+        temporary = session_dir / f".source.{uuid.uuid4().hex}.tmp"
         shutil.copy2(source, temporary)
+        with temporary.open("rb") as copied:
+            os.fsync(copied.fileno())
         digest = sha256_file(temporary)
         size = temporary.stat().st_size
+        destination = session_dir / f"source-{digest[:16]}{source.suffix.lower()}"
         try:
             with _file_lock(self._manifest_lock(session_id)):
                 manifest = self._read_manifest_unlocked(session_id)
@@ -409,6 +413,11 @@ class SessionManifestStore:
                     )
                 old_source = manifest.get("source_video") or {}
                 os.replace(temporary, destination)
+                directory_fd = os.open(session_dir, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
                 manifest["source_video"] = {
                     "path": destination.name,
                     "sha256": digest,
@@ -454,6 +463,8 @@ class SessionManifestStore:
             raise SessionError("Artifact oturum klasörünün dışında olamaz.") from exc
         if not path.is_file() or path.is_symlink():
             raise SessionError("Artifact normal bir dosya olmalı.")
+        with path.open("rb") as artifact_stream:
+            os.fsync(artifact_stream.fileno())
         digest = sha256_file(path)
         size = path.stat().st_size
 
