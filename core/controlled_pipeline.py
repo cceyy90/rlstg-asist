@@ -74,27 +74,26 @@ class ControlledPipeline:
         session_dir.mkdir(parents=True, exist_ok=True)
         extension = suffix if suffix is not None else source_path.suffix.lower()
         digest = hashlib.sha256()
-        with source_path.open("rb") as source_stream:
-            fd, temporary_name = tempfile.mkstemp(
-                prefix=f".{name}.", suffix=".tmp", dir=str(session_dir),
-            )
-            temporary = Path(temporary_name)
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{name}.", suffix=".tmp", dir=str(session_dir),
+        )
+        temporary = Path(temporary_name)
+        try:
+            with source_path.open("rb") as source_stream, os.fdopen(fd, "wb") as target:
+                for chunk in iter(lambda: source_stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    target.write(chunk)
+                target.flush()
+                os.fsync(target.fileno())
+            destination = session_dir / f"{name}-{digest.hexdigest()}{extension}"
+            os.replace(temporary, destination)
+            directory_fd = os.open(session_dir, os.O_RDONLY)
             try:
-                with os.fdopen(fd, "wb") as target:
-                    for chunk in iter(lambda: source_stream.read(1024 * 1024), b""):
-                        digest.update(chunk)
-                        target.write(chunk)
-                    target.flush()
-                    os.fsync(target.fileno())
-                destination = session_dir / f"{name}-{digest.hexdigest()}{extension}"
-                os.replace(temporary, destination)
-                directory_fd = os.open(session_dir, os.O_RDONLY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
+                os.fsync(directory_fd)
             finally:
-                temporary.unlink(missing_ok=True)
+                os.close(directory_fd)
+        finally:
+            temporary.unlink(missing_ok=True)
         return destination
 
     def _register_file(self, session_id: str, name: str, source: str | Path,
@@ -213,13 +212,15 @@ class ControlledPipeline:
         cover = self._load_json(manifest["session_id"], "cover")
         qa_record = (manifest.get("artifacts") or {}).get("qa_state")
         qa_hash = cover.get("qa_state_hash")
+        qa_package = self._load_verified_qa_package(manifest["session_id"], manifest)
         if (
             not isinstance(qa_record, dict)
             or qa_record.get("sha256") != qa_hash
             or self.store._verified_named_artifact(manifest, "qa_state", qa_hash) != "qa_state"
-            or not self._qa_state_passed(self._load_json(manifest["session_id"], "qa_state"))
+            or qa_package is None
+            or not self._qa_state_passed(qa_package[1])
         ):
-            raise SessionError("Kapak onayının bağlı olduğu QA sonucu doğrulanamadı.")
+            raise SessionError("Kapak onayının bağlı olduğu QA paketi doğrulanamadı.")
         reels_record = (manifest.get("artifacts") or {}).get("reels_state")
         if (
             not isinstance(reels_record, dict)
@@ -780,6 +781,9 @@ class ControlledPipeline:
             raise
 
     def approve_cover(self, session_id: str, expected_revision: int) -> dict[str, Any]:
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        self._verify_cover_binding(manifest)
         manifest = self.store.approve_cover(session_id, expected_revision)
         return self.store.transition(session_id, manifest["revision"], "E_KUYRUKTA")
 
