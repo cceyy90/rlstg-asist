@@ -254,7 +254,10 @@ class SmartRouter:
 
     def _durum_kilidi(self):
         """__init__ çalışmadan oluşturulan SmartRouter nesneleri için de kilit sağlar."""
-        return self.__dict__.setdefault("_state_lock", threading.Lock())
+        lock = self.__dict__.get("_state_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault("_state_lock", threading.Lock())
+        return lock
 
     def _ban(self, mail: str, model: str, cooldown: int, scope: str) -> None:
         key = f"*+{model}" if scope == "model" else (f"{mail}+*" if scope == "key" else f"{mail}+{model}")
