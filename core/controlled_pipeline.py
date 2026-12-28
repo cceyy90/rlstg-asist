@@ -206,10 +206,16 @@ class ControlledPipeline:
             try:
                 text = self._load_text(session_id, "text")
                 checkpoint = self._load_json(session_id, "script_checkpoint")
+                reels_state = self._load_json(session_id, "reels_state")
+                duo_plan = self._load_json(session_id, "duo_plan")
+                duo_script = self._load_json(session_id, "duo_script")
                 manifest = self.store.transition(session_id, manifest["revision"], "SENARYO_BEKLIYOR")
                 manifest = self.store.transition(session_id, manifest["revision"], "METIN_ONAYI_BEKLIYOR")
-                return {"manifest": manifest, "text": text, "checkpoint": checkpoint,
-                        "text_hash": manifest["artifacts"]["text"]["sha256"]}
+                return {
+                    "manifest": manifest, "text": text, "checkpoint": checkpoint,
+                    "text_hash": manifest["artifacts"]["text"]["sha256"],
+                    "reels_state": reels_state, "duo_plan": duo_plan, "duo_script": duo_script,
+                }
             except SessionError:
                 pass
 
@@ -235,14 +241,15 @@ class ControlledPipeline:
             if not text:
                 raise SessionError("Onaylanabilir senaryo metni boş.")
             manifest = self._register_json(session_id, "script_checkpoint", pending["checkpoint"])
+            manifest = self._register_json(session_id, "reels_state", reels_state)
+            manifest = self._register_json(session_id, "duo_plan", duo_plan)
+            manifest = self._register_json(session_id, "duo_script", duo_script)
+            # The text artifact is the durable completion marker for this stage.
             text_path = self._session_dir(session_id) / "text.txt"
             text_path.write_text(text, encoding="utf-8")
             manifest = self.store.register_artifact(
                 session_id, manifest["revision"], "text", text_path,
             )
-            manifest = self._register_json(session_id, "reels_state", reels_state)
-            manifest = self._register_json(session_id, "duo_plan", duo_plan)
-            manifest = self._register_json(session_id, "duo_script", duo_script)
             manifest = self.store.transition(session_id, manifest["revision"], "SENARYO_BEKLIYOR")
             manifest = self.store.transition(session_id, manifest["revision"], "METIN_ONAYI_BEKLIYOR")
             return {
