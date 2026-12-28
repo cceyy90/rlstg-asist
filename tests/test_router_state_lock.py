@@ -106,27 +106,21 @@ class RouterSharedStateLockTests(unittest.TestCase):
                 router._is_slow(model)
                 router.yakin_zamanda_asiri_yuk_var_mi()
 
-        threads = [threading.Thread(target=exercise, args=(i,)) for i in range(workers)]
         errors = []
 
-        def guarded(thread):
+        def guarded(index):
             try:
-                thread()
+                exercise(index)
             except BaseException as exc:
                 errors.append(exc)
 
-        # Run the same workload through independent threads while collecting errors.
-        wrapped = []
+        threads = [threading.Thread(target=guarded, args=(i,)) for i in range(workers)]
         for thread in threads:
-            target = thread.run
-            thread.run = lambda target=target: guarded(target)
-            wrapped.append(thread)
-        for thread in wrapped:
             thread.start()
-        for thread in wrapped:
+        for thread in threads:
             thread.join(timeout=5)
 
-        self.assertTrue(all(not thread.is_alive() for thread in wrapped))
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
         self.assertEqual(errors, [])
 
 
