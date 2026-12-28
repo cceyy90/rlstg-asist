@@ -9,6 +9,7 @@ Korunan davranışlar:
 """
 import json
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -98,6 +99,54 @@ class _AgenticRouter:
     def ses_uret(self, text, voice, output, log, hiz_carpani=1.0, **kwargs):
         _make_wav(output)
         return True, "fake-tts"
+
+
+
+
+class _ControlledSelectionRouter(_AgenticRouter):
+    """Returns valid Writer/Critic/Selector results for durable selection resume tests."""
+
+    def metin_uret(self, content, prompt, schema, log, arama_kullan=False, **kwargs):
+        props = schema.get("properties", {})
+        if "safety" in props and "dimensions" in props:
+            names = props["dimensions"]["required"]
+            return {
+                "score": 8,
+                "dimensions": {name: {"score": 8, "reason": "Yeterli."} for name in names},
+                "approved": True,
+                "safety": "SAFE",
+                "safety_reason": "Fact Lock ile uyumlu.",
+                "feedback": "",
+            }, "selection-test"
+        if "segments" in props:
+            if "SOLO_MALE" in prompt:
+                speakers = ("male", "male")
+            elif "SOLO_FEMALE" in prompt:
+                speakers = ("female", "female")
+            else:
+                speakers = ("female", "male")
+            return {
+                "segments": [
+                    {"speaker": speakers[0], "tts_tag": "", "text": "Bu fiyat gerçek mi?"},
+                    {"speaker": speakers[1], "tts_tag": "", "text": "Evet, ama Türkiye fiyatı değil."},
+                ],
+                "yorum_tetikleyici_soru": "Sizce değer mi?",
+            }, "selection-test"
+        if "winner_id" in props and "other_candidates" in props:
+            ids = list(dict.fromkeys(re.findall(r'"id"\\s*:\\s*"([^"]+)"', content)))
+            if not ids:
+                raise ValueError("Aday ID bulunamadı")
+            winner = ids[0]
+            return {
+                "winner_id": winner,
+                "reason": "En iyi doğrulanmış aday.",
+                "weakness": "Küçük anlatım tercihi.",
+                "other_candidates": [
+                    {"id": candidate_id, "reason": "Diğer aday daha zayıf."}
+                    for candidate_id in ids[1:]
+                ],
+            }, "selection-test"
+        return super().metin_uret(content, prompt, schema, log, arama_kullan=arama_kullan, **kwargs)
 
 
 def _mock_duo_ses(router, segments, output_path, log, hiz_carpani=1.0):
@@ -986,4 +1035,43 @@ class ControlledAgenticCheckpointTests(unittest.TestCase):
         self.assertEqual(
             sum(1 for schema in router.schemas if "kapak_basliklari" in schema.get("properties", {})),
             hook_calls,
+        )
+
+
+class ControlledDualFormatCheckpointTests(unittest.TestCase):
+    @patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5))
+    @patch("core.agentic._ses_suresini_al", return_value=25.0)
+    @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
+    def test_dual_format_selection_checkpoint_resumes_without_writer_or_critic(self, mock_tts, _mock_duration, _mock_words):
+        router = _ControlledSelectionRouter()
+        first = agentic_icerik_uretimi(
+            router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+            baglam={"dual_format_selection": True}, defer_tts=True,
+        )
+        pending = first[8]
+        self.assertTrue(pending["controlled_pending"])
+        checkpoint = pending["checkpoint"]
+        self.assertEqual(checkpoint["selection"]["status"], "approved")
+        self.assertEqual(checkpoint["selection"]["selected"]["mode"], "DUO")
+        writer_calls = sum(1 for schema in router.schemas if "segments" in schema.get("properties", {}))
+        critic_calls = sum(1 for schema in router.schemas if "safety" in schema.get("properties", {}))
+        selector_calls = sum(1 for schema in router.schemas if "winner_id" in schema.get("properties", {}))
+
+        resumed = agentic_icerik_uretimi(
+            router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+            baglam={}, approved_checkpoint=checkpoint,
+        )
+        self.assertTrue(resumed[4])
+        self.assertEqual(mock_tts.call_count, 1)
+        self.assertEqual(
+            sum(1 for schema in router.schemas if "segments" in schema.get("properties", {})),
+            writer_calls,
+        )
+        self.assertEqual(
+            sum(1 for schema in router.schemas if "safety" in schema.get("properties", {})),
+            critic_calls,
+        )
+        self.assertEqual(
+            sum(1 for schema in router.schemas if "winner_id" in schema.get("properties", {})),
+            selector_calls,
         )
