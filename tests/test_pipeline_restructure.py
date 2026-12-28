@@ -139,7 +139,7 @@ class _ControlledSelectionRouter(_AgenticRouter):
                 "yorum_tetikleyici_soru": "Sizce değer mi?",
             }, "selection-test"
         if "winner_id" in props and "other_candidates" in props:
-            ids = list(dict.fromkeys(re.findall(r'"id"\\s*:\\s*"([^"]+)"', content)))
+            ids = list(dict.fromkeys(re.findall(r'"id"\s*:\s*"([^"]+)"', content)))
             if not ids:
                 raise ValueError("Aday ID bulunamadı")
             winner = ids[0]
