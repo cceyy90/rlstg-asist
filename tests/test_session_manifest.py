@@ -335,3 +335,17 @@ def test_user_cancel_cannot_delete_media_while_worker_is_active(tmp_path):
         store.transition(session["session_id"], session["revision"], "IPTAL")
     assert media.exists()
     assert store.active_session(92)["session_id"] == session["session_id"]
+
+
+
+def test_user_activity_touch_keeps_unchanged_approval_valid(tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(93, source_path=source)
+    session = _session_to_text_approval(store, session)
+    session = store.approve_text(session["session_id"], session["revision"])
+    session = store.touch_user_activity(session["session_id"], session["revision"])
+
+    session = store.transition(session["session_id"], session["revision"], "C_KUYRUKTA")
+    assert session["status"] == "C_KUYRUKTA"
