@@ -127,8 +127,14 @@ class _ControlledSelectionRouter(_AgenticRouter):
                 speakers = ("female", "male")
             return {
                 "segments": [
-                    {"speaker": speakers[0], "tts_tag": "", "text": "Bu fiyat gerçek mi?"},
-                    {"speaker": speakers[1], "tts_tag": "", "text": "Evet, ama Türkiye fiyatı değil."},
+                    {
+                        "speaker": speakers[0], "tts_tag": "[meraklı]",
+                        "text": "Bu fiyat gerçek mi? İlk bakışta cazip görünüyor. Ama karar vermeden önce toplam maliyete bakmak gerekiyor.",
+                    },
+                    {
+                        "speaker": speakers[1], "tts_tag": "[vurgulu]",
+                        "text": "Evet, çünkü görünen rakam tek başına yeterli değil. Donanım ve kullanım koşulları hesabı değiştiriyor. Kararı verirken bütün tabloya bakmak gerekiyor.",
+                    },
                 ],
                 "yorum_tetikleyici_soru": "Sizce değer mi?",
             }, "selection-test"
