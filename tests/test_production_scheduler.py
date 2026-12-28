@@ -181,3 +181,28 @@ def test_snapshot_separates_auto_and_manual_work(tmp_path):
     assert snapshot["queued_auto"] == 1
     assert snapshot["queued_manual"] == 1
     assert snapshot["running_auto"] == snapshot["running_manual"] == 0
+
+
+
+def test_expired_lease_respects_max_attempts(tmp_path):
+    now = [100.0]
+    scheduler = ProductionScheduler(
+        tmp_path, max_concurrent=2, auto_reserved_slots=1,
+        lease_seconds=5, max_attempts=1, clock=lambda: now[0],
+    )
+    _task(scheduler, "a1", "AUTO")
+    claim = scheduler.claim_next("worker")
+    now[0] = 106.0
+
+    assert scheduler.reap_expired() == 1
+    assert scheduler.get("a1")["state"] == "failed"
+    assert scheduler.claim_next("replacement-worker") is None
+    assert claim["attempts"] == 1
+
+
+def test_non_finite_lease_durations_are_rejected(tmp_path):
+    scheduler = ProductionScheduler(tmp_path, max_concurrent=2, auto_reserved_slots=1)
+    _task(scheduler, "a1", "AUTO")
+    for value in (float("nan"), float("inf"), float("-inf"), 0, -1):
+        with pytest.raises(ValueError):
+            scheduler.claim_next("worker", lease_seconds=value)

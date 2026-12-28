@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import tempfile
@@ -46,7 +47,7 @@ class LeaseError(SchedulerError):
 
 
 def _safe_text(value: Any, field: str, limit: int = 128) -> str:
-    result = str(value or "").strip()
+    result = "" if value is None else str(value).strip()
     if not result or len(result) > limit or "\n" in result or "\r" in result:
         raise ValueError(f"Invalid {field}.")
     return result
@@ -75,7 +76,7 @@ class ProductionScheduler:
             raise ValueError("max_concurrent must be a positive integer.")
         if type(auto_reserved_slots) is not int or not 0 <= auto_reserved_slots < max_concurrent:
             raise ValueError("auto_reserved_slots must be between 0 and max_concurrent - 1.")
-        if lease_seconds <= 0:
+        if not math.isfinite(float(lease_seconds)) or lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive.")
         if type(max_attempts) is not int or max_attempts < 1:
             raise ValueError("max_attempts must be a positive integer.")
@@ -124,7 +125,9 @@ class ProductionScheduler:
                 not isinstance(task_id, str)
                 or not isinstance(task, dict)
                 or task.get("task_id") != task_id
+                or not isinstance(task.get("mode"), str)
                 or task.get("mode") not in MODES
+                or not isinstance(task.get("state"), str)
                 or task.get("state") not in TASK_STATES
             ):
                 raise SchedulerCorruption("Production queue contains an invalid task.")
@@ -219,8 +222,9 @@ class ProductionScheduler:
                 and isinstance(task.get("lease_expires_at"), (int, float))
                 and task["lease_expires_at"] <= now
             ):
+                attempts_exhausted = int(task.get("attempts", 0)) >= self.max_attempts
                 task.update({
-                    "state": "queued",
+                    "state": "failed" if attempts_exhausted else "queued",
                     "updated_at": now,
                     "lease_owner": None,
                     "lease_token": None,
@@ -238,8 +242,8 @@ class ProductionScheduler:
     def claim_next(self, worker_id: str, lease_seconds: float | None = None) -> dict[str, Any] | None:
         worker_id = _safe_text(worker_id, "worker_id")
         duration = self.lease_seconds if lease_seconds is None else float(lease_seconds)
-        if duration <= 0:
-            raise ValueError("lease_seconds must be positive.")
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("lease_seconds must be a finite positive number.")
 
         def mutate(state):
             now = float(self._clock())
