@@ -431,6 +431,13 @@ class SessionManifestStore:
         source = raw_source.resolve()
         if not source.is_file():
             raise SessionError("Kaynak video normal bir dosya olmalı.")
+        snapshot = self.read(session_id)
+        if int(snapshot.get("revision", -1)) != int(expected_revision):
+            raise RevisionConflict(
+                f"Beklenen revision {expected_revision}, mevcut {snapshot.get('revision')}."
+            )
+        if snapshot.get("status") != "A_KUYRUKTA":
+            raise InvalidTransition("Kaynak video yalnız ilk kuyruk aşamasında değiştirilebilir.")
         check_disk_space(self.root, source.stat().st_size, reserve_bytes)
         session_dir = self._session_dir(session_id).resolve()
         temporary = session_dir / f".source.{uuid.uuid4().hex}.tmp"
@@ -581,6 +588,7 @@ class SessionManifestStore:
                 session_id = _safe_session_id(session_dir.name)
                 manifest = self.read(session_id)
                 if _is_terminal(manifest.get("status", "")):
+                    self.cleanup_media(session_id)  # terminal yazımı sonrası çökme kurtarması
                     continue
                 if manifest.get("status") in ACTIVE_WORK_STATES:
                     continue  # TTL hiçbir canlı worker'ın dosyalarını silmemeli.
