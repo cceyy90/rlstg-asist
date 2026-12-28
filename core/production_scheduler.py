@@ -7,6 +7,7 @@ is no longer valid. AUTO capacity is reserved independently of queue order.
 from __future__ import annotations
 
 import contextlib
+import copy
 import fcntl
 import json
 import math
@@ -87,14 +88,22 @@ class ProductionScheduler:
         self.root = raw_root.resolve()
         self.queue_path = self.root / "queue.json"
         self.lock_path = self.root / ".queue.lock"
+        self._reject_symlink(self.lock_path, "Scheduler lock")
+        self._reject_symlink(self.queue_path, "Scheduler queue")
         self.max_concurrent = max_concurrent
         self.auto_reserved_slots = auto_reserved_slots
         self.lease_seconds = float(lease_seconds)
         self.max_attempts = max_attempts
         self._clock = clock or time.time
 
+    @staticmethod
+    def _reject_symlink(path: Path, label: str) -> None:
+        if path.is_symlink():
+            raise SchedulerCorruption(f"{label} cannot be a symlink.")
+
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
+        self._reject_symlink(self.lock_path, "Scheduler lock")
         with self.lock_path.open("a+b") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
@@ -106,14 +115,21 @@ class ProductionScheduler:
         return {"schema_version": QUEUE_SCHEMA_VERSION, "revision": 0, "tasks": {}}
 
     def _read_unlocked(self) -> dict[str, Any]:
+        self._reject_symlink(self.queue_path, "Scheduler queue")
         if not self.queue_path.exists():
             return self._empty_state()
         try:
-            state = json.loads(self.queue_path.read_text(encoding="utf-8"))
+            state = json.loads(
+                self.queue_path.read_text(encoding="utf-8"),
+                parse_constant=lambda value: (_ for _ in ()).throw(
+                    ValueError(f"Non-finite JSON constant: {value}")
+                ),
+            )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             raise SchedulerCorruption("Production queue JSON is unreadable.") from exc
         if (
             not isinstance(state, dict)
+            or type(state.get("schema_version")) is not int
             or state.get("schema_version") != QUEUE_SCHEMA_VERSION
             or type(state.get("revision")) is not int
             or state["revision"] < 0
@@ -127,18 +143,49 @@ class ProductionScheduler:
                 or task.get("task_id") != task_id
                 or not isinstance(task.get("mode"), str)
                 or task.get("mode") not in MODES
+                or not isinstance(task.get("stage"), str)
+                or task.get("stage") not in STAGES
+                or (task["mode"] == "AUTO" and task["stage"] != "PIPELINE")
+                or (task["mode"] == "MANUEL" and task["stage"] == "PIPELINE")
                 or not isinstance(task.get("state"), str)
                 or task.get("state") not in TASK_STATES
+                or not isinstance(task.get("session_id"), str)
+                or not task["session_id"]
+                or not isinstance(task.get("chat_id"), str)
+                or not task["chat_id"]
+                or not self._is_finite_number(task.get("created_at"))
+                or not self._is_finite_number(task.get("updated_at"))
+                or type(task.get("attempts")) is not int
+                or task["attempts"] < 0
             ):
                 raise SchedulerCorruption("Production queue contains an invalid task.")
+            if task["state"] == "running" and (
+                not self._is_finite_number(task.get("lease_expires_at"))
+                or not isinstance(task.get("lease_owner"), str)
+                or not task["lease_owner"]
+                or not isinstance(task.get("lease_token"), str)
+                or not task["lease_token"]
+            ):
+                raise SchedulerCorruption("Running task has an invalid lease.")
         return state
+
+    @staticmethod
+    def _is_finite_number(value: Any) -> bool:
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+        )
 
     def _write_unlocked(self, state: dict[str, Any]) -> None:
         fd, temp_name = tempfile.mkstemp(prefix=".queue.", suffix=".tmp", dir=str(self.root))
         temporary = Path(temp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(state, stream, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+                json.dump(
+                    state, stream, ensure_ascii=False, separators=(",", ":"),
+                    sort_keys=True, allow_nan=False,
+                )
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -154,9 +201,11 @@ class ProductionScheduler:
     def _mutate(self, callback):
         with self._locked():
             state = self._read_unlocked()
+            before = copy.deepcopy(state)
             result = callback(state)
-            state["revision"] += 1
-            self._write_unlocked(state)
+            if state != before:
+                state["revision"] += 1
+                self._write_unlocked(state)
             return result
 
     @staticmethod
@@ -292,8 +341,8 @@ class ProductionScheduler:
     def renew(self, task_id: str, worker_id: str, lease_token: str,
               lease_seconds: float | None = None) -> dict[str, Any]:
         duration = self.lease_seconds if lease_seconds is None else float(lease_seconds)
-        if duration <= 0:
-            raise ValueError("lease_seconds must be positive.")
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("lease_seconds must be a finite positive number.")
 
         def mutate(state):
             task = state["tasks"].get(task_id)

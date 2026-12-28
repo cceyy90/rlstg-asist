@@ -206,3 +206,95 @@ def test_non_finite_lease_durations_are_rejected(tmp_path):
     for value in (float("nan"), float("inf"), float("-inf"), 0, -1):
         with pytest.raises(ValueError):
             scheduler.claim_next("worker", lease_seconds=value)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), 0, -1])
+def test_renew_rejects_invalid_durations_without_changing_lease(tmp_path, value):
+    scheduler = ProductionScheduler(tmp_path, max_concurrent=2, auto_reserved_slots=1)
+    _task(scheduler, "a1", "AUTO")
+    claim = scheduler.claim_next("worker")
+    before = scheduler.get("a1")["lease_expires_at"]
+
+    with pytest.raises(ValueError):
+        scheduler.renew("a1", "worker", claim["lease_token"], lease_seconds=value)
+
+    assert scheduler.get("a1")["lease_expires_at"] == before
+
+
+def test_queue_and_lock_symlinks_are_rejected(tmp_path):
+    queue_root = tmp_path / "queue-root"
+    queue_root.mkdir()
+    outside_queue = tmp_path / "outside-queue.json"
+    outside_queue.write_text('{"untouched": true}', encoding="utf-8")
+    (queue_root / "queue.json").symlink_to(outside_queue)
+    with pytest.raises(SchedulerError):
+        ProductionScheduler(queue_root, max_concurrent=2, auto_reserved_slots=1)
+    assert outside_queue.read_text(encoding="utf-8") == '{"untouched": true}'
+
+    lock_root = tmp_path / "lock-root"
+    lock_root.mkdir()
+    outside_lock = tmp_path / "outside-lock"
+    outside_lock.write_text("", encoding="utf-8")
+    (lock_root / ".queue.lock").symlink_to(outside_lock)
+    with pytest.raises(SchedulerError):
+        ProductionScheduler(lock_root, max_concurrent=2, auto_reserved_slots=1)
+
+
+@pytest.mark.parametrize("payload", [
+    '{"schema_version": true, "revision": 0, "tasks": {}}',
+    '{"schema_version": 1, "revision": 0, "tasks": {"x": {"task_id":"x","mode":"AUTO","stage":"PIPELINE","state":"queued","session_id":"s","chat_id":"1","created_at":"bad","updated_at":1,"attempts":0}}}',
+    '{"schema_version": 1, "revision": 0, "tasks": {"x": {"task_id":"x","mode":"AUTO","stage":"PIPELINE","state":"queued","session_id":"s","chat_id":"1","created_at":NaN,"updated_at":1,"attempts":0}}}',
+    '{"schema_version": 1, "revision": 0, "tasks": {"x": {"task_id":"x","mode":"AUTO","stage":"PIPELINE","state":"queued","session_id":"s","chat_id":"1","created_at":1,"updated_at":1,"attempts":true}}}',
+    '{"schema_version": 1, "revision": 0, "tasks": {"x": {"task_id":"x","mode":"AUTO","stage":"PIPELINE","state":"running","session_id":"s","chat_id":"1","created_at":1,"updated_at":1,"attempts":1,"lease_owner":"w","lease_token":"t","lease_expires_at":null}}}',
+    '{"schema_version": 1, "revision": 0, "tasks": {"x": {"task_id":"x","mode":"AUTO","stage":"PIPELINE","state":"running","session_id":"s","chat_id":"1","created_at":1,"updated_at":1,"attempts":1,"lease_owner":"w","lease_token":"t","lease_expires_at":NaN}}}',
+    '{"schema_version": 1, "revision": 0, "tasks": {"x": {"task_id":"x","mode":"AUTO","stage":"queued","session_id":"s","chat_id":"1","created_at":1,"updated_at":1,"attempts":0}}}',
+    '{"schema_version": 1, "revision": 0, "tasks": {"x": {"task_id":"x","mode":"MANUEL","stage":"PIPELINE","state":"queued","session_id":"s","chat_id":"1","created_at":1,"updated_at":1,"attempts":0}}}',
+])
+def test_invalid_queue_schema_fails_closed_without_rewriting(tmp_path, payload):
+    scheduler = ProductionScheduler(tmp_path, max_concurrent=2, auto_reserved_slots=1)
+    scheduler.queue_path.write_text(payload, encoding="utf-8")
+
+    with pytest.raises(SchedulerCorruption):
+        scheduler.snapshot()
+
+    assert scheduler.queue_path.read_text(encoding="utf-8") == payload
+
+
+def test_noop_operations_do_not_advance_revision_or_write_queue(tmp_path, monkeypatch):
+    scheduler = ProductionScheduler(tmp_path, max_concurrent=2, auto_reserved_slots=1)
+    initial = scheduler.snapshot()["revision"]
+    writes = []
+    original_write = scheduler._write_unlocked
+
+    def track_write(state):
+        writes.append(state["revision"])
+        return original_write(state)
+
+    monkeypatch.setattr(scheduler, "_write_unlocked", track_write)
+    assert scheduler.claim_next("idle-worker") is None
+    assert scheduler.reap_expired() == 0
+    assert scheduler.snapshot()["revision"] == initial
+
+    _task(scheduler, "same", "AUTO")
+    after_enqueue = scheduler.snapshot()["revision"]
+    before_noop_writes = len(writes)
+    _task(scheduler, "same", "AUTO")
+    assert scheduler.snapshot()["revision"] == after_enqueue
+    assert len(writes) == before_noop_writes
+
+
+def test_claim_reaps_expired_task_and_advances_revision(tmp_path):
+    now = [100.0]
+    scheduler = ProductionScheduler(
+        tmp_path, max_concurrent=1, auto_reserved_slots=0,
+        lease_seconds=5, clock=lambda: now[0],
+    )
+    _task(scheduler, "a1", "AUTO")
+    claim = scheduler.claim_next("worker")
+    before = scheduler.snapshot()["revision"]
+    now[0] = 106.0
+
+    replacement = scheduler.claim_next("replacement-worker")
+    assert replacement["task_id"] == "a1"
+    assert scheduler.snapshot()["revision"] == before + 1
+    assert claim["lease_token"] != replacement["lease_token"]
