@@ -106,6 +106,14 @@ class _AgenticRouter:
 class _ControlledSelectionRouter(_AgenticRouter):
     """Returns valid Writer/Critic/Selector results for durable selection resume tests."""
 
+    def __init__(self):
+        super().__init__()
+        self.tts_calls = 0
+
+    def ses_uret(self, text, voice, output, log, hiz_carpani=1.0, **kwargs):
+        self.tts_calls += 1
+        return super().ses_uret(text, voice, output, log, hiz_carpani=hiz_carpani, **kwargs)
+
     def metin_uret(self, content, prompt, schema, log, arama_kullan=False, **kwargs):
         props = schema.get("properties", {})
         if "safety" in props and "dimensions" in props:
@@ -1025,7 +1033,7 @@ class ControlledAgenticCheckpointTests(unittest.TestCase):
         )
         self.assertTrue(resumed[4])
         self.assertTrue(resumed[7])
-        self.assertEqual(mock_tts.call_count, 1)
+        self.assertEqual(mock_tts.call_count + router.tts_calls, 1)
         self.assertEqual(
             sum(1 for schema in router.schemas if "segments" in schema.get("properties", {})),
             script_writer_calls,
