@@ -1,0 +1,466 @@
+"""Durable controlled-session manifests (infrastructure only).
+
+This module deliberately does not start workers, call Telegram, or alter the
+Reels production pipeline. Later orchestration/UI layers may use this store.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Iterator
+
+
+SCHEMA_VERSION = 1
+SESSION_TTL_SECONDS = 24 * 60 * 60
+
+STATES = frozenset({
+    "A_KUYRUKTA", "A_CALISIYOR", "HIKAYE_BEKLIYOR",
+    "B_KUYRUKTA", "B_CALISIYOR", "SENARYO_BEKLIYOR",
+    "METIN_ONAYI_BEKLIYOR", "C_KUYRUKTA", "C_CALISIYOR",
+    "KAPAK_BEKLIYOR", "E_KUYRUKTA", "E_CALISIYOR",
+    "TESLIM_HAZIR", "GONDERILIYOR", "TESLIM_EDILDI",
+    "ADAY_YOK", "HIKAYE_YOK", "QA_KALDI",
+    "HATA_KURTARILABILIR", "HATA_KALICI", "TESLIM_BELIRSIZ",
+    "IPTAL", "SURESI_DOLDU",
+})
+
+TRANSITIONS = {
+    "A_KUYRUKTA": {"A_CALISIYOR"},
+    "A_CALISIYOR": {"HIKAYE_BEKLIYOR", "ADAY_YOK", "HIKAYE_YOK"},
+    "HIKAYE_BEKLIYOR": {"B_KUYRUKTA"},
+    "B_KUYRUKTA": {"B_CALISIYOR"},
+    "B_CALISIYOR": {"SENARYO_BEKLIYOR"},
+    "SENARYO_BEKLIYOR": {"METIN_ONAYI_BEKLIYOR"},
+    "METIN_ONAYI_BEKLIYOR": {"C_KUYRUKTA"},
+    "C_KUYRUKTA": {"C_CALISIYOR"},
+    "C_CALISIYOR": {"KAPAK_BEKLIYOR", "QA_KALDI"},
+    "KAPAK_BEKLIYOR": {"E_KUYRUKTA"},
+    "E_KUYRUKTA": {"E_CALISIYOR"},
+    "E_CALISIYOR": {"TESLIM_HAZIR"},
+    "TESLIM_HAZIR": {"GONDERILIYOR"},
+    "GONDERILIYOR": {"TESLIM_EDILDI", "TESLIM_BELIRSIZ"},
+}
+ERROR_STATES = frozenset({"HATA_KURTARILABILIR", "HATA_KALICI"})
+TERMINAL_STATES = frozenset({"TESLIM_EDILDI", "HATA_KALICI", "IPTAL", "SURESI_DOLDU"})
+MEDIA_CLEANUP_STATES = TERMINAL_STATES
+ACTIVE_WORK_STATES = frozenset({
+    "A_CALISIYOR", "B_CALISIYOR", "C_CALISIYOR", "E_CALISIYOR", "GONDERILIYOR",
+})
+
+
+class SessionError(RuntimeError):
+    """Base error for controlled-session storage."""
+
+
+class ActiveSessionExists(SessionError):
+    """The chat already has a non-terminal session."""
+
+
+class SessionNotFound(SessionError):
+    """The requested session does not exist."""
+
+
+class RevisionConflict(SessionError):
+    """A manifest changed since the caller last read it."""
+
+
+class InvalidTransition(SessionError):
+    """A requested state transition is not allowed."""
+
+
+class InsufficientDiskSpace(SessionError):
+    """There is not enough free disk space for the requested operation."""
+
+
+def sha256_file(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_disk_space(path: str | Path, required_bytes: int = 0,
+                     reserve_bytes: int = 0) -> int:
+    """Return free bytes; raise unless free >= required + explicitly supplied reserve.
+
+    No reserve threshold is invented here. The caller must supply the VDS-specific
+    reserve once its capacity has been measured.
+    """
+    required = max(0, int(required_bytes))
+    reserve = max(0, int(reserve_bytes))
+    free = shutil.disk_usage(Path(path)).free
+    if free < required + reserve:
+        raise InsufficientDiskSpace(
+            f"Yetersiz disk alanı: {free} bayt boş, "
+            f"{required + reserve} bayt gerekli."
+        )
+    return free
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as stream:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_json(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _safe_session_id(value: str) -> str:
+    try:
+        return uuid.UUID(hex=str(value)).hex
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise ValueError("Geçersiz session_id") from exc
+
+
+def _is_terminal(status: str) -> bool:
+    return status in TERMINAL_STATES
+
+
+class SessionManifestStore:
+    """Filesystem-backed, revision-checked session and artifact manifest store."""
+
+    def __init__(self, root: str | Path | None = None, ttl_seconds: int = SESSION_TTL_SECONDS):
+        if root is None:
+            root = Path(__file__).resolve().parents[1] / "data" / "sessions"
+        self.root = Path(root)
+        self.ttl_seconds = int(ttl_seconds)
+        if self.ttl_seconds <= 0:
+            raise ValueError("ttl_seconds pozitif olmalı")
+        self.index_path = self.root / "active_by_chat.json"
+        self.index_lock = self.root / ".active_by_chat.lock"
+
+    def _session_dir(self, session_id: str) -> Path:
+        return self.root / _safe_session_id(session_id)
+
+    def _manifest_path(self, session_id: str) -> Path:
+        return self._session_dir(session_id) / "manifest.json"
+
+    def _manifest_lock(self, session_id: str) -> Path:
+        return self._session_dir(session_id) / ".manifest.lock"
+
+    def _read_index(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.index_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"schema_version": SCHEMA_VERSION, "active_by_chat": {}}
+        if not isinstance(data, dict) or not isinstance(data.get("active_by_chat"), dict):
+            raise SessionError("Oturum indeks dosyası bozuk.")
+        return data
+
+    def _read_manifest_unlocked(self, session_id: str) -> dict[str, Any]:
+        path = self._manifest_path(session_id)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            raise SessionNotFound(session_id) from exc
+        if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+            raise SessionError("Manifest şeması tanınmıyor.")
+        return data
+
+    def read(self, session_id: str) -> dict[str, Any]:
+        with _file_lock(self._manifest_lock(session_id)):
+            return self._read_manifest_unlocked(session_id)
+
+    def active_session(self, chat_id: str | int) -> dict[str, Any] | None:
+        key = str(chat_id)
+        with _file_lock(self.index_lock):
+            session_id = self._read_index()["active_by_chat"].get(key)
+        if not session_id:
+            return None
+        try:
+            manifest = self.read(session_id)
+        except SessionNotFound:
+            return None
+        if _is_terminal(manifest.get("status", "")):
+            return None
+        return manifest
+
+    def create_session(self, chat_id: str | int, source_path: str | Path | None = None,
+                       metadata: dict[str, Any] | None = None,
+                       reserve_bytes: int = 0) -> dict[str, Any]:
+        source = Path(source_path).resolve() if source_path is not None else None
+        source_size = source.stat().st_size if source is not None else 0
+        check_disk_space(self.root, source_size, reserve_bytes)
+        chat_key = str(chat_id)
+        session_id = uuid.uuid4().hex
+        now = time.time()
+        session_dir = self._session_dir(session_id)
+
+        with _file_lock(self.index_lock):
+            index = self._read_index()
+            previous_id = index["active_by_chat"].get(chat_key)
+            if previous_id:
+                try:
+                    previous = self._read_manifest_unlocked(previous_id)
+                except SessionNotFound:
+                    previous = None
+                if previous and not _is_terminal(previous.get("status", "")):
+                    raise ActiveSessionExists(
+                        f"Bu sohbetin etkin oturumu var: {previous_id}"
+                    )
+
+            session_dir.mkdir(parents=True, exist_ok=False)
+            source_record = None
+            input_hash = None
+            try:
+                if source is not None:
+                    if not source.is_file():
+                        raise FileNotFoundError(source)
+                    destination = session_dir / f"source{source.suffix.lower()}"
+                    shutil.copy2(source, destination)
+                    input_hash = sha256_file(destination)
+                    source_record = {
+                        "path": destination.name,
+                        "sha256": input_hash,
+                        "size_bytes": destination.stat().st_size,
+                    }
+                manifest = {
+                    "schema_version": SCHEMA_VERSION,
+                    "session_id": session_id,
+                    "chat_id": chat_key,
+                    "status": "A_KUYRUKTA",
+                    "revision": 1,
+                    "created_at": now,
+                    "updated_at": now,
+                    "last_user_activity_at": now,
+                    "input_hash": input_hash,
+                    "source_video": source_record,
+                    "artifacts": {},
+                    "approvals": {},
+                    "metadata": dict(metadata or {}),
+                    "resume_state": None,
+                    "last_error": None,
+                }
+                _atomic_json(session_dir / "manifest.json", manifest)
+                index["schema_version"] = SCHEMA_VERSION
+                index["active_by_chat"][chat_key] = session_id
+                _atomic_json(self.index_path, index)
+                return manifest
+            except Exception:
+                shutil.rmtree(session_dir, ignore_errors=True)
+                raise
+
+    def _write_update(self, session_id: str, expected_revision: int,
+                      mutate) -> dict[str, Any]:
+        with _file_lock(self._manifest_lock(session_id)):
+            manifest = self._read_manifest_unlocked(session_id)
+            if int(manifest.get("revision", -1)) != int(expected_revision):
+                raise RevisionConflict(
+                    f"Beklenen revision {expected_revision}, mevcut {manifest.get('revision')}."
+                )
+            mutate(manifest)
+            manifest["revision"] = int(manifest["revision"]) + 1
+            manifest["updated_at"] = time.time()
+            _atomic_json(self._manifest_path(session_id), manifest)
+            return manifest
+
+    def touch_user_activity(self, session_id: str, expected_revision: int) -> dict[str, Any]:
+        return self._write_update(
+            session_id, expected_revision,
+            lambda manifest: manifest.update(last_user_activity_at=time.time()),
+        )
+
+    def update_metadata(self, session_id: str, expected_revision: int,
+                        metadata_patch: dict[str, Any]) -> dict[str, Any]:
+        def mutate(manifest):
+            metadata = dict(manifest.get("metadata") or {})
+            metadata.update(metadata_patch)
+            manifest["metadata"] = metadata
+            # Any material input edit invalidates approvals; callers must record
+            # a new approval against the new revision/input hash.
+            manifest["approvals"] = {}
+        return self._write_update(session_id, expected_revision, mutate)
+
+    def transition(self, session_id: str, expected_revision: int,
+                   new_status: str, error: str | None = None) -> dict[str, Any]:
+        if new_status not in STATES:
+            raise InvalidTransition(f"Bilinmeyen durum: {new_status}")
+
+        def mutate(manifest):
+            current = manifest["status"]
+            if current in TERMINAL_STATES:
+                raise InvalidTransition(f"Terminal durumdan geçiş yapılamaz: {current}")
+            if new_status == "HATA_KURTARILABILIR":
+                if current not in STATES - TERMINAL_STATES:
+                    raise InvalidTransition(current)
+                manifest["resume_state"] = current
+            elif new_status == "HATA_KALICI":
+                manifest["last_error"] = str(error or "")[:1000]
+            elif new_status in {"IPTAL", "SURESI_DOLDU"}:
+                pass
+            elif current == "HATA_KURTARILABILIR":
+                if new_status != manifest.get("resume_state"):
+                    raise InvalidTransition("Kurtarma yalnız kaydedilen aşamaya dönebilir.")
+                manifest["resume_state"] = None
+            elif new_status == "TESLIM_BELIRSIZ":
+                if current != "GONDERILIYOR":
+                    raise InvalidTransition("TESLIM_BELIRSIZ yalnız gönderim sırasında kullanılabilir.")
+            elif new_status in {"ADAY_YOK", "HIKAYE_YOK"}:
+                if current != "A_CALISIYOR":
+                    raise InvalidTransition(f"{new_status} yalnız A_CALISIYOR durumundan kullanılabilir.")
+            elif new_status == "QA_KALDI":
+                if current != "C_CALISIYOR":
+                    raise InvalidTransition("QA_KALDI yalnız C_CALISIYOR durumundan kullanılabilir.")
+            elif new_status not in TRANSITIONS.get(current, set()):
+                raise InvalidTransition(f"İzin verilmeyen geçiş: {current} → {new_status}")
+
+            if current == "METIN_ONAYI_BEKLIYOR" and new_status == "C_KUYRUKTA":
+                approval = manifest.get("approvals", {}).get("text")
+                if not approval or approval.get("input_hash") != manifest.get("input_hash"):
+                    raise InvalidTransition("Güncel metin onayı olmadan C aşaması başlayamaz.")
+            manifest["status"] = new_status
+            if error is not None:
+                manifest["last_error"] = str(error)[:1000]
+
+        updated = self._write_update(session_id, expected_revision, mutate)
+        if _is_terminal(updated["status"]):
+            self._release_active_chat(updated["chat_id"], session_id)
+            self.cleanup_media(session_id)
+        return updated
+
+    def approve_text(self, session_id: str, expected_revision: int,
+                     input_hash: str | None = None) -> dict[str, Any]:
+        def mutate(manifest):
+            if manifest["status"] != "METIN_ONAYI_BEKLIYOR":
+                raise InvalidTransition("Metin yalnız onay bekleme durumunda onaylanabilir.")
+            expected_hash = manifest.get("input_hash")
+            if input_hash is not None and input_hash != expected_hash:
+                raise RevisionConflict("Onaylanan metnin input_hash değeri değişmiş.")
+            manifest.setdefault("approvals", {})["text"] = {
+                "approved": True,
+                "revision": int(manifest["revision"]) + 1,
+                "input_hash": expected_hash,
+                "approved_at": time.time(),
+            }
+        return self._write_update(session_id, expected_revision, mutate)
+
+    def register_artifact(self, session_id: str, expected_revision: int,
+                          name: str, artifact_path: str | Path,
+                          input_hash: str | None = None) -> dict[str, Any]:
+        session_dir = self._session_dir(session_id).resolve()
+        path = Path(artifact_path).resolve()
+        try:
+            relative = path.relative_to(session_dir)
+        except ValueError as exc:
+            raise SessionError("Artifact oturum klasörünün dışında olamaz.") from exc
+        if not path.is_file() or path.is_symlink():
+            raise SessionError("Artifact normal bir dosya olmalı.")
+        digest = sha256_file(path)
+        size = path.stat().st_size
+
+        def mutate(manifest):
+            actual_input_hash = manifest.get("input_hash")
+            if input_hash is not None and input_hash != actual_input_hash:
+                raise RevisionConflict("Artifact farklı input_hash ile üretildi.")
+            manifest.setdefault("artifacts", {})[str(name)] = {
+                "path": relative.as_posix(),
+                "sha256": digest,
+                "size_bytes": size,
+                "input_hash": actual_input_hash,
+                "registered_at": time.time(),
+            }
+        return self._write_update(session_id, expected_revision, mutate)
+
+    def recover_artifacts(self, session_id: str) -> dict[str, Path]:
+        """Only manifest-listed artifacts with matching SHA-256 and input_hash are reusable."""
+        manifest = self.read(session_id)
+        session_dir = self._session_dir(session_id).resolve()
+        recovered: dict[str, Path] = {}
+        for name, record in (manifest.get("artifacts") or {}).items():
+            try:
+                relative = Path(record["path"])
+                if relative.is_absolute() or ".." in relative.parts:
+                    continue
+                path = (session_dir / relative).resolve()
+                path.relative_to(session_dir)
+                if not path.is_file() or path.is_symlink():
+                    continue
+                if record.get("input_hash") != manifest.get("input_hash"):
+                    continue
+                if sha256_file(path) != record.get("sha256"):
+                    continue
+                recovered[name] = path
+            except (KeyError, OSError, ValueError):
+                continue
+        return recovered
+
+    def expire_stale_sessions(self, now: float | None = None) -> list[str]:
+        now = time.time() if now is None else float(now)
+        expired = []
+        if not self.root.exists():
+            return expired
+        for session_dir in self.root.iterdir():
+            if not session_dir.is_dir() or session_dir.name.startswith("."):
+                continue
+            try:
+                session_id = _safe_session_id(session_dir.name)
+                manifest = self.read(session_id)
+                if _is_terminal(manifest.get("status", "")):
+                    continue
+                if now - float(manifest.get("last_user_activity_at", 0)) < self.ttl_seconds:
+                    continue
+                updated = self.transition(
+                    session_id, int(manifest["revision"]), "SURESI_DOLDU"
+                )
+                expired.append(updated["session_id"])
+            except (SessionError, OSError, ValueError, KeyError):
+                continue
+        return expired
+
+    def cleanup_media(self, session_id: str) -> None:
+        """Remove media/artifacts but preserve the small manifest and lock files."""
+        session_dir = self._session_dir(session_id)
+        if not session_dir.exists():
+            return
+        for child in session_dir.iterdir():
+            if child.name in {"manifest.json", ".manifest.lock"}:
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                try:
+                    child.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _release_active_chat(self, chat_id: str | int, session_id: str) -> None:
+        with _file_lock(self.index_lock):
+            index = self._read_index()
+            key = str(chat_id)
+            if index["active_by_chat"].get(key) == session_id:
+                index["active_by_chat"].pop(key, None)
+                _atomic_json(self.index_path, index)
