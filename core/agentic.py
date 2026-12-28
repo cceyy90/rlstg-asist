@@ -1722,24 +1722,6 @@ def kapaklari_yeniden_uret(router, reels_state, baglam, fact_state, editorial_st
     Script + TTS yeniden üretilmeden sadece Hook ajanı QA geri bildirimiyle
     tekrar çalıştırılır. reels_state'in kapak alanları güncellenmiş kopyasını döndürür."""
     baglam = baglam if isinstance(baglam, dict) else {}
-    if approved_checkpoint is not None:
-        if not isinstance(approved_checkpoint, dict):
-            raise ValueError("Kontrollü üretim checkpoint'i geçersiz.")
-        if not isinstance(approved_checkpoint.get("script_state"), dict):
-            raise ValueError("Onaylı checkpoint senaryo verisi içermiyor.")
-        if not isinstance(approved_checkpoint.get("critic"), dict):
-            raise ValueError("Onaylı checkpoint Critic kararını içermiyor.")
-        selection = approved_checkpoint.get("selection")
-        if selection is not None and (
-            not isinstance(selection, dict) or not isinstance(selection.get("selected"), dict)
-        ):
-            raise ValueError("Onaylı checkpoint aday seçimini doğrulayamıyor.")
-        baglam["detective_state"] = approved_checkpoint.get("detective_state") or {}
-        baglam["detective_basarili"] = True
-        baglam["hook_state"] = approved_checkpoint.get("hook_state") or {}
-        baglam["hook_ajan_basarili"] = bool(approved_checkpoint.get("hook_ajan_basarili", True))
-        baglam["dual_format_selection"] = False
-        baglam["tts_measurements"] = list(approved_checkpoint.get("tts_measurements") or [])
     detective_state = baglam.get("detective_state") or {}
     hook_state, kapak_basliklari, basarili = _hook_uret(router, detective_state, fact_state, editorial_state, log, geri_bildirim=qa_geri_bildirimi)
     onceki = _object_state_or_empty(reels_state).get("kapak_basliklari")
@@ -1774,6 +1756,24 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
        kullanilan_ses_modeli, ses_modu, ses_dosyasi, metadata_state)
     """
     baglam = baglam if isinstance(baglam, dict) else {}
+    if approved_checkpoint is not None:
+        if not isinstance(approved_checkpoint, dict):
+            raise ValueError("Kontrollü üretim checkpoint'i geçersiz.")
+        if not isinstance(approved_checkpoint.get("script_state"), dict):
+            raise ValueError("Onaylı checkpoint senaryo verisi içermiyor.")
+        if not isinstance(approved_checkpoint.get("critic"), dict):
+            raise ValueError("Onaylı checkpoint Critic kararını içermiyor.")
+        selection = approved_checkpoint.get("selection")
+        if selection is not None and (
+            not isinstance(selection, dict) or not isinstance(selection.get("selected"), dict)
+        ):
+            raise ValueError("Onaylı checkpoint aday seçimini doğrulayamıyor.")
+        baglam["detective_state"] = approved_checkpoint.get("detective_state") or {}
+        baglam["detective_basarili"] = True
+        baglam["hook_state"] = approved_checkpoint.get("hook_state") or {}
+        baglam["hook_ajan_basarili"] = bool(approved_checkpoint.get("hook_ajan_basarili", True))
+        baglam["dual_format_selection"] = False
+        baglam["tts_measurements"] = list(approved_checkpoint.get("tts_measurements") or [])
     tts_history = baglam.get("tts_measurements")
     if not isinstance(tts_history, list):
         tts_history = baglam["tts_measurements"] = []
