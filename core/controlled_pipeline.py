@@ -203,7 +203,10 @@ class ControlledPipeline:
             session_id, expected_revision, manifest.get("resume_state"),
         )
 
-    def run_story(self, session_id: str, router, *, video_bytes: bytes | None = None, gemini_dosya_yolu: str | Path | None = None, log=None) -> dict[str, Any]:
+    def run_story(
+        self, session_id: str, router, *, video_bytes: bytes | None = None,
+        gemini_dosya_yolu: str | Path | None = None, log=None,
+    ) -> dict[str, Any]:
         log = self._log(log)
         manifest = self.store.read(session_id)
         self._require_controlled(manifest)
