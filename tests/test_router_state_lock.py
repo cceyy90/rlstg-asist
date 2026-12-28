@@ -1,7 +1,13 @@
 """Concurrency regression tests for SmartRouter's shared mutable state."""
+import os
+import sys
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import patch
+
+os.environ.setdefault("GEMINI_API_KEY", "test-only-not-a-real-key")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.router import SmartRouter
 
