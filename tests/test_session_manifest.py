@@ -79,8 +79,10 @@ def test_text_approval_is_bound_to_current_revision_and_input_hash(tmp_path):
 
 
 def test_metadata_revision_invalidates_old_text_approval(tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
     store = SessionManifestStore(tmp_path / "sessions")
-    session = store.create_session(42)
+    session = store.create_session(42, source_path=source)
     session = _session_to_text_approval(store, session)
     session = store.approve_text(session["session_id"], session["revision"])
     session = store.update_metadata(session["session_id"], session["revision"], {"note": "changed"})
@@ -141,8 +143,10 @@ def test_recoverable_failure_resumes_only_recorded_state(tmp_path):
 
 
 def test_delivery_uncertain_retains_artifacts_and_blocks_second_session(tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
     store = SessionManifestStore(tmp_path / "sessions")
-    session = store.create_session(42)
+    session = store.create_session(42, source_path=source)
     for status in (
         "A_CALISIYOR", "HIKAYE_BEKLIYOR", "B_KUYRUKTA", "B_CALISIYOR",
         "SENARYO_BEKLIYOR", "METIN_ONAYI_BEKLIYOR",
@@ -239,8 +243,10 @@ def test_source_verification_rejects_tampered_input(tmp_path):
 
 
 def test_uncertain_delivery_cannot_be_automatically_retried_or_cancelled(tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
     store = SessionManifestStore(tmp_path / "sessions")
-    session = store.create_session(90)
+    session = store.create_session(90, source_path=source)
     for status in (
         "A_CALISIYOR", "HIKAYE_BEKLIYOR", "B_KUYRUKTA", "B_CALISIYOR",
         "SENARYO_BEKLIYOR", "METIN_ONAYI_BEKLIYOR",
@@ -295,3 +301,21 @@ def test_missing_active_index_is_rebuilt_from_manifest_after_restart(tmp_path):
     assert (root / "active_by_chat.json").exists()
     with pytest.raises(ActiveSessionExists):
         restarted.create_session(1234)
+
+
+
+def test_persisted_error_redacts_common_credentials():
+    from core.session_manifest import _safe_error_text
+
+    raw = (
+        "token=secret-value API_KEY:abc123 "
+        "Authorization: Bearer abc.def "
+        "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef "
+        "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz012345678"
+    )
+    safe = _safe_error_text(raw)
+    assert "secret-value" not in safe
+    assert "abc123" not in safe
+    assert "abc.def" not in safe
+    assert "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef" not in safe
+    assert "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz012345678" not in safe
