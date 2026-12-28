@@ -693,7 +693,7 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
         approved_manifest = store.read(sid)
         assert approved_manifest["approvals"]["text"]["checkpoint_hash"] == approved_manifest["artifacts"]["script_checkpoint"]["sha256"]
 
-        qa_state = {"overall": "PASS", "regeneration_targets": []}
+        qa_state = {"overall": "PASS", "regeneration_targets": [], "qa_unavailable": False}
         caption_state = {"reels_aciklamasi": "Açıklama", "reels_hashtagleri": []}
         threads_state = {"threads_aciklamasi": "Threads"}
 
@@ -752,3 +752,49 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
         result = flow.run_render(sid, router, reserve_bytes=0)
     assert result["manifest"]["status"] == "TESLIM_HAZIR"
     assert Path(result["final_video"]).read_bytes() == b"final-video"
+
+
+
+def test_controlled_pipeline_qa_pass_is_strict_and_fail_closed():
+    from core.controlled_pipeline import ControlledPipeline
+
+    assert ControlledPipeline._qa_state_passed({
+        "overall": "PASS", "regeneration_targets": [], "qa_unavailable": False,
+    })
+    for value in (None, True, "true", "false", 0, 1, "", [], {}):
+        assert not ControlledPipeline._qa_state_passed({
+            "overall": "PASS", "regeneration_targets": [], "qa_unavailable": value,
+        })
+    for targets in (None, (), {}, "[]", ["COVER_FAIL"]):
+        assert not ControlledPipeline._qa_state_passed({
+            "overall": "PASS", "regeneration_targets": targets, "qa_unavailable": False,
+        })
+    assert not ControlledPipeline._qa_state_passed({
+        "overall": "PASS", "qa_unavailable": False,
+    })
+
+
+def test_controlled_json_artifact_write_is_immutable_when_registration_fails(tmp_path):
+    from unittest.mock import patch
+
+    from core.controlled_pipeline import ControlledPipeline
+
+    store = SessionManifestStore(tmp_path / "sessions")
+    flow = ControlledPipeline(store)
+    session = store.create_session(778, metadata={"controlled_pipeline": True})
+    sid = session["session_id"]
+    first = flow._register_json(sid, "checkpoint", {"version": 1})
+    old_record = first["artifacts"]["checkpoint"]
+    old_path = store._session_dir(sid) / old_record["path"]
+    old_bytes = old_path.read_bytes()
+
+    with patch.object(store, "register_artifact", side_effect=RuntimeError("simulated CAS failure")):
+        with pytest.raises(RuntimeError):
+            flow._register_json(sid, "checkpoint", {"version": 2})
+
+    current = store.read(sid)
+    assert current["artifacts"]["checkpoint"] == old_record
+    assert old_path.read_bytes() == old_bytes
+    assert store._verified_named_artifact(
+        current, "checkpoint", old_record["sha256"],
+    ) == "checkpoint"

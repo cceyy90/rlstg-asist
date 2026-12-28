@@ -5,7 +5,9 @@ Telegram/UI integration is intentionally left to a later PR.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -37,13 +39,76 @@ class ControlledPipeline:
     def _session_dir(self, session_id: str) -> Path:
         return self.store._session_dir(session_id)
 
-    def _write_json(self, session_id: str, name: str, value: Any) -> Path:
-        path = self._session_dir(session_id) / f"{name}.json"
-        path.write_text(
-            json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":")),
-            encoding="utf-8",
+    def _store_bytes(self, session_id: str, name: str, content: bytes, suffix: str) -> Path:
+        """Persist immutable, content-addressed bytes before manifest registration."""
+        session_dir = self._session_dir(session_id)
+        session_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(content).hexdigest()
+        destination = session_dir / f"{name}-{digest}{suffix}"
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{name}.", suffix=".tmp", dir=str(session_dir),
         )
-        return path
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, destination)
+            directory_fd = os.open(session_dir, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return destination
+
+    def _store_file(self, session_id: str, name: str, source: str | Path,
+                    suffix: str | None = None) -> Path:
+        """Copy a file to an immutable content-addressed path without loading it in memory."""
+        source_path = Path(source)
+        if not source_path.is_file() or source_path.is_symlink():
+            raise SessionError(f"Artifact kaynak dosyası geçersiz: {name}")
+        session_dir = self._session_dir(session_id)
+        session_dir.mkdir(parents=True, exist_ok=True)
+        extension = suffix if suffix is not None else source_path.suffix.lower()
+        fd, temporary_name = tempfile.mkstemp(
+            prefix=f".{name}.", suffix=".tmp", dir=str(session_dir),
+        )
+        temporary = Path(temporary_name)
+        digest = hashlib.sha256()
+        try:
+            with source_path.open("rb") as source_stream, os.fdopen(fd, "wb") as target:
+                for chunk in iter(lambda: source_stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    target.write(chunk)
+                target.flush()
+                os.fsync(target.fileno())
+            destination = session_dir / f"{name}-{digest.hexdigest()}{extension}"
+            os.replace(temporary, destination)
+            directory_fd = os.open(session_dir, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return destination
+
+    def _register_file(self, session_id: str, name: str, source: str | Path,
+                       suffix: str | None = None) -> dict[str, Any]:
+        manifest = self.store.read(session_id)
+        path = self._store_file(session_id, name, source, suffix)
+        return self.store.register_artifact(
+            session_id, manifest["revision"], name, path,
+        )
+
+    def _write_json(self, session_id: str, name: str, value: Any) -> Path:
+        content = json.dumps(
+            value, ensure_ascii=False, default=str, separators=(",", ":"),
+        ).encode("utf-8")
+        return self._store_bytes(session_id, name, content, ".json")
 
     def _register_json(self, session_id: str, name: str, value: Any) -> dict[str, Any]:
         manifest = self.store.read(session_id)
@@ -51,6 +116,45 @@ class ControlledPipeline:
         return self.store.register_artifact(
             session_id, manifest["revision"], name, path,
         )
+
+    @staticmethod
+    def _qa_state_passed(qa_state: Any) -> bool:
+        if not isinstance(qa_state, dict):
+            return False
+        targets = qa_state.get("regeneration_targets")
+        return (
+            qa_state.get("overall") == "PASS"
+            and type(targets) is list
+            and len(targets) == 0
+            and qa_state.get("qa_unavailable") is False
+        )
+
+    def _load_verified_qa_package(self, session_id: str, manifest: dict[str, Any]):
+        """Return a complete QA checkpoint only when every dependency hash matches."""
+        try:
+            qa_state = self._load_json(session_id, "qa_state")
+            if not self._qa_state_passed(qa_state):
+                raise SessionError("Render öncesi QA sonucu geçerli PASS değil.")
+            context = self._load_json(session_id, "production_context")
+        except SessionError:
+            return None
+        dependencies = context.get("qa_dependencies") if isinstance(context, dict) else None
+        required = (
+            "tts_audio", "reels_state", "duo_plan", "duo_script",
+            "caption_state", "threads_state",
+        )
+        if not isinstance(dependencies, dict):
+            return None
+        for name in required:
+            expected = dependencies.get(name)
+            record = (manifest.get("artifacts") or {}).get(name)
+            if (
+                not isinstance(record, dict)
+                or record.get("sha256") != expected
+                or self.store._verified_named_artifact(manifest, name, expected) != name
+            ):
+                return None
+        return context, qa_state
 
     def _artifact_path(self, manifest: dict[str, Any], name: str) -> Path:
         record = (manifest.get("artifacts") or {}).get(name)
@@ -108,6 +212,15 @@ class ControlledPipeline:
 
     def _verify_cover_binding(self, manifest: dict[str, Any]) -> dict[str, Any]:
         cover = self._load_json(manifest["session_id"], "cover")
+        qa_record = (manifest.get("artifacts") or {}).get("qa_state")
+        qa_hash = cover.get("qa_state_hash")
+        if (
+            not isinstance(qa_record, dict)
+            or qa_record.get("sha256") != qa_hash
+            or self.store._verified_named_artifact(manifest, "qa_state", qa_hash) != "qa_state"
+            or not self._qa_state_passed(self._load_json(manifest["session_id"], "qa_state"))
+        ):
+            raise SessionError("Kapak onayının bağlı olduğu QA sonucu doğrulanamadı.")
         reels_record = (manifest.get("artifacts") or {}).get("reels_state")
         if (
             not isinstance(reels_record, dict)
@@ -286,8 +399,8 @@ class ControlledPipeline:
         self._require_controlled(manifest)
         if manifest["status"] == "B_KUYRUKTA":
             manifest = self.store.transition(session_id, manifest["revision"], "B_CALISIYOR")
-        elif manifest["status"] != "B_CALISIYOR":
-            raise InvalidTransition("Senaryo aşaması yalnız B_KUYRUKTA/B_CALISIYOR durumunda çalışır.")
+        elif manifest["status"] not in {"B_CALISIYOR", "SENARYO_BEKLIYOR"}:
+            raise InvalidTransition("Senaryo aşaması yalnız B_KUYRUKTA/B_CALISIYOR/SENARYO_BEKLIYOR durumunda çalışır.")
 
         current_manifest = self.store.read(session_id)
         self._require_artifact_approval(current_manifest, "story", "story")
@@ -295,6 +408,19 @@ class ControlledPipeline:
         self._verify_story_context(current_manifest, story)
 
         try:
+            if manifest["status"] == "SENARYO_BEKLIYOR":
+                # Recover only from the complete durable package; never call the LLM again.
+                text = self._load_text(session_id, "text")
+                checkpoint = self._load_json(session_id, "script_checkpoint")
+                reels_state = self._load_json(session_id, "reels_state")
+                duo_plan = self._load_json(session_id, "duo_plan")
+                duo_script = self._load_json(session_id, "duo_script")
+                manifest = self.store.transition(session_id, manifest["revision"], "METIN_ONAYI_BEKLIYOR")
+                return {
+                    "manifest": manifest, "text": text, "checkpoint": checkpoint,
+                    "text_hash": manifest["artifacts"]["text"]["sha256"],
+                    "reels_state": reels_state, "duo_plan": duo_plan, "duo_script": duo_script,
+                }
             try:
                 text = self._load_text(session_id, "text")
                 checkpoint = self._load_json(session_id, "script_checkpoint")
@@ -341,8 +467,7 @@ class ControlledPipeline:
             manifest = self._register_json(session_id, "duo_plan", duo_plan)
             manifest = self._register_json(session_id, "duo_script", duo_script)
             # The text artifact is the durable completion marker for this stage.
-            text_path = self._session_dir(session_id) / "text.txt"
-            text_path.write_text(text, encoding="utf-8")
+            text_path = self._store_bytes(session_id, "text", text.encode("utf-8"), ".txt")
             manifest = self.store.register_artifact(
                 session_id, manifest["revision"], "text", text_path,
             )
@@ -361,6 +486,74 @@ class ControlledPipeline:
         manifest = self.store.approve_text(session_id, expected_revision, text_hash)
         return self.store.transition(session_id, manifest["revision"], "C_KUYRUKTA")
 
+    def _prepare_cover_approval(self, session_id: str, router, manifest: dict[str, Any], log):
+        """Create the reviewable cover from the already committed QA package."""
+        metadata = manifest.get("metadata") or {}
+        reels_state = self._load_json(session_id, "reels_state")
+        qa_state = self._load_json(session_id, "qa_state")
+        selected_cover = pipeline_core._kapak_qa_adayi(reels_state)
+        visual_preview = None
+        if pipeline_core.KAPAK_AKTIF and selected_cover is not None:
+            source = self.store.verify_source(session_id)
+            if source is None:
+                raise SessionError("Kapak önizlemesi için doğrulanmış kaynak video bulunamadı.")
+            preview_dir = self._session_dir(session_id) / "cover_preview"
+            preview_dir.mkdir(parents=True, exist_ok=True)
+            vertical_filter = (
+                pipeline_core.dikey_filtresi()
+                if metadata.get("dikey_kompozisyon") else None
+            )
+            try:
+                cover_asset = pipeline_core._run_timed(
+                    log, "Kapak sekansı (başlık + kare + görsel)",
+                    lambda: pipeline_core.kapak_hazirla(
+                        router, str(source), float(metadata["sure_saniye"]), reels_state,
+                        self._load_json(session_id, "video_state"),
+                        self._load_json(session_id, "fact_state"),
+                        self._load_json(session_id, "editorial_state"),
+                        metadata.get("production_notes") or "", log, str(preview_dir),
+                        kare_filtre=vertical_filter,
+                    ),
+                )
+            except Exception as exc:
+                log(
+                    f"⚠️ Kapak önizlemesi hazırlanamadı; onay kapaksız devam edecek: "
+                    f"{type(exc).__name__}: {str(exc)[:160]}"
+                )
+                cover_asset = None
+            if isinstance(cover_asset, dict):
+                jpg_path = Path(str(cover_asset.get("kapak_jpg") or ""))
+                png_path = Path(str(cover_asset.get("katman_png") or ""))
+                if jpg_path.is_file() and png_path.is_file():
+                    manifest = self._register_file(session_id, "cover_preview_jpg", jpg_path, ".jpg")
+                    manifest = self._register_file(session_id, "cover_preview_png", png_path, ".png")
+                    visual_preview = {
+                        "genislik": cover_asset.get("genislik"),
+                        "yukseklik": cover_asset.get("yukseklik"),
+                        "saniye": cover_asset.get("saniye"),
+                        "kare_kaynagi": cover_asset.get("kare_kaynagi"),
+                        "kare_gerekcesi": cover_asset.get("kare_gerekcesi"),
+                        "ust": cover_asset.get("ust"),
+                        "alt": cover_asset.get("alt"),
+                        "baslik_kaynagi": cover_asset.get("baslik_kaynagi"),
+                        "jpg_sha256": manifest["artifacts"]["cover_preview_jpg"]["sha256"],
+                        "png_sha256": manifest["artifacts"]["cover_preview_png"]["sha256"],
+                    }
+        cover = {
+            "selected": selected_cover,
+            "alternatives": (reels_state or {}).get("kapak_basliklari") or [],
+            "qa_status": (qa_state.get("cover_asset_status") or {}).get("status"),
+            "qa_state_hash": manifest["artifacts"]["qa_state"]["sha256"],
+            "reels_state_hash": manifest["artifacts"]["reels_state"]["sha256"],
+            "visual_preview": visual_preview,
+        }
+        manifest = self._register_json(session_id, "cover", cover)
+        manifest = self.store.transition(session_id, manifest["revision"], "KAPAK_BEKLIYOR")
+        return {
+            "manifest": manifest, "qa_pass": True, "cover": cover,
+            "reels_state": reels_state, "qa_state": qa_state,
+        }
+
     def run_audio_qa_cover(
         self, session_id: str, router, *, reserve_bytes: int, log=None,
     ) -> dict[str, Any]:
@@ -372,6 +565,7 @@ class ControlledPipeline:
         elif manifest["status"] != "C_CALISIYOR":
             raise InvalidTransition("TTS/QA aşaması yalnız C_KUYRUKTA/C_CALISIYOR durumunda çalışır.")
 
+        threads_future = None
         try:
             current_manifest = self.store.read(session_id)
             self._require_artifact_approval(current_manifest, "story", "story")
@@ -379,17 +573,26 @@ class ControlledPipeline:
             self._verify_story_context(current_manifest, story)
             self._require_text_approval(current_manifest)
 
-            # If QA and cover were durably recorded before a worker restart, do not
-            # repeat TTS or QA; finish the state transition only.
-            try:
-                existing_cover = self._load_json(session_id, "cover")
-                existing_qa = self._load_json(session_id, "qa_state")
-            except SessionError:
-                existing_cover = existing_qa = None
-            if existing_cover is not None and isinstance(existing_qa, dict) and existing_qa.get("overall") == "PASS":
-                self._verify_cover_binding(current_manifest)
-                manifest = self.store.transition(session_id, self.store.read(session_id)["revision"], "KAPAK_BEKLIYOR")
-                return {"manifest": manifest, "qa_pass": True, "cover": existing_cover}
+            # QA is the package commit marker. Reuse a complete package without
+            # repeating TTS, Threads, captions, cover selection, or QA.
+            package = self._load_verified_qa_package(session_id, current_manifest)
+            if package is not None:
+                _context, recovered_qa = package
+                if not self._qa_state_passed(recovered_qa):
+                    manifest = self.store.transition(
+                        session_id, current_manifest["revision"], "QA_KALDI",
+                        error="Kayıtlı QA paketi PASS koşullarını karşılamıyor; render kapalı.",
+                    )
+                    return {"manifest": manifest, "qa_pass": False, "qa_state": recovered_qa}
+                try:
+                    existing_cover = self._load_json(session_id, "cover")
+                except SessionError:
+                    existing_cover = None
+                if existing_cover is not None:
+                    self._verify_cover_binding(current_manifest)
+                    manifest = self.store.transition(session_id, current_manifest["revision"], "KAPAK_BEKLIYOR")
+                    return {"manifest": manifest, "qa_pass": True, "cover": existing_cover}
+                return self._prepare_cover_approval(session_id, router, current_manifest, log)
 
             metadata = manifest.get("metadata") or {}
             video_state = self._load_json(session_id, "video_state")
@@ -409,12 +612,19 @@ class ControlledPipeline:
             duo_plan = self._load_json(session_id, "duo_plan")
             duo_script = self._load_json(session_id, "duo_script")
 
-            # Start Threads before TTS, preserving AUTO's parallel work pattern.
-            threads_future = pipeline_core._arka_planda(
-                pipeline_core._threads_calistir, router, video_state, fact_state,
-                editorial_state, log, metadata.get("content_tone") or "dengeli",
-                kullanici_notu=metadata.get("production_notes") or "",
-            )
+            # Reuse a durable Threads result after interruption; otherwise preserve
+            # the existing parallel start alongside TTS.
+            try:
+                threads_state = self._load_json(session_id, "threads_state")
+                model_threads = "recovered"
+            except SessionError:
+                threads_state = None
+                model_threads = None
+                threads_future = pipeline_core._arka_planda(
+                    pipeline_core._threads_calistir, router, video_state, fact_state,
+                    editorial_state, log, metadata.get("content_tone") or "dengeli",
+                    kullanici_notu=metadata.get("production_notes") or "",
+                )
 
             # A crash after TTS is recoverable without spending another TTS call.
             try:
@@ -442,9 +652,8 @@ class ControlledPipeline:
                 if not ses_ok or not ses_path or not Path(ses_path).is_file():
                     raise SessionError("Onaylı senaryo için doğrulanmış TTS dosyası üretilemedi.")
 
-                session_audio = self._session_dir(session_id) / "tts.wav"
                 self.store.check_stage_capacity("C", Path(ses_path).stat().st_size, reserve_bytes)
-                shutil.copy2(ses_path, session_audio)
+                session_audio = self._store_file(session_id, "tts_audio", ses_path, ".wav")
                 # Register all resume context before the audio marker. If the
                 # marker exists, every dependency needed to resume QA exists too.
                 manifest = self._register_json(session_id, "metadata_state", metadata_state)
@@ -458,19 +667,25 @@ class ControlledPipeline:
                 manifest = self.store.register_artifact(
                     session_id, manifest["revision"], "tts_audio", session_audio,
                 )
-            caption_state = pipeline_core._caption_state_normalize(
-                metadata_state, log, preserve_diagnostics=False,
-            )
-            caption_state, model_caption = pipeline_core._caption_eksikse_tamamla(
-                router, caption_state, "agentic", reels_state, fact_state,
-                editorial_state, video_state, log, metadata.get("content_tone") or "dengeli",
-                kullanici_notu=metadata.get("production_notes") or "",
-            )
-            threads_state, model_threads = pipeline_core._threads_future_sonucu(
-                threads_future, router, video_state, fact_state, editorial_state,
-                log, metadata.get("content_tone") or "dengeli",
-                kullanici_notu=metadata.get("production_notes") or "",
-            )
+            try:
+                caption_state = self._load_json(session_id, "caption_state")
+                model_caption = "recovered"
+            except SessionError:
+                caption_state = pipeline_core._caption_state_normalize(
+                    metadata_state, log, preserve_diagnostics=False,
+                )
+                caption_state, model_caption = pipeline_core._caption_eksikse_tamamla(
+                    router, caption_state, "agentic", reels_state, fact_state,
+                    editorial_state, video_state, log, metadata.get("content_tone") or "dengeli",
+                    kullanici_notu=metadata.get("production_notes") or "",
+                )
+            if threads_state is None:
+                threads_state, model_threads = pipeline_core._threads_future_sonucu(
+                    threads_future, router, video_state, fact_state, editorial_state,
+                    log, metadata.get("content_tone") or "dengeli",
+                    kullanici_notu=metadata.get("production_notes") or "",
+                )
+                threads_future = None
             caption_state, threads_state = pipeline_core._otv_sosyal_kilitle(
                 reels_state, caption_state, threads_state, fact_state, log,
             )
@@ -507,15 +722,26 @@ class ControlledPipeline:
             qa_state = dict(pipeline_core._object_state_or_empty(qa_state))
             qa_state.setdefault("social_asset_provenance", social_provenance)
             qa_state["overall"] = overall
-            qa_state["regeneration_targets"] = list(supported_targets)
-            qa_pass = overall == "PASS" and not supported_targets and not qa_state.get("qa_unavailable")
+            qa_state["regeneration_targets"] = (
+                supported_targets if type(supported_targets) is list
+                else ["QA_INVALID_REGENERATION_TARGETS"]
+            )
+            raw_unavailable = qa_state.get("qa_unavailable")
+            qa_state["qa_unavailable"] = not (
+                raw_unavailable is None or raw_unavailable is False
+            )
+
+            qa_pass = self._qa_state_passed(qa_state)
+            if qa_pass:
+                reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(
+                    reels_state, qa_state,
+                )
 
             manifest = self._register_json(session_id, "reels_state", reels_state)
             manifest = self._register_json(session_id, "duo_plan", duo_plan)
             manifest = self._register_json(session_id, "duo_script", duo_script)
             manifest = self._register_json(session_id, "caption_state", caption_state)
             manifest = self._register_json(session_id, "threads_state", threads_state)
-            manifest = self._register_json(session_id, "qa_state", qa_state)
             context = {
                 "model_reels": model_reels, "model_caption": model_caption,
                 "model_threads": model_threads, "tts_model": tts_model,
@@ -525,7 +751,16 @@ class ControlledPipeline:
                 "dikey_kompozisyon": bool(metadata.get("dikey_kompozisyon")),
                 "qa_rounds": 0,
             }
+            context["qa_dependencies"] = {
+                name: manifest["artifacts"][name]["sha256"]
+                for name in (
+                    "tts_audio", "reels_state", "duo_plan", "duo_script",
+                    "caption_state", "threads_state",
+                )
+            }
+            # QA is registered last and acts as the complete-package marker.
             manifest = self._register_json(session_id, "production_context", context)
+            manifest = self._register_json(session_id, "qa_state", qa_state)
             if not qa_pass:
                 manifest = self.store.transition(
                     session_id, manifest["revision"], "QA_KALDI",
@@ -533,78 +768,13 @@ class ControlledPipeline:
                 )
                 return {
                     "manifest": manifest, "qa_pass": False, "qa_state": qa_state,
-                    "supported_targets": list(supported_targets), "failing_checks": failing_checks,
+                    "supported_targets": list(supported_targets) if type(supported_targets) is list else [],
+                    "failing_checks": failing_checks,
                 }
-
-            reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(reels_state, qa_state)
-            manifest = self._register_json(session_id, "reels_state", reels_state)
-            manifest = self._register_json(session_id, "qa_state", qa_state)
-            selected_cover = pipeline_core._kapak_qa_adayi(reels_state)
-            visual_preview = None
-            if pipeline_core.KAPAK_AKTIF and selected_cover is not None:
-                source = self.store.verify_source(session_id)
-                if source is None:
-                    raise SessionError("Kapak önizlemesi için doğrulanmış kaynak video bulunamadı.")
-                preview_dir = self._session_dir(session_id) / "cover_preview"
-                preview_dir.mkdir(parents=True, exist_ok=True)
-                vertical_filter = (
-                    pipeline_core.dikey_filtresi()
-                    if metadata.get("dikey_kompozisyon") else None
-                )
-                try:
-                    cover_asset = pipeline_core._run_timed(
-                        log, "Kapak sekansı (başlık + kare + görsel)",
-                        lambda: pipeline_core.kapak_hazirla(
-                            router, str(source), float(metadata["sure_saniye"]), reels_state,
-                            video_state, fact_state, editorial_state,
-                            metadata.get("production_notes") or "", log, str(preview_dir),
-                            kare_filtre=vertical_filter,
-                        ),
-                    )
-                except Exception as exc:
-                    log(
-                        f"⚠️ Kapak önizlemesi hazırlanamadı; onay kapaksız devam edecek: "
-                        f"{type(exc).__name__}: {str(exc)[:160]}"
-                    )
-                    cover_asset = None
-                if isinstance(cover_asset, dict):
-                    jpg_path = Path(str(cover_asset.get("kapak_jpg") or ""))
-                    png_path = Path(str(cover_asset.get("katman_png") or ""))
-                    if jpg_path.is_file() and png_path.is_file():
-                        manifest = self.store.register_artifact(
-                            session_id, self.store.read(session_id)["revision"],
-                            "cover_preview_jpg", jpg_path,
-                        )
-                        manifest = self.store.register_artifact(
-                            session_id, manifest["revision"],
-                            "cover_preview_png", png_path,
-                        )
-                        visual_preview = {
-                            "genislik": cover_asset.get("genislik"),
-                            "yukseklik": cover_asset.get("yukseklik"),
-                            "saniye": cover_asset.get("saniye"),
-                            "kare_kaynagi": cover_asset.get("kare_kaynagi"),
-                            "kare_gerekcesi": cover_asset.get("kare_gerekcesi"),
-                            "ust": cover_asset.get("ust"),
-                            "alt": cover_asset.get("alt"),
-                            "baslik_kaynagi": cover_asset.get("baslik_kaynagi"),
-                            "jpg_sha256": manifest["artifacts"]["cover_preview_jpg"]["sha256"],
-                            "png_sha256": manifest["artifacts"]["cover_preview_png"]["sha256"],
-                        }
-            cover = {
-                "selected": selected_cover,
-                "alternatives": (reels_state or {}).get("kapak_basliklari") or [],
-                "qa_status": (qa_state.get("cover_asset_status") or {}).get("status"),
-                "reels_state_hash": manifest["artifacts"]["reels_state"]["sha256"],
-                "visual_preview": visual_preview,
-            }
-            manifest = self._register_json(session_id, "cover", cover)
-            manifest = self.store.transition(session_id, manifest["revision"], "KAPAK_BEKLIYOR")
-            return {
-                "manifest": manifest, "qa_pass": True, "cover": cover,
-                "reels_state": reels_state, "qa_state": qa_state,
-            }
+            return self._prepare_cover_approval(session_id, router, manifest, log)
         except Exception as exc:
+            if threads_future is not None:
+                threads_future.cancel()
             self._mark_recoverable(session_id, exc)
             raise
 
@@ -628,6 +798,9 @@ class ControlledPipeline:
             self._require_artifact_approval(manifest, "cover", "cover")
             self._verify_cover_binding(manifest)
             self._verify_story_context(manifest, self._load_json(session_id, "story"))
+            qa_state = self._load_json(session_id, "qa_state")
+            if not self._qa_state_passed(qa_state):
+                raise SessionError("QA PASS doğrulanmadan render başlatılamaz.")
             # A completed render artifact is safe to reuse after a worker restart.
             try:
                 existing_video = self._artifact_path(manifest, "final_video")
@@ -715,8 +888,11 @@ class ControlledPipeline:
             if not final_path.is_file():
                 raise SessionError("FFmpeg final video üretmedi; teslim hazır durumu verilmiyor.")
             self.store.check_stage_capacity("E", final_path.stat().st_size, reserve_bytes)
-            stored_video = self._session_dir(session_id) / "final.mp4"
-            shutil.copy2(final_path, stored_video)
+            if preview is not None and not payload.get("kapak"):
+                raise SessionError(
+                    "Onaylı kapak render çıktısında bulunamadı; teslim hazır işaretlenmedi."
+                )
+            stored_video = self._store_file(session_id, "final_video", final_path, ".mp4")
             payload["final_video"] = str(stored_video)
             payload["temp_input_video"] = str(source)
             payload["ses_dosyasi"] = str(audio_path)
