@@ -218,7 +218,10 @@ class SessionManifestStore:
     def create_session(self, chat_id: str | int, source_path: str | Path | None = None,
                        metadata: dict[str, Any] | None = None,
                        reserve_bytes: int = 0) -> dict[str, Any]:
-        source = Path(source_path).resolve() if source_path is not None else None
+        raw_source = Path(source_path) if source_path is not None else None
+        if raw_source is not None and raw_source.is_symlink():
+            raise SessionError("Kaynak video symlink olamaz.")
+        source = raw_source.resolve() if raw_source is not None else None
         source_size = source.stat().st_size if source is not None else 0
         check_disk_space(self.root, source_size, reserve_bytes)
         chat_key = str(chat_id)
@@ -321,13 +324,16 @@ class SessionManifestStore:
             if current in TERMINAL_STATES:
                 raise InvalidTransition(f"Terminal durumdan geçiş yapılamaz: {current}")
             if new_status == "HATA_KURTARILABILIR":
+                if current in {"GONDERILIYOR", "TESLIM_BELIRSIZ"}:
+                    raise InvalidTransition("Belirsiz Telegram teslimatı otomatik yeniden denenemez.")
                 if current not in STATES - TERMINAL_STATES:
                     raise InvalidTransition(current)
                 manifest["resume_state"] = current
             elif new_status == "HATA_KALICI":
                 manifest["last_error"] = str(error or "")[:1000]
             elif new_status in {"IPTAL", "SURESI_DOLDU"}:
-                pass
+                if current == "TESLIM_BELIRSIZ" and new_status != "SURESI_DOLDU":
+                    raise InvalidTransition("Belirsiz teslimat medya silinerek iptal edilemez.")
             elif current == "HATA_KURTARILABILIR":
                 if new_status != manifest.get("resume_state"):
                     raise InvalidTransition("Kurtarma yalnız kaydedilen aşamaya dönebilir.")
@@ -381,8 +387,11 @@ class SessionManifestStore:
     def replace_source(self, session_id: str, expected_revision: int,
                        source_path: str | Path, reserve_bytes: int = 0) -> dict[str, Any]:
         """Replace the session input and invalidate every derived approval/artifact."""
-        source = Path(source_path).resolve()
-        if not source.is_file() or source.is_symlink():
+        raw_source = Path(source_path)
+        if raw_source.is_symlink():
+            raise SessionError("Kaynak video symlink olamaz.")
+        source = raw_source.resolve()
+        if not source.is_file():
             raise SessionError("Kaynak video normal bir dosya olmalı.")
         check_disk_space(self.root, source.stat().st_size, reserve_bytes)
         session_dir = self._session_dir(session_id).resolve()
@@ -461,6 +470,30 @@ class SessionManifestStore:
             }
         return self._write_update(session_id, expected_revision, mutate)
 
+    def verify_source(self, session_id: str) -> Path | None:
+        """Return the source video only when its recorded SHA-256 still matches."""
+        manifest = self.read(session_id)
+        record = manifest.get("source_video")
+        if not record:
+            return None
+        session_dir = self._session_dir(session_id).resolve()
+        relative = Path(record.get("path", ""))
+        if relative.is_absolute() or ".." in relative.parts:
+            return None
+        raw_path = session_dir / relative
+        if raw_path.is_symlink():
+            return None
+        path = raw_path.resolve()
+        try:
+            path.relative_to(session_dir)
+            if not path.is_file() or sha256_file(path) != record.get("sha256"):
+                return None
+        except (OSError, ValueError):
+            return None
+        if record.get("sha256") != manifest.get("input_hash"):
+            return None
+        return path
+
     def recover_artifacts(self, session_id: str) -> dict[str, Path]:
         """Only manifest-listed artifacts with matching SHA-256 and input_hash are reusable."""
         manifest = self.read(session_id)
@@ -471,9 +504,12 @@ class SessionManifestStore:
                 relative = Path(record["path"])
                 if relative.is_absolute() or ".." in relative.parts:
                     continue
-                path = (session_dir / relative).resolve()
+                raw_path = session_dir / relative
+                if raw_path.is_symlink():
+                    continue
+                path = raw_path.resolve()
                 path.relative_to(session_dir)
-                if not path.is_file() or path.is_symlink():
+                if not path.is_file():
                     continue
                 if record.get("input_hash") != manifest.get("input_hash"):
                     continue
