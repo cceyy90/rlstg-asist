@@ -556,6 +556,7 @@ class ControlledPipeline:
         try:
             self._require_artifact_approval(manifest, "cover", "cover")
             self._verify_cover_binding(manifest)
+            self._verify_story_context(manifest, self._load_json(session_id, "story"))
             # A completed render artifact is safe to reuse after a worker restart.
             try:
                 existing_video = self._artifact_path(manifest, "final_video")
