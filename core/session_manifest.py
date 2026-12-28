@@ -384,8 +384,8 @@ class SessionManifestStore:
                     raise InvalidTransition("Gönderim sonucu belirsizken kalıcı hata verip medyayı silme.")
                 manifest["last_error"] = _safe_error_text(error)
             elif new_status in {"IPTAL", "SURESI_DOLDU"}:
-                if current in ACTIVE_WORK_STATES and new_status == "SURESI_DOLDU":
-                    raise InvalidTransition("Çalışan aşama TTL ile silinemez.")
+                if current in ACTIVE_WORK_STATES and new_status in {"IPTAL", "SURESI_DOLDU"}:
+                    raise InvalidTransition("Çalışan aşamanın medyası worker durmadan silinemez.")
                 if current == "TESLIM_BELIRSIZ" and new_status != "SURESI_DOLDU":
                     raise InvalidTransition("Belirsiz teslimat medya silinerek iptal edilemez.")
             elif current == "HATA_KURTARILABILIR":
