@@ -676,6 +676,8 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
             sid, script_result["manifest"]["revision"], script_result["text_hash"],
         )
         assert session["status"] == "C_KUYRUKTA"
+        approved_manifest = store.read(sid)
+        assert approved_manifest["approvals"]["text"]["checkpoint_hash"] == approved_manifest["artifacts"]["script_checkpoint"]["sha256"]
 
         qa_state = {"overall": "PASS", "regeneration_targets": []}
         caption_state = {"reels_aciklamasi": "Açıklama", "reels_hashtagleri": []}
@@ -708,6 +710,7 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
             cover_result = flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
         assert len(agentic.call_args_list) == tts_calls_before_resume
         assert cover_result["manifest"]["status"] == "KAPAK_BEKLIYOR"
+        assert cover_result["cover"]["reels_state_hash"] == cover_result["manifest"]["artifacts"]["reels_state"]["sha256"]
         resumed_checkpoint = agentic.call_args_list[1].kwargs["approved_checkpoint"]
         assert resumed_checkpoint["script_state"] == checkpoint["script_state"]
         assert resumed_checkpoint["_story_context_hashes"] == story_result["story"]["context_hashes"]
