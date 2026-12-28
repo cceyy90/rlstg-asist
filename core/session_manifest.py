@@ -164,7 +164,7 @@ def _safe_error_text(value: str | None) -> str:
     text = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "AIza***", text)
     text = re.sub(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+", r"\1***", text)
     text = re.sub(
-        r"(?i)(api[_-]?key|token|secret|password)\b\s*[:=]\s*[^\s,;]+",
+        r"""(?i)(api[_-]?key|token|secret|password|key)\b["']?\s*[:=]\s*["']?([^&\s,;"']+)""",
         r"\1=***",
         text,
     )
@@ -196,10 +196,10 @@ class SessionManifestStore:
     def _read_index(self) -> dict[str, Any]:
         try:
             data = json.loads(self.index_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
             return {"schema_version": SCHEMA_VERSION, "active_by_chat": {}}
         if not isinstance(data, dict) or not isinstance(data.get("active_by_chat"), dict):
-            raise SessionError("Oturum indeks dosyası bozuk.")
+            return {"schema_version": SCHEMA_VERSION, "active_by_chat": {}}
         return data
 
     def _find_active_session_unlocked(self, chat_id: str) -> dict[str, Any] | None:
@@ -232,6 +232,8 @@ class SessionManifestStore:
         return data
 
     def read(self, session_id: str) -> dict[str, Any]:
+        if not self._manifest_path(session_id).is_file():
+            raise SessionNotFound(session_id)
         with _file_lock(self._manifest_lock(session_id)):
             return self._read_manifest_unlocked(session_id)
 
@@ -334,6 +336,8 @@ class SessionManifestStore:
 
     def _write_update(self, session_id: str, expected_revision: int,
                       mutate) -> dict[str, Any]:
+        if not self._manifest_path(session_id).is_file():
+            raise SessionNotFound(session_id)
         with _file_lock(self._manifest_lock(session_id)):
             manifest = self._read_manifest_unlocked(session_id)
             if int(manifest.get("revision", -1)) != int(expected_revision):
@@ -387,12 +391,11 @@ class SessionManifestStore:
             elif new_status == "HATA_KALICI":
                 if current in {"GONDERILIYOR", "TESLIM_BELIRSIZ"}:
                     raise InvalidTransition("Gönderim sonucu belirsizken kalıcı hata verip medyayı silme.")
-                manifest["last_error"] = _safe_error_text(error)
             elif new_status in {"IPTAL", "SURESI_DOLDU"}:
                 if current in ACTIVE_WORK_STATES and new_status in {"IPTAL", "SURESI_DOLDU"}:
                     raise InvalidTransition("Çalışan aşamanın medyası worker durmadan silinemez.")
-                if current == "TESLIM_BELIRSIZ" and new_status != "SURESI_DOLDU":
-                    raise InvalidTransition("Belirsiz teslimat medya silinerek iptal edilemez.")
+                if current == "TESLIM_BELIRSIZ":
+                    raise InvalidTransition("Belirsiz teslimat operatör çözümü olmadan süre dolumu veya iptal ile temizlenemez.")
             elif current == "HATA_KURTARILABILIR":
                 if new_status != manifest.get("resume_state"):
                     raise InvalidTransition("Kurtarma yalnız kaydedilen aşamaya dönebilir.")
@@ -411,12 +414,16 @@ class SessionManifestStore:
 
             if current == "METIN_ONAYI_BEKLIYOR" and new_status == "C_KUYRUKTA":
                 approval = manifest.get("approvals", {}).get("text")
+                approved_hash = approval.get("text_hash") if approval else None
+                approved_name = approval.get("artifact_name") if approval else None
                 if (
                     not approval
                     or approval.get("input_hash") != manifest.get("input_hash")
                     or approval.get("revision") != manifest.get("revision")
+                    or not approved_hash
+                    or self._verified_text_artifact(manifest, approved_hash) != approved_name
                 ):
-                    raise InvalidTransition("Güncel revision/input_hash metin onayı olmadan C aşaması başlayamaz.")
+                    raise InvalidTransition("Güncel kaynak ve kayıtlı metin artifact hash'i onaylanmadan C aşaması başlayamaz.")
             manifest["status"] = new_status
             if error is not None:
                 manifest["last_error"] = _safe_error_text(error)
@@ -427,20 +434,56 @@ class SessionManifestStore:
             self.cleanup_media(session_id)
         return updated
 
+    def _verified_text_artifact(self, manifest: dict[str, Any],
+                                text_hash: str) -> str | None:
+        if not re.fullmatch(r"[0-9a-f]{64}", str(text_hash or "")):
+            return None
+        session_dir = self._session_dir(manifest["session_id"]).resolve()
+        for name, record in (manifest.get("artifacts") or {}).items():
+            if (
+                record.get("sha256") != text_hash
+                or record.get("input_hash") != manifest.get("input_hash")
+            ):
+                continue
+            relative = Path(record.get("path", ""))
+            if relative.is_absolute() or ".." in relative.parts:
+                continue
+            raw_path = session_dir / relative
+            cursor = raw_path
+            has_symlink = False
+            while cursor != session_dir and session_dir in cursor.parents:
+                if cursor.is_symlink():
+                    has_symlink = True
+                    break
+                cursor = cursor.parent
+            if has_symlink:
+                continue
+            try:
+                path = raw_path.resolve()
+                path.relative_to(session_dir)
+                if path.is_file() and sha256_file(path) == text_hash:
+                    return str(name)
+            except (OSError, ValueError):
+                continue
+        return None
+
     def approve_text(self, session_id: str, expected_revision: int,
-                     input_hash: str | None = None) -> dict[str, Any]:
+                     text_hash: str) -> dict[str, Any]:
         def mutate(manifest):
             if manifest["status"] != "METIN_ONAYI_BEKLIYOR":
                 raise InvalidTransition("Metin yalnız onay bekleme durumunda onaylanabilir.")
             expected_hash = manifest.get("input_hash")
             if not expected_hash:
                 raise InvalidTransition("Metin onayı için doğrulanmış input_hash zorunlu.")
-            if input_hash is not None and input_hash != expected_hash:
-                raise RevisionConflict("Onaylanan metnin input_hash değeri değişmiş.")
+            artifact_name = self._verified_text_artifact(manifest, text_hash)
+            if artifact_name is None:
+                raise InvalidTransition("Onaylanacak metin artifact'i kayıtlı ve SHA-256 doğrulanmış olmalı.")
             manifest.setdefault("approvals", {})["text"] = {
                 "approved": True,
                 "revision": int(manifest["revision"]) + 1,
                 "input_hash": expected_hash,
+                "artifact_name": artifact_name,
+                "text_hash": text_hash,
                 "approved_at": time.time(),
             }
             manifest["last_user_activity_at"] = time.time()
@@ -619,8 +662,8 @@ class SessionManifestStore:
                 if _is_terminal(manifest.get("status", "")):
                     self.cleanup_media(session_id)  # terminal yazımı sonrası çökme kurtarması
                     continue
-                if manifest.get("status") in ACTIVE_WORK_STATES:
-                    continue  # TTL hiçbir canlı worker'ın dosyalarını silmemeli.
+                if manifest.get("status") in ACTIVE_WORK_STATES or manifest.get("status") == "TESLIM_BELIRSIZ":
+                    continue  # TTL çalışan worker veya belirsiz teslimat medyasını silemez.
                 if now - float(manifest.get("last_user_activity_at", 0)) < self.ttl_seconds:
                     continue
                 updated = self.transition(
