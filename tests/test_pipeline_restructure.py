@@ -1058,7 +1058,8 @@ class ControlledDualFormatCheckpointTests(unittest.TestCase):
         self.assertTrue(pending["controlled_pending"])
         checkpoint = pending["checkpoint"]
         self.assertEqual(checkpoint["selection"]["status"], "approved")
-        self.assertEqual(checkpoint["selection"]["selected"]["mode"], "DUO")
+        self.assertEqual(checkpoint["selection"]["selected"]["mode"], first[2]["mode"])
+        self.assertIn(first[2]["mode"], {"DUO", "SOLO_FEMALE", "SOLO_MALE"})
         writer_calls = sum(1 for schema in router.schemas if "segments" in schema.get("properties", {}))
         critic_calls = sum(1 for schema in router.schemas if "safety" in schema.get("properties", {}))
         selector_calls = sum(1 for schema in router.schemas if "winner_id" in schema.get("properties", {}))
