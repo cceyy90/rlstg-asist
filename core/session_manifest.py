@@ -353,10 +353,11 @@ class SessionManifestStore:
     def touch_user_activity(self, session_id: str, expected_revision: int) -> dict[str, Any]:
         def mutate(manifest):
             manifest["last_user_activity_at"] = time.time()
-            approval = manifest.get("approvals", {}).get("text")
-            if approval and approval.get("input_hash") == manifest.get("input_hash"):
-                # A harmless activity touch must not invalidate an unchanged approval.
-                approval["revision"] = int(manifest["revision"]) + 1
+            for approval_key in ("text", "story", "cover"):
+                approval = manifest.get("approvals", {}).get(approval_key)
+                if approval and approval.get("input_hash") == manifest.get("input_hash"):
+                    # A harmless activity touch must not invalidate unchanged approvals.
+                    approval["revision"] = int(manifest["revision"]) + 1
         return self._write_update(session_id, expected_revision, mutate)
 
     def update_metadata(self, session_id: str, expected_revision: int,
@@ -425,7 +426,7 @@ class SessionManifestStore:
                 ):
                     raise InvalidTransition("Güncel kaynak ve kayıtlı metin artifact hash'i onaylanmadan C aşaması başlayamaz.")
 
-            if manifest.get("metadata", {}).get("controlled_pipeline"):
+            if manifest.get("metadata", {}).get("controlled_pipeline") is True:
                 required_approval = None
                 if current == "HIKAYE_BEKLIYOR" and new_status == "B_KUYRUKTA":
                     required_approval = "story"
@@ -530,7 +531,7 @@ class SessionManifestStore:
         required_status, _ = allowed[approval_key]
 
         def mutate(manifest):
-            if not manifest.get("metadata", {}).get("controlled_pipeline"):
+            if manifest.get("metadata", {}).get("controlled_pipeline") is not True:
                 raise InvalidTransition("Artifact onayı yalnız kontrollü oturumlarda kullanılabilir.")
             if manifest.get("status") != required_status:
                 raise InvalidTransition(f"{approval_key} yalnız {required_status} durumunda onaylanabilir.")

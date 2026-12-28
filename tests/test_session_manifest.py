@@ -561,3 +561,35 @@ def test_uncontrolled_legacy_session_keeps_existing_transition_contract(tmp_path
     session = store.transition(session["session_id"], session["revision"], "HIKAYE_BEKLIYOR")
     session = store.transition(session["session_id"], session["revision"], "B_KUYRUKTA")
     assert session["status"] == "B_KUYRUKTA"
+
+
+def test_story_and_cover_approvals_survive_harmless_activity_touches(tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(504, source_path=source, metadata={"controlled_pipeline": True})
+    sid = session["session_id"]
+
+    session = store.transition(sid, session["revision"], "A_CALISIYOR")
+    session = store.transition(sid, session["revision"], "HIKAYE_BEKLIYOR")
+    story_path = store._session_dir(sid) / "story.json"
+    story_path.write_text('{"story":"story"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "story", story_path)
+    session = store.approve_story(sid, session["revision"])
+    session = store.touch_user_activity(sid, session["revision"])
+    session = store.transition(sid, session["revision"], "B_KUYRUKTA")
+    session = store.transition(sid, session["revision"], "B_CALISIYOR")
+    session = store.transition(sid, session["revision"], "SENARYO_BEKLIYOR")
+    session = store.transition(sid, session["revision"], "METIN_ONAYI_BEKLIYOR")
+    session = _register_and_approve_text(store, session)
+    session = store.transition(sid, session["revision"], "C_KUYRUKTA")
+    session = store.transition(sid, session["revision"], "C_CALISIYOR")
+    session = store.transition(sid, session["revision"], "KAPAK_BEKLIYOR")
+
+    cover_path = store._session_dir(sid) / "cover.json"
+    cover_path.write_text('{"cover":"cover"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "cover", cover_path)
+    session = store.approve_cover(sid, session["revision"])
+    session = store.touch_user_activity(sid, session["revision"])
+    session = store.transition(sid, session["revision"], "E_KUYRUKTA")
+    assert session["status"] == "E_KUYRUKTA"
