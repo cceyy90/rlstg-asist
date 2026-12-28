@@ -576,7 +576,7 @@ class ControlledPipeline:
             self._require_artifact_approval(manifest, "cover", "cover")
             story = self._load_json(session_id, "story")
             self._verify_story_context(manifest, story)
-            cover = self._verify_cover_binding(manifest)
+            self._verify_cover_binding(manifest)
             reels_state = self._load_json(session_id, "reels_state")
             duo_plan = self._load_json(session_id, "duo_plan")
             duo_script = self._load_json(session_id, "duo_script")
