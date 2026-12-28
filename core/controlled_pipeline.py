@@ -127,7 +127,7 @@ class ControlledPipeline:
             session_id, expected_revision, manifest.get("resume_state"),
         )
 
-    def run_story(self, session_id: str, router, log=None) -> dict[str, Any]:
+    def run_story(self, session_id: str, router, *, video_bytes: bytes | None = None, log=None) -> dict[str, Any]:
         log = self._log(log)
         manifest = self.store.read(session_id)
         self._require_controlled(manifest)
@@ -153,7 +153,7 @@ class ControlledPipeline:
             duration = float(metadata["sure_saniye"])
             notes = str(metadata.get("production_notes") or "")
             tone = str(metadata.get("content_tone") or "dengeli")
-            video_bytes = source.read_bytes()
+            video_bytes = video_bytes if video_bytes is not None else source.read_bytes()
 
             video_state, forensic_model = pipeline_core._forensic_analiz_calistir(
                 router, video_bytes,
