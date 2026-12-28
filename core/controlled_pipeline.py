@@ -530,6 +530,7 @@ class ControlledPipeline:
             raise InvalidTransition("Render yalnız E_KUYRUKTA/E_CALISIYOR durumunda çalışır.")
 
         try:
+            self._require_artifact_approval(manifest, "cover", "cover")
             # A completed render artifact is safe to reuse after a worker restart.
             try:
                 existing_video = self._artifact_path(manifest, "final_video")
