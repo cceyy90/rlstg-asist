@@ -232,12 +232,15 @@ class ControlledPipeline:
             duration = float(metadata["sure_saniye"])
             notes = str(metadata.get("production_notes") or "")
             tone = str(metadata.get("content_tone") or "dengeli")
-            video_bytes = video_bytes if video_bytes is not None else source.read_bytes()
+            analysis_path = gemini_dosya_yolu
+            if video_bytes is None:
+                video_bytes = source.read_bytes()
+                analysis_path = analysis_path or source
 
             video_state, forensic_model = pipeline_core._forensic_analiz_calistir(
                 router, video_bytes,
                 metadata.get("mime_type") or "video/mp4", notes, duration, log,
-                dosya_yolu=str(gemini_dosya_yolu or source),
+                dosya_yolu=str(analysis_path) if analysis_path else None,
             )
             fact_state, research_model = pipeline_core._research_calistir(
                 router, video_state, log, kullanici_notu=notes,
