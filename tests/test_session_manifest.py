@@ -499,3 +499,65 @@ def test_user_activity_touch_keeps_unchanged_approval_valid(tmp_path):
 
     session = store.transition(session["session_id"], session["revision"], "C_KUYRUKTA")
     assert session["status"] == "C_KUYRUKTA"
+
+
+def test_controlled_session_requires_hash_bound_story_text_and_cover_approvals(tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"controlled-source")
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(
+        501, source_path=source, metadata={"controlled_pipeline": True}
+    )
+    sid = session["session_id"]
+
+    session = store.transition(sid, session["revision"], "A_CALISIYOR")
+    session = store.transition(sid, session["revision"], "HIKAYE_BEKLIYOR")
+    with pytest.raises(InvalidTransition):
+        store.transition(sid, session["revision"], "B_KUYRUKTA")
+
+    story_path = store._session_dir(sid) / "story.json"
+    story_path.write_text('{"story":"approved"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "story", story_path)
+    session = store.approve_story(sid, session["revision"])
+    session = store.transition(sid, session["revision"], "B_KUYRUKTA")
+    session = store.transition(sid, session["revision"], "B_CALISIYOR")
+    session = store.transition(sid, session["revision"], "SENARYO_BEKLIYOR")
+    session = store.transition(sid, session["revision"], "METIN_ONAYI_BEKLIYOR")
+    session = _register_and_approve_text(store, session)
+    session = store.transition(sid, session["revision"], "C_KUYRUKTA")
+    session = store.transition(sid, session["revision"], "C_CALISIYOR")
+    session = store.transition(sid, session["revision"], "KAPAK_BEKLIYOR")
+
+    with pytest.raises(InvalidTransition):
+        store.transition(sid, session["revision"], "E_KUYRUKTA")
+    cover_path = store._session_dir(sid) / "cover.json"
+    cover_path.write_text('{"cover":"approved"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "cover", cover_path)
+    session = store.approve_cover(sid, session["revision"])
+    session = store.transition(sid, session["revision"], "E_KUYRUKTA")
+    assert session["status"] == "E_KUYRUKTA"
+
+
+def test_controlled_story_approval_rejects_tampered_artifact(tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(502, source_path=source, metadata={"controlled_pipeline": True})
+    sid = session["session_id"]
+    session = store.transition(sid, session["revision"], "A_CALISIYOR")
+    session = store.transition(sid, session["revision"], "HIKAYE_BEKLIYOR")
+    story_path = store._session_dir(sid) / "story.json"
+    story_path.write_text('{"story":"original"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "story", story_path)
+    story_path.write_text('{"story":"tampered"}', encoding="utf-8")
+    with pytest.raises(InvalidTransition):
+        store.approve_story(sid, session["revision"])
+
+
+def test_uncontrolled_legacy_session_keeps_existing_transition_contract(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(503)
+    session = store.transition(session["session_id"], session["revision"], "A_CALISIYOR")
+    session = store.transition(session["session_id"], session["revision"], "HIKAYE_BEKLIYOR")
+    session = store.transition(session["session_id"], session["revision"], "B_KUYRUKTA")
+    assert session["status"] == "B_KUYRUKTA"
