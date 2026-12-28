@@ -258,3 +258,5 @@ def test_uncertain_delivery_cannot_be_automatically_retried_or_cancelled(tmp_pat
         store.transition(session["session_id"], session["revision"], "HATA_KURTARILABILIR")
     with pytest.raises(InvalidTransition):
         store.transition(session["session_id"], session["revision"], "IPTAL")
+    with pytest.raises(InvalidTransition):
+        store.transition(session["session_id"], session["revision"], "HATA_KALICI")
