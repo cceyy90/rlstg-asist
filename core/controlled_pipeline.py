@@ -548,11 +548,14 @@ class ControlledPipeline:
                     if metadata.get("dikey_kompozisyon") else None
                 )
                 try:
-                    cover_asset = pipeline_core.kapak_hazirla(
-                        router, str(source), float(metadata["sure_saniye"]), reels_state,
-                        video_state, fact_state, editorial_state,
-                        metadata.get("production_notes") or "", log, str(preview_dir),
-                        kare_filtre=vertical_filter,
+                    cover_asset = pipeline_core._run_timed(
+                        log, "Kapak sekansı (başlık + kare + görsel)",
+                        lambda: pipeline_core.kapak_hazirla(
+                            router, str(source), float(metadata["sure_saniye"]), reels_state,
+                            video_state, fact_state, editorial_state,
+                            metadata.get("production_notes") or "", log, str(preview_dir),
+                            kare_filtre=vertical_filter,
+                        ),
                     )
                 except Exception as exc:
                     log(f"⚠️ Kapak önizlemesi hazırlanamadı; onay kapaksız devam edecek: {type(exc).__name__}: {str(exc)[:160]}")
