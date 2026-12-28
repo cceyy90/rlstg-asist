@@ -280,3 +280,18 @@ def test_ttl_never_deletes_media_while_worker_stage_is_running(tmp_path):
     assert media.exists()
     with pytest.raises(InvalidTransition):
         store.transition(session["session_id"], manifest["revision"], "SURESI_DOLDU")
+
+
+
+def test_missing_active_index_is_rebuilt_from_manifest_after_restart(tmp_path):
+    root = tmp_path / "sessions"
+    store = SessionManifestStore(root)
+    created = store.create_session(1234)
+    (root / "active_by_chat.json").unlink()
+
+    restarted = SessionManifestStore(root)
+    recovered = restarted.active_session(1234)
+    assert recovered["session_id"] == created["session_id"]
+    assert (root / "active_by_chat.json").exists()
+    with pytest.raises(ActiveSessionExists):
+        restarted.create_session(1234)
