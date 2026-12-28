@@ -1033,7 +1033,7 @@ class ControlledAgenticCheckpointTests(unittest.TestCase):
         )
         self.assertTrue(resumed[4])
         self.assertTrue(resumed[7])
-        self.assertEqual(mock_tts.call_count + router.tts_calls, 1)
+        self.assertEqual(mock_tts.call_count, 1)
         self.assertEqual(
             sum(1 for schema in router.schemas if "segments" in schema.get("properties", {})),
             script_writer_calls,
@@ -1077,7 +1077,7 @@ class ControlledDualFormatCheckpointTests(unittest.TestCase):
             baglam={}, approved_checkpoint=checkpoint,
         )
         self.assertTrue(resumed[4])
-        self.assertEqual(mock_tts.call_count, 1)
+        self.assertEqual(mock_tts.call_count + router.tts_calls, 1)
         self.assertEqual(
             sum(1 for schema in router.schemas if "segments" in schema.get("properties", {})),
             writer_calls,
