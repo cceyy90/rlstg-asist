@@ -136,6 +136,8 @@ def test_recoverable_failure_resumes_only_recorded_state(tmp_path):
     session = store.transition(session["session_id"], session["revision"], "A_CALISIYOR")
     session = store.transition(session["session_id"], session["revision"], "HATA_KURTARILABILIR")
     with pytest.raises(InvalidTransition):
+        store.transition(session["session_id"], session["revision"], "HATA_KURTARILABILIR")
+    with pytest.raises(InvalidTransition):
         store.transition(session["session_id"], session["revision"], "B_KUYRUKTA")
     session = store.transition(session["session_id"], session["revision"], "A_CALISIYOR")
     assert session["status"] == "A_CALISIYOR"
