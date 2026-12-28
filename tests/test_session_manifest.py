@@ -798,3 +798,13 @@ def test_controlled_json_artifact_write_is_immutable_when_registration_fails(tmp
     assert store._verified_named_artifact(
         current, "checkpoint", old_record["sha256"],
     ) == "checkpoint"
+
+
+
+def test_controlled_pipeline_qa_unavailable_normalization_is_fail_closed():
+    from core.controlled_pipeline import ControlledPipeline
+
+    assert not ControlledPipeline._normalize_qa_unavailable({})
+    assert not ControlledPipeline._normalize_qa_unavailable({"qa_unavailable": False})
+    for value in (None, True, 0, 1, "", "false", "true", [], {}):
+        assert ControlledPipeline._normalize_qa_unavailable({"qa_unavailable": value})

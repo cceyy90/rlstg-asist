@@ -118,6 +118,14 @@ class ControlledPipeline:
         )
 
     @staticmethod
+    def _normalize_qa_unavailable(qa_state: dict[str, Any]) -> bool:
+        """Missing means legacy-compatible available; only literal False is explicit availability."""
+        return not (
+            "qa_unavailable" not in qa_state
+            or qa_state["qa_unavailable"] is False
+        )
+
+    @staticmethod
     def _qa_state_passed(qa_state: Any) -> bool:
         if not isinstance(qa_state, dict):
             return False
@@ -727,10 +735,7 @@ class ControlledPipeline:
                 supported_targets if type(supported_targets) is list
                 else ["QA_INVALID_REGENERATION_TARGETS"]
             )
-            raw_unavailable = qa_state.get("qa_unavailable")
-            qa_state["qa_unavailable"] = not (
-                raw_unavailable is None or raw_unavailable is False
-            )
+            qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
 
             qa_pass = self._qa_state_passed(qa_state)
             if qa_pass:
