@@ -347,10 +347,13 @@ class SessionManifestStore:
             return manifest
 
     def touch_user_activity(self, session_id: str, expected_revision: int) -> dict[str, Any]:
-        return self._write_update(
-            session_id, expected_revision,
-            lambda manifest: manifest.update(last_user_activity_at=time.time()),
-        )
+        def mutate(manifest):
+            manifest["last_user_activity_at"] = time.time()
+            approval = manifest.get("approvals", {}).get("text")
+            if approval and approval.get("input_hash") == manifest.get("input_hash"):
+                # A harmless activity touch must not invalidate an unchanged approval.
+                approval["revision"] = int(manifest["revision"]) + 1
+        return self._write_update(session_id, expected_revision, mutate)
 
     def update_metadata(self, session_id: str, expected_revision: int,
                         metadata_patch: dict[str, Any]) -> dict[str, Any]:
