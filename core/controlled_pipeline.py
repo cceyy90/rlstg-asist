@@ -90,6 +90,23 @@ class ControlledPipeline:
             ):
                 raise SessionError(f"Onaylı hikâye bağlamı değişmiş: {name}")
 
+    def _require_artifact_approval(
+        self, manifest: dict[str, Any], approval_key: str, artifact_name: str,
+    ) -> None:
+        approval = (manifest.get("approvals") or {}).get(approval_key)
+        artifact_hash = approval.get("artifact_hash") if isinstance(approval, dict) else None
+        record = (manifest.get("artifacts") or {}).get(artifact_name)
+        if (
+            not approval
+            or approval.get("approved") is not True
+            or approval.get("input_hash") != manifest.get("input_hash")
+            or approval.get("artifact_name") != artifact_name
+            or not isinstance(record, dict)
+            or record.get("sha256") != artifact_hash
+            or self.store._verified_named_artifact(manifest, artifact_name, artifact_hash) != artifact_name
+        ):
+            raise SessionError(f"Güncel {approval_key} onayı doğrulanamadı.")
+
     def _mark_recoverable(self, session_id: str, exc: Exception) -> None:
         try:
             manifest = self.store.read(session_id)
@@ -238,8 +255,10 @@ class ControlledPipeline:
                 pass
 
             metadata = manifest.get("metadata") or {}
+            current_manifest = self.store.read(session_id)
+            self._require_artifact_approval(current_manifest, "story", "story")
             story = self._load_json(session_id, "story")
-            self._verify_story_context(self.store.read(session_id), story)
+            self._verify_story_context(current_manifest, story)
             video_state = self._load_json(session_id, "video_state")
             fact_state = self._load_json(session_id, "fact_state")
             editorial_state = story.get("editorial_state")
@@ -517,6 +536,7 @@ class ControlledPipeline:
             video_state = self._load_json(session_id, "video_state")
             fact_state = self._load_json(session_id, "fact_state")
             editorial_state = self._load_json(session_id, "editorial_state")
+            self._require_artifact_approval(manifest, "cover", "cover")
             story = self._load_json(session_id, "story")
             self._verify_story_context(manifest, story)
             cover = self._load_json(session_id, "cover")
