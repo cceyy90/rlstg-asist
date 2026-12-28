@@ -1962,6 +1962,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
         elif strateji == "tts_tekrar":
             # Onaylı metin değişmedi: Writer çağrılmaz, yeni aday sayılmaz.
             # Saklanan Critic onayı bu metin için geçerlidir (aynı metin).
+            model_script = son_model
             kritik_atla = True
         elif strateji == "uzat":
             # Kapanış sorusu replik değil: replik listesinde duruyorsa önce
