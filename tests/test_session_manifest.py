@@ -260,3 +260,23 @@ def test_uncertain_delivery_cannot_be_automatically_retried_or_cancelled(tmp_pat
         store.transition(session["session_id"], session["revision"], "IPTAL")
     with pytest.raises(InvalidTransition):
         store.transition(session["session_id"], session["revision"], "HATA_KALICI")
+
+
+
+def test_ttl_never_deletes_media_while_worker_stage_is_running(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions", ttl_seconds=10)
+    session = store.create_session(91)
+    session = store.transition(session["session_id"], session["revision"], "A_CALISIYOR")
+    session_dir = store._session_dir(session["session_id"])
+    media = session_dir / "working.mp4"
+    media.write_bytes(b"active")
+    old = time.time() - 20
+    manifest = store.read(session["session_id"])
+    manifest["last_user_activity_at"] = old
+    from core.session_manifest import _atomic_json
+    _atomic_json(session_dir / "manifest.json", manifest)
+
+    assert store.expire_stale_sessions(now=time.time()) == []
+    assert media.exists()
+    with pytest.raises(InvalidTransition):
+        store.transition(session["session_id"], manifest["revision"], "SURESI_DOLDU")
