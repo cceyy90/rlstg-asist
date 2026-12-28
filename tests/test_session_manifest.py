@@ -319,3 +319,17 @@ def test_persisted_error_redacts_common_credentials():
     assert "abc.def" not in safe
     assert "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef" not in safe
     assert "AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz012345678" not in safe
+
+
+
+def test_user_cancel_cannot_delete_media_while_worker_is_active(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(92)
+    session = store.transition(session["session_id"], session["revision"], "A_CALISIYOR")
+    media = store._session_dir(session["session_id"]) / "working.mp4"
+    media.write_bytes(b"still-in-use")
+
+    with pytest.raises(InvalidTransition):
+        store.transition(session["session_id"], session["revision"], "IPTAL")
+    assert media.exists()
+    assert store.active_session(92)["session_id"] == session["session_id"]
