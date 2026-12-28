@@ -32,6 +32,13 @@ def _session_to_text_approval(store, session):
 
 
 def _register_and_approve_text(store, session):
+    if (session.get("metadata") or {}).get("controlled_pipeline") is True:
+        checkpoint_path = store._session_dir(session["session_id"]) / "script_checkpoint.json"
+        checkpoint_path.write_text('{"script_state":{},"critic":{"status":"approved"}}', encoding="utf-8")
+        session = store.register_artifact(
+            session["session_id"], session["revision"], "script_checkpoint", checkpoint_path,
+            session["input_hash"],
+        )
     text_path = store._session_dir(session["session_id"]) / "approved.txt"
     text_path.write_text("approved script", encoding="utf-8")
     session = store.register_artifact(
