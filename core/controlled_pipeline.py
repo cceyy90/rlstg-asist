@@ -77,6 +77,19 @@ class ControlledPipeline:
         except OSError as exc:
             raise SessionError(f"Artifact metni okunamadı: {name}") from exc
 
+    def _verify_story_context(self, manifest: dict[str, Any], story: dict[str, Any]) -> None:
+        expected = story.get("context_hashes")
+        if not isinstance(expected, dict):
+            raise SessionError("Onaylı hikâyenin kaynak bağları eksik.")
+        for name in ("video_state", "fact_state", "editorial_state"):
+            record = (manifest.get("artifacts") or {}).get(name)
+            if (
+                not isinstance(record, dict)
+                or record.get("sha256") != expected.get(name)
+                or self.store._verified_named_artifact(manifest, name, expected.get(name)) != name
+            ):
+                raise SessionError(f"Onaylı hikâye bağlamı değişmiş: {name}")
+
     def _mark_recoverable(self, session_id: str, exc: Exception) -> None:
         try:
             manifest = self.store.read(session_id)
@@ -170,14 +183,19 @@ class ControlledPipeline:
             if not isinstance(editorial_state, dict) or not editorial_state:
                 raise SessionError("Editorial Brain doğrulanabilir bir hikâye üretemedi.")
 
+            manifest = self._register_json(session_id, "video_state", video_state)
+            manifest = self._register_json(session_id, "fact_state", fact_state)
+            manifest = self._register_json(session_id, "editorial_state", editorial_state)
+            context_hashes = {
+                name: manifest["artifacts"][name]["sha256"]
+                for name in ("video_state", "fact_state", "editorial_state")
+            }
             story = {
                 "editorial_state": editorial_state,
                 "anlati_ekseni": axis,
                 "content_tone": tone,
+                "context_hashes": context_hashes,
             }
-            manifest = self._register_json(session_id, "video_state", video_state)
-            manifest = self._register_json(session_id, "fact_state", fact_state)
-            manifest = self._register_json(session_id, "editorial_state", editorial_state)
             manifest = self._register_json(session_id, "story", story)
             manifest = self.store.transition(session_id, manifest["revision"], "HIKAYE_BEKLIYOR")
             return {
@@ -220,9 +238,13 @@ class ControlledPipeline:
                 pass
 
             metadata = manifest.get("metadata") or {}
+            story = self._load_json(session_id, "story")
+            self._verify_story_context(self.store.read(session_id), story)
             video_state = self._load_json(session_id, "video_state")
             fact_state = self._load_json(session_id, "fact_state")
-            editorial_state = self._load_json(session_id, "editorial_state")
+            editorial_state = story.get("editorial_state")
+            if editorial_state != self._load_json(session_id, "editorial_state"):
+                raise SessionError("Editorial state, onaylanan hikâyeyle eşleşmiyor.")
             result = agentic_icerik_uretimi(
                 router, video_state, fact_state, editorial_state,
                 float(metadata["sure_saniye"]), metadata.get("content_tone") or "dengeli",
@@ -240,7 +262,9 @@ class ControlledPipeline:
             text = str((reels_state or {}).get("seslendirme_metni") or "").strip()
             if not text:
                 raise SessionError("Onaylanabilir senaryo metni boş.")
-            manifest = self._register_json(session_id, "script_checkpoint", pending["checkpoint"])
+            checkpoint = dict(pending["checkpoint"])
+            checkpoint["_story_context_hashes"] = dict(story.get("context_hashes") or {})
+            manifest = self._register_json(session_id, "script_checkpoint", checkpoint)
             manifest = self._register_json(session_id, "reels_state", reels_state)
             manifest = self._register_json(session_id, "duo_plan", duo_plan)
             manifest = self._register_json(session_id, "duo_script", duo_script)
@@ -293,7 +317,24 @@ class ControlledPipeline:
             fact_state = self._load_json(session_id, "fact_state")
             editorial_state = self._load_json(session_id, "editorial_state")
             checkpoint = self._load_json(session_id, "script_checkpoint")
+            story = self._load_json(session_id, "story")
+            self._verify_story_context(manifest, story)
+            approval = (manifest.get("approvals") or {}).get("text")
+            approved_hash = approval.get("text_hash") if isinstance(approval, dict) else None
+            if (
+                not approval
+                or approval.get("artifact_name") != "text"
+                or approval.get("input_hash") != manifest.get("input_hash")
+                or self.store._verified_text_artifact(manifest, approved_hash) != "text"
+            ):
+                raise SessionError("TTS için güncel, hash-doğrulanmış metin onayı bulunamadı.")
             reels_state = self._load_json(session_id, "reels_state")
+            approved_text = self._load_text(session_id, "text")
+            if approved_text != str((reels_state or {}).get("seslendirme_metni") or "").strip():
+                raise SessionError("TTS senaryosu, kullanıcının onayladığı metinle aynı değil.")
+            checkpoint_context = checkpoint.get("_story_context_hashes")
+            if checkpoint_context != story.get("context_hashes"):
+                raise SessionError("Script checkpoint'i onaylı hikâye bağlamıyla eşleşmiyor.")
             duo_plan = self._load_json(session_id, "duo_plan")
             duo_script = self._load_json(session_id, "duo_script")
 
@@ -477,7 +518,11 @@ class ControlledPipeline:
             fact_state = self._load_json(session_id, "fact_state")
             editorial_state = self._load_json(session_id, "editorial_state")
             story = self._load_json(session_id, "story")
+            self._verify_story_context(manifest, story)
+            cover = self._load_json(session_id, "cover")
             reels_state = self._load_json(session_id, "reels_state")
+            if cover.get("selected") != pipeline_core._kapak_qa_adayi(reels_state):
+                raise SessionError("Render kapak seçimi, onaylanan kapak artifact'iyle aynı değil.")
             duo_plan = self._load_json(session_id, "duo_plan")
             duo_script = self._load_json(session_id, "duo_script")
             caption_state = self._load_json(session_id, "caption_state")
