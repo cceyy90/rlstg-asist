@@ -1771,7 +1771,9 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
         baglam["detective_state"] = approved_checkpoint.get("detective_state") or {}
         baglam["detective_basarili"] = True
         baglam["hook_state"] = approved_checkpoint.get("hook_state") or {}
-        baglam["hook_ajan_basarili"] = bool(approved_checkpoint.get("hook_ajan_basarili", True))
+        # The persisted hook state (including a safe local fallback) is final for this checkpoint.
+        # Do not spend another model call or alter the approved script while resuming TTS.
+        baglam["hook_ajan_basarili"] = True
         baglam["dual_format_selection"] = False
         baglam["tts_measurements"] = list(approved_checkpoint.get("tts_measurements") or [])
     tts_history = baglam.get("tts_measurements")

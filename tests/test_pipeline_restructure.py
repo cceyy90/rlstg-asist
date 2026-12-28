@@ -961,6 +961,8 @@ class ControlledAgenticCheckpointTests(unittest.TestCase):
         self.assertTrue(checkpoint["critic"]["status"] == "approved")
         script_writer_calls = sum(1 for schema in router.schemas if "segments" in schema.get("properties", {}))
         critic_calls = sum(1 for schema in router.schemas if "score" in schema.get("properties", {}))
+        detective_calls = sum(1 for schema in router.schemas if "kronik_sikayetler" in schema.get("properties", {}))
+        hook_calls = sum(1 for schema in router.schemas if "kapak_basliklari" in schema.get("properties", {}))
 
         resumed = agentic_icerik_uretimi(
             router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
@@ -976,4 +978,12 @@ class ControlledAgenticCheckpointTests(unittest.TestCase):
         self.assertEqual(
             sum(1 for schema in router.schemas if "score" in schema.get("properties", {})),
             critic_calls,
+        )
+        self.assertEqual(
+            sum(1 for schema in router.schemas if "kronik_sikayetler" in schema.get("properties", {})),
+            detective_calls,
+        )
+        self.assertEqual(
+            sum(1 for schema in router.schemas if "kapak_basliklari" in schema.get("properties", {})),
+            hook_calls,
         )
