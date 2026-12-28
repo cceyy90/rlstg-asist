@@ -127,7 +127,7 @@ class ControlledPipeline:
             session_id, expected_revision, manifest.get("resume_state"),
         )
 
-    def run_story(self, session_id: str, log=None) -> dict[str, Any]:
+    def run_story(self, session_id: str, router, log=None) -> dict[str, Any]:
         log = self._log(log)
         manifest = self.store.read(session_id)
         self._require_controlled(manifest)
@@ -156,16 +156,16 @@ class ControlledPipeline:
             video_bytes = source.read_bytes()
 
             video_state, forensic_model = pipeline_core._forensic_analiz_calistir(
-                None if False else self._router_required(log), video_bytes,
+                router, video_bytes,
                 metadata.get("mime_type") or "video/mp4", notes, duration, log,
                 dosya_yolu=str(source),
             )
             fact_state, research_model = pipeline_core._research_calistir(
-                self._router_required(log), video_state, log, kullanici_notu=notes,
+                router, video_state, log, kullanici_notu=notes,
             )
             axis = pipeline_core.bilgi_yogunlugunu_olc(video_state, fact_state)
             editorial_state, editorial_model = pipeline_core._editorial_calistir(
-                self._router_required(log), video_state, fact_state, notes, log, tone,
+                router, video_state, fact_state, notes, log, tone,
             )
             if not isinstance(editorial_state, dict) or not editorial_state:
                 raise SessionError("Editorial Brain doğrulanabilir bir hikâye üretemedi.")
@@ -188,12 +188,6 @@ class ControlledPipeline:
         except Exception as exc:
             self._mark_recoverable(session_id, exc)
             raise
-
-    def _router_required(self, log):
-        router = getattr(self, "_active_router", None)
-        if router is None:
-            raise SessionError("ControlledPipeline.run_story için router gerekli.")
-        return router
 
     def approve_story(self, session_id: str, expected_revision: int) -> dict[str, Any]:
         manifest = self.store.approve_story(session_id, expected_revision)
