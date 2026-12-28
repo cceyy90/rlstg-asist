@@ -941,3 +941,39 @@ class TurkiyeKancaTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ControlledAgenticCheckpointTests(unittest.TestCase):
+    @patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5))
+    @patch("core.agentic._ses_suresini_al", return_value=25.0)
+    @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
+    def test_script_checkpoint_defers_tts_and_resume_does_not_rewrite(self, mock_tts, mock_ses, mock_kelime):
+        router = _AgenticRouter()
+        first = agentic_icerik_uretimi(
+            router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+            mod_karari={"mode": "DUO"}, baglam={}, defer_tts=True,
+        )
+        pending = first[8]
+        self.assertTrue(pending["controlled_pending"])
+        self.assertEqual(mock_tts.call_count, 0)
+        checkpoint = pending["checkpoint"]
+        self.assertEqual(checkpoint["mode"], "DUO")
+        self.assertTrue(checkpoint["critic"]["status"] == "approved")
+        script_writer_calls = sum(1 for schema in router.schemas if "segments" in schema.get("properties", {}))
+        critic_calls = sum(1 for schema in router.schemas if "score" in schema.get("properties", {}))
+
+        resumed = agentic_icerik_uretimi(
+            router, {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+            baglam={}, approved_checkpoint=checkpoint,
+        )
+        self.assertTrue(resumed[4])
+        self.assertTrue(resumed[7])
+        self.assertEqual(mock_tts.call_count, 1)
+        self.assertEqual(
+            sum(1 for schema in router.schemas if "segments" in schema.get("properties", {})),
+            script_writer_calls,
+        )
+        self.assertEqual(
+            sum(1 for schema in router.schemas if "score" in schema.get("properties", {})),
+            critic_calls,
+        )

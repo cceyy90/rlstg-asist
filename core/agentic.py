@@ -1722,6 +1722,24 @@ def kapaklari_yeniden_uret(router, reels_state, baglam, fact_state, editorial_st
     Script + TTS yeniden üretilmeden sadece Hook ajanı QA geri bildirimiyle
     tekrar çalıştırılır. reels_state'in kapak alanları güncellenmiş kopyasını döndürür."""
     baglam = baglam if isinstance(baglam, dict) else {}
+    if approved_checkpoint is not None:
+        if not isinstance(approved_checkpoint, dict):
+            raise ValueError("Kontrollü üretim checkpoint'i geçersiz.")
+        if not isinstance(approved_checkpoint.get("script_state"), dict):
+            raise ValueError("Onaylı checkpoint senaryo verisi içermiyor.")
+        if not isinstance(approved_checkpoint.get("critic"), dict):
+            raise ValueError("Onaylı checkpoint Critic kararını içermiyor.")
+        selection = approved_checkpoint.get("selection")
+        if selection is not None and (
+            not isinstance(selection, dict) or not isinstance(selection.get("selected"), dict)
+        ):
+            raise ValueError("Onaylı checkpoint aday seçimini doğrulayamıyor.")
+        baglam["detective_state"] = approved_checkpoint.get("detective_state") or {}
+        baglam["detective_basarili"] = True
+        baglam["hook_state"] = approved_checkpoint.get("hook_state") or {}
+        baglam["hook_ajan_basarili"] = bool(approved_checkpoint.get("hook_ajan_basarili", True))
+        baglam["dual_format_selection"] = False
+        baglam["tts_measurements"] = list(approved_checkpoint.get("tts_measurements") or [])
     detective_state = baglam.get("detective_state") or {}
     hook_state, kapak_basliklari, basarili = _hook_uret(router, detective_state, fact_state, editorial_state, log, geri_bildirim=qa_geri_bildirimi)
     onceki = _object_state_or_empty(reels_state).get("kapak_basliklari")
@@ -1736,7 +1754,7 @@ def kapaklari_yeniden_uret(router, reels_state, baglam, fact_state, editorial_st
     return _kapak_alanlarini_guncelle(reels_state, hook_state, kapak_basliklari, ilk_uc_saniye=ilk)
 
 
-def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sure_saniye, ton, legacy_voice, log, mod_karari=None, baglam=None, qa_geri_bildirimi="", production_notes=""):
+def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sure_saniye, ton, legacy_voice, log, mod_karari=None, baglam=None, qa_geri_bildirimi="", production_notes="", defer_tts=False, approved_checkpoint=None):
     """4 Ajanlı Viral Üretim Döngüsü (Kelime ve TTS Süre Güvenlik Duvarlı).
 
     mod_karari: dict veya dict döndüren callable. Callable ise yalnızca Script
@@ -1819,7 +1837,14 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
     # Video hattında mod önceden tahmin edilmez: iki formatın gerçek adayları
     # değerlendirilir. Eski doğrudan agentic çağrıları aynı sözleşmeyle kalır.
     secim = None
-    if baglam.get("dual_format_selection"):
+    if approved_checkpoint is not None:
+        secim = approved_checkpoint.get("selection")
+        mod = (
+            secim["selected"]["mode"]
+            if secim is not None
+            else _mod_coz({"mode": approved_checkpoint.get("mode")})
+        )
+    elif baglam.get("dual_format_selection"):
         from core.candidate_selection import select_candidates, select_remaining
         solo_mode = "SOLO_MALE" if str(legacy_voice).strip().lower() == "charon" else "SOLO_FEMALE"
         onceki_secim = baglam.get("candidate_selection")
@@ -1885,20 +1910,28 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
     kritik_atla = False
     rhythm_check = None
     rhythm_failed = False
+    if approved_checkpoint is not None:
+        script_state = dict(approved_checkpoint["script_state"])
+        onceki_critic_durumu = dict(approved_checkpoint["critic"])
+        duo_candidate_diagnostics = list(approved_checkpoint.get("candidate_diagnostics") or [])
+        strateji = "tts_tekrar"
+        son_model = str(approved_checkpoint.get("model") or "agentic")
+        rhythm_check = approved_checkpoint.get("rhythm_check")
+        rhythm_failed = bool(approved_checkpoint.get("rhythm_failed", False))
 
     # BULGU D (Ocak 2026): Writer aday bütçesi İŞ GENELİNDE sayılır. Önceki kod
     # aday döngüsünü dış döngünün her turunda (yani her kelime/boş/TTS hatasından
     # sonra) yeniden başlatıyordu: tek bir işte 6 Writer adayı yazılabiliyor ama
     # rapor "3 aday (en fazla 3)" diyordu. Sayaç dış döngüde sıfırlanmaz.
-    duo_writer_cagri_sayisi = 0   # Writer çağrısı (API hatası/boş yanıt dahil)
+    duo_writer_cagri_sayisi = int(approved_checkpoint.get("writer_calls") or 0) if approved_checkpoint is not None else 0
     tts_deneme_sayisi = len(tts_history)  # İş genelindeki TTS denemesi (yeni aday DEĞİLDİR)
-    critic_cagri_sayisi = 0       # Critic çağrısı (iş geneli teşhis sayacı)
+    critic_cagri_sayisi = int(approved_checkpoint.get("critic_calls") or 0) if approved_checkpoint is not None else 0
     # Her reddin gerekçesi birikir; sonraki adaya TÜMÜ birlikte gider.
-    geri_bildirim_birikimi = []
+    geri_bildirim_birikimi = list(approved_checkpoint.get("feedback") or []) if approved_checkpoint is not None else []
     # Ritim redlerinin YAPISAL imzaları (iş geneli). Aynı imza tekrarlandığında
     # Writer'a "aynı yapıyı tekrar üretme" bilgisi sayılabilir talimatla gider;
     # böylece üç aday aynı mekanik dağılımı tekrarlamaz.
-    rhythm_imzasi_gecmisi = []
+    rhythm_imzasi_gecmisi = list(approved_checkpoint.get("rhythm_signatures") or []) if approved_checkpoint is not None else []
 
     def _duo_yazma_butcesi_kaldi():
         """DUO'da iş geneli Writer aday bütçesi kaldı mı? (DUO dışında hep True.)"""
@@ -2625,6 +2658,33 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 break
 
         baglam["script_state"] = script_state
+
+        if defer_tts:
+            # Kontrollü oturum: senaryo/Critic/kelime kapıları tamamlandı; TTS henüz başlamaz.
+            # Paralel Hook kurtarması bu sınırda tamamlanır ve kalıcı checkpoint'e alınır.
+            reels_state = _kapak_kurtarmayi_uygula(kapak_kurtarma, reels_state, baglam, log)
+            checkpoint = {
+                "script_state": script_state,
+                "critic": dict(critic_durumu),
+                "selection": secim,
+                "mode": mod,
+                "detective_state": detective_state,
+                "hook_state": baglam.get("hook_state") or hook_state,
+                "hook_ajan_basarili": baglam.get("hook_ajan_basarili", True),
+                "rhythm_check": rhythm_check,
+                "rhythm_failed": rhythm_failed,
+                "candidate_diagnostics": list(duo_candidate_diagnostics),
+                "tts_measurements": list(tts_history),
+                "model": son_model,
+                "writer_calls": duo_writer_cagri_sayisi,
+                "critic_calls": critic_cagri_sayisi,
+                "feedback": list(geri_bildirim_birikimi),
+                "rhythm_signatures": list(rhythm_imzasi_gecmisi),
+            }
+            return (
+                reels_state, "agentic", duo_plan, duo_script, False, None, mod, "",
+                {"controlled_pending": True, "checkpoint": checkpoint},
+            )
 
         # Metadata yalnız senaryoya bağlıdır (TTS'e değil): TTS (~45 sn) ile
         # EŞZAMANLI başlatılır; seri çalıştırmada ~15 sn ek bekleme yaratıyordu.
