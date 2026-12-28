@@ -172,6 +172,9 @@ class SmartRouter:
         # blacklist: yalnızca KALICI yasaklar. Geçici hatalar buraya yazılmaz.
         #   "*+{model}"        -> model düzeyi (yalnızca doğrulanmış 404)
         #   "{mail}+{model}"   -> key düzeyi (free-tier)
+        # Paralel pipeline kollarının paylaştığı geçici router durumunu korur.
+        # Kilit yalnızca kısa bellek işlemlerinde tutulur; API çağrıları/bekleme yoktur.
+        self._state_lock = threading.Lock()
         self.blacklist = {}
         self._slow_models = {}
         self.clients = {}
@@ -251,47 +254,49 @@ class SmartRouter:
 
     def _ban(self, mail: str, model: str, cooldown: int, scope: str) -> None:
         key = f"*+{model}" if scope == "model" else (f"{mail}+*" if scope == "key" else f"{mail}+{model}")
-        self.blacklist[key] = time.time() + cooldown
+        with self._state_lock:
+            self.blacklist[key] = time.time() + cooldown
 
     def _is_model_banned(self, model: str) -> bool:
         """Model düzeyinde kalıcı yasağı kontrol eder (doğrulanmış 404)."""
         key = f"*+{model}"
-        bl = self.blacklist
-        # .get kullan: `key in bl` ile `bl[key]`/pop arasında başka paralel kol
-        # girdiyi silerse KeyError, try bloğunun DIŞINDA olduğu için isteği
-        # öldürüyordu.
-        until = bl.get(key)
-        if until is None:
+        # Okuma + süresi dolmuş kaydı silme tek işlem olmalı: başka bir kol
+        # arada daha yeni bir yasak yazdıysa eski okuma onu silememeli.
+        with self._state_lock:
+            until = self.blacklist.get(key)
+            if until is None:
+                return False
+            if time.time() < until:
+                return True
+            self.blacklist.pop(key, None)
             return False
-        if time.time() < until:
-            return True
-        bl.pop(key, None)
-        return False
 
     def _mark_slow(self, model: str) -> None:
-        self._slow_models[model] = time.time() + SLOW_MODEL_COOLDOWN
+        with self._state_lock:
+            self._slow_models[model] = time.time() + SLOW_MODEL_COOLDOWN
 
     def _is_slow(self, model: str) -> bool:
-        until = self._slow_models.get(model)
-        if until is None:
+        with self._state_lock:
+            until = self._slow_models.get(model)
+            if until is None:
+                return False
+            if time.time() < until:
+                return True
+            self._slow_models.pop(model, None)
             return False
-        if time.time() < until:
-            return True
-        self._slow_models.pop(model, None)
-        return False
 
     def _is_key_banned(self, mail: str, model: str) -> bool:
         """Yalnızca bu key'e özel yasağı kontrol eder (ör. free-tier)."""
         now = time.time()
-        bl = self.blacklist
-        for key in (f"{mail}+*", f"{mail}+{model}"):
-            until = bl.get(key)
-            if until is None:
-                continue
-            if now < until:
-                return True
-            bl.pop(key, None)
-        return False
+        with self._state_lock:
+            for key in (f"{mail}+*", f"{mail}+{model}"):
+                until = self.blacklist.get(key)
+                if until is None:
+                    continue
+                if now < until:
+                    return True
+                self.blacklist.pop(key, None)
+            return False
 
     def _parse_hata(self, hata: Any) -> Tuple[str, int]:
         """Önce SDK'nın yapısal durum kodu, kod yoksa metin fallback'i.
@@ -602,7 +607,8 @@ class SmartRouter:
             if round_transient == 0 and round_dogrulama == 0:
                 break
             if round_transient:
-                self._last_full_overload_at = time.monotonic()
+                with self._state_lock:
+                    self._last_full_overload_at = time.monotonic()
             if butce_doldu or round_no >= max_rounds:
                 break
             wait_s = OVERLOAD_RETRY_WAITS[min(round_no - 1, len(OVERLOAD_RETRY_WAITS) - 1)]
@@ -637,7 +643,8 @@ class SmartRouter:
         """Son `pencere_saniye` içinde bir istek TAM TUR (tüm model+key) geçici
         hatayla düştüyse True. Atlanabilir ajanlar bu durumda API'yi hiç yormadan
         güvenli varsayılanla devam eder; bekleme bütçesi zorunlu adımlara kalır."""
-        son = getattr(self, "_last_full_overload_at", None)
+        with self._state_lock:
+            son = getattr(self, "_last_full_overload_at", None)
         if son is None:
             return False
         pencere = ASIRI_YUK_ATLAMA_PENCERESI_SANIYE if pencere_saniye is None else pencere_saniye
