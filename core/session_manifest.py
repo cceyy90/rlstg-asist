@@ -417,14 +417,25 @@ class SessionManifestStore:
                 approval = manifest.get("approvals", {}).get("text")
                 approved_hash = approval.get("text_hash") if approval else None
                 approved_name = approval.get("artifact_name") if approval else None
+                checkpoint = (manifest.get("artifacts") or {}).get("script_checkpoint")
                 if (
                     not approval
                     or approval.get("input_hash") != manifest.get("input_hash")
                     or approval.get("revision") != manifest.get("revision")
                     or not approved_hash
                     or self._verified_text_artifact(manifest, approved_hash) != approved_name
+                    or (
+                        manifest.get("metadata", {}).get("controlled_pipeline") is True
+                        and (
+                            not isinstance(checkpoint, dict)
+                            or approval.get("checkpoint_hash") != checkpoint.get("sha256")
+                            or self._verified_named_artifact(
+                                manifest, "script_checkpoint", checkpoint.get("sha256")
+                            ) != "script_checkpoint"
+                        )
+                    )
                 ):
-                    raise InvalidTransition("Güncel kaynak ve kayıtlı metin artifact hash'i onaylanmadan C aşaması başlayamaz.")
+                    raise InvalidTransition("Güncel kaynak, senaryo ve checkpoint onayı doğrulanmadan C aşaması başlayamaz.")
 
             if manifest.get("metadata", {}).get("controlled_pipeline") is True:
                 required_approval = None
@@ -569,12 +580,21 @@ class SessionManifestStore:
             artifact_name = self._verified_text_artifact(manifest, text_hash)
             if artifact_name is None:
                 raise InvalidTransition("Onaylanacak metin artifact'i kayıtlı ve SHA-256 doğrulanmış olmalı.")
+            checkpoint_hash = None
+            if manifest.get("metadata", {}).get("controlled_pipeline") is True:
+                checkpoint = (manifest.get("artifacts") or {}).get("script_checkpoint")
+                checkpoint_hash = checkpoint.get("sha256") if isinstance(checkpoint, dict) else None
+                if self._verified_named_artifact(
+                    manifest, "script_checkpoint", checkpoint_hash
+                ) != "script_checkpoint":
+                    raise InvalidTransition("Kontrollü metin onayı için senaryo checkpoint'i doğrulanamadı.")
             manifest.setdefault("approvals", {})["text"] = {
                 "approved": True,
                 "revision": int(manifest["revision"]) + 1,
                 "input_hash": expected_hash,
                 "artifact_name": artifact_name,
                 "text_hash": text_hash,
+                "checkpoint_hash": checkpoint_hash,
                 "approved_at": time.time(),
             }
             manifest["last_user_activity_at"] = time.time()
