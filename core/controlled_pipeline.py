@@ -386,6 +386,8 @@ class ControlledPipeline:
                 str(session_audio), expected_mode=expected_mode,
             )
             qa_state = dict(pipeline_core._object_state_or_empty(qa_state))
+            qa_state.setdefault("social_asset_provenance", social_provenance)
+            qa_state["overall"] = overall
             qa_state["regeneration_targets"] = list(supported_targets)
             qa_pass = overall == "PASS" and not supported_targets and not qa_state.get("qa_unavailable")
 
@@ -467,6 +469,7 @@ class ControlledPipeline:
             video_state = self._load_json(session_id, "video_state")
             fact_state = self._load_json(session_id, "fact_state")
             editorial_state = self._load_json(session_id, "editorial_state")
+            story = self._load_json(session_id, "story")
             reels_state = self._load_json(session_id, "reels_state")
             duo_plan = self._load_json(session_id, "duo_plan")
             duo_script = self._load_json(session_id, "duo_script")
@@ -479,8 +482,10 @@ class ControlledPipeline:
                 "content_tone": context.get("content_tone", "dengeli"),
                 "kullanici_notu": context.get("production_notes", ""),
                 "video_state": video_state, "fact_state": fact_state,
-                "editorial_state": editorial_state, "reels_state": reels_state,
-                "duo_plan": duo_plan, "duo_script": duo_script,
+                "editorial_state": editorial_state,
+                "anlati_ekseni": story.get("anlati_ekseni"),
+                "anlatim_modu_karari": pipeline_core._mod_karari_al(editorial_state),
+                "reels_state": reels_state, "duo_plan": duo_plan, "duo_script": duo_script,
                 "ses_modu": context.get("ses_modu"),
                 "qa_regeneration_rounds": 0, "qa_pass": True,
                 "caption_state": caption_state, "threads_state": threads_state,
