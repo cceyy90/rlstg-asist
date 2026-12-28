@@ -2779,7 +2779,7 @@ def _render_video_stage(
     legacy_voice, model_reels, kullanilan_ses_modeli, model_threads, ses_modu,
     qa_rounds, qa_state, qa_pass, duo_plan, duo_script, log_ekle,
     ilerlemeyi_guncelle=None, dikey_kompozisyon=False, kullanici_notu="",
-    pipeline_started=None, state=None,
+    pipeline_started=None, state=None, prepared_cover=None, prepared_cover_dir=None,
 ):
     """Shared final QA guard, cover/subtitle preparation and FFmpeg render.
 
@@ -2826,14 +2826,23 @@ def _render_video_stage(
         log_ekle("⚠️ Kapak başlığı doğrulanmadı; kare çıkarımı ve kapak sekansı atlandı, video kapaksız devam ediyor.")
     if KAPAK_AKTIF and not kapak_dogrulanmadi:
         _stage(log_ekle, "cover", "running")
-        kapak_klasoru = tempfile.mkdtemp(prefix='kapak_')
-        try:
-            kapak = _run_timed(
-                log_ekle, "Kapak sekansı (başlık + kare + görsel)",
-                lambda: kapak_hazirla(router, temp_input_video, sure_saniye, reels_state, video_state, fact_state, editorial_state, kullanici_notu, log_ekle, kapak_klasoru, kare_filtre=dikey_filtre),
-            )
-        except Exception as exc:
-            log_ekle(f"⚠️ Kapak sekansı hazırlanamadı; kapaksız devam ediliyor: {type(exc).__name__}: {str(exc)[:160]}")
+        if prepared_cover is not None:
+            # Controlled sessions pass the exact approved preview; an empty
+            # mapping means preview preparation failed and must not be repeated.
+            if prepared_cover:
+                kapak = dict(prepared_cover)
+                kapak_klasoru = prepared_cover_dir
+                if not kapak_klasoru:
+                    raise ValueError("Onaylı kapak için geçici render klasörü gerekli.")
+        else:
+            kapak_klasoru = tempfile.mkdtemp(prefix='kapak_')
+            try:
+                kapak = _run_timed(
+                    log_ekle, "Kapak sekansı (başlık + kare + görsel)",
+                    lambda: kapak_hazirla(router, temp_input_video, sure_saniye, reels_state, video_state, fact_state, editorial_state, kullanici_notu, log_ekle, kapak_klasoru, kare_filtre=dikey_filtre),
+                )
+            except Exception as exc:
+                log_ekle(f"⚠️ Kapak sekansı hazırlanamadı; kapaksız devam ediliyor: {type(exc).__name__}: {str(exc)[:160]}")
     if kapak and dikey_filtre and (int(kapak.get("genislik") or 0), int(kapak.get("yukseklik") or 0)) != (HEDEF_W, HEDEF_H):
         # Kapak karesi kompozisyonsuz çıkmışsa kapaklı render videoyu 9:16'ya
         # sıkıştırırdı; kapaksız render kompozisyonu bozmaz.
