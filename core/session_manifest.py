@@ -332,6 +332,8 @@ class SessionManifestStore:
                     raise InvalidTransition(current)
                 manifest["resume_state"] = current
             elif new_status == "HATA_KALICI":
+                if current in {"GONDERILIYOR", "TESLIM_BELIRSIZ"}:
+                    raise InvalidTransition("Gönderim sonucu belirsizken kalıcı hata verip medyayı silme.")
                 manifest["last_error"] = str(error or "")[:1000]
             elif new_status in {"IPTAL", "SURESI_DOLDU"}:
                 if current == "TESLIM_BELIRSIZ" and new_status != "SURESI_DOLDU":
