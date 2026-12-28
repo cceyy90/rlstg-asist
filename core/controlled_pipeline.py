@@ -551,7 +551,7 @@ class ControlledPipeline:
                     cover_asset = pipeline_core.kapak_hazirla(
                         router, str(source), float(metadata["sure_saniye"]), reels_state,
                         video_state, fact_state, editorial_state,
-                        metadata.get("production_notes") or "", log, preview_dir,
+                        metadata.get("production_notes") or "", log, str(preview_dir),
                         kare_filtre=vertical_filter,
                     )
                 except Exception as exc:
