@@ -107,6 +107,17 @@ class ControlledPipeline:
         ):
             raise SessionError(f"Güncel {approval_key} onayı doğrulanamadı.")
 
+    def _require_text_approval(self, manifest: dict[str, Any]) -> None:
+        approval = (manifest.get("approvals") or {}).get("text")
+        text_hash = approval.get("text_hash") if isinstance(approval, dict) else None
+        if (
+            not approval
+            or approval.get("artifact_name") != "text"
+            or approval.get("input_hash") != manifest.get("input_hash")
+            or self.store._verified_text_artifact(manifest, text_hash) != "text"
+        ):
+            raise SessionError("TTS için güncel, hash-doğrulanmış metin onayı bulunamadı.")
+
     def _mark_recoverable(self, session_id: str, exc: Exception) -> None:
         try:
             manifest = self.store.read(session_id)
@@ -237,6 +248,11 @@ class ControlledPipeline:
         elif manifest["status"] != "B_CALISIYOR":
             raise InvalidTransition("Senaryo aşaması yalnız B_KUYRUKTA/B_CALISIYOR durumunda çalışır.")
 
+        current_manifest = self.store.read(session_id)
+        self._require_artifact_approval(current_manifest, "story", "story")
+        story = self._load_json(session_id, "story")
+        self._verify_story_context(current_manifest, story)
+
         try:
             try:
                 text = self._load_text(session_id, "text")
@@ -255,10 +271,6 @@ class ControlledPipeline:
                 pass
 
             metadata = manifest.get("metadata") or {}
-            current_manifest = self.store.read(session_id)
-            self._require_artifact_approval(current_manifest, "story", "story")
-            story = self._load_json(session_id, "story")
-            self._verify_story_context(current_manifest, story)
             video_state = self._load_json(session_id, "video_state")
             fact_state = self._load_json(session_id, "fact_state")
             editorial_state = story.get("editorial_state")
@@ -320,6 +332,12 @@ class ControlledPipeline:
             raise InvalidTransition("TTS/QA aşaması yalnız C_KUYRUKTA/C_CALISIYOR durumunda çalışır.")
 
         try:
+            current_manifest = self.store.read(session_id)
+            self._require_artifact_approval(current_manifest, "story", "story")
+            story = self._load_json(session_id, "story")
+            self._verify_story_context(current_manifest, story)
+            self._require_text_approval(current_manifest)
+
             # If QA and cover were durably recorded before a worker restart, do not
             # repeat TTS or QA; finish the state transition only.
             try:
@@ -338,15 +356,7 @@ class ControlledPipeline:
             checkpoint = self._load_json(session_id, "script_checkpoint")
             story = self._load_json(session_id, "story")
             self._verify_story_context(manifest, story)
-            approval = (manifest.get("approvals") or {}).get("text")
-            approved_hash = approval.get("text_hash") if isinstance(approval, dict) else None
-            if (
-                not approval
-                or approval.get("artifact_name") != "text"
-                or approval.get("input_hash") != manifest.get("input_hash")
-                or self.store._verified_text_artifact(manifest, approved_hash) != "text"
-            ):
-                raise SessionError("TTS için güncel, hash-doğrulanmış metin onayı bulunamadı.")
+            self._require_text_approval(manifest)
             reels_state = self._load_json(session_id, "reels_state")
             approved_text = self._load_text(session_id, "text")
             if approved_text != str((reels_state or {}).get("seslendirme_metni") or "").strip():
