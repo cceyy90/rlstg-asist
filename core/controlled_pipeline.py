@@ -78,23 +78,23 @@ class ControlledPipeline:
             fd, temporary_name = tempfile.mkstemp(
                 prefix=f".{name}.", suffix=".tmp", dir=str(session_dir),
             )
-        temporary = Path(temporary_name)
-        try:
-            with source_path.open("rb") as source_stream, os.fdopen(fd, "wb") as target:
-                for chunk in iter(lambda: source_stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-                    target.write(chunk)
-                target.flush()
-                os.fsync(target.fileno())
-            destination = session_dir / f"{name}-{digest.hexdigest()}{extension}"
-            os.replace(temporary, destination)
-            directory_fd = os.open(session_dir, os.O_RDONLY)
+            temporary = Path(temporary_name)
             try:
-                os.fsync(directory_fd)
+                with os.fdopen(fd, "wb") as target:
+                    for chunk in iter(lambda: source_stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                        target.write(chunk)
+                    target.flush()
+                    os.fsync(target.fileno())
+                destination = session_dir / f"{name}-{digest.hexdigest()}{extension}"
+                os.replace(temporary, destination)
+                directory_fd = os.open(session_dir, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
             finally:
-                os.close(directory_fd)
-        finally:
-            temporary.unlink(missing_ok=True)
+                temporary.unlink(missing_ok=True)
         return destination
 
     def _register_file(self, session_id: str, name: str, source: str | Path,
@@ -773,8 +773,9 @@ class ControlledPipeline:
                 }
             return self._prepare_cover_approval(session_id, router, manifest, log)
         except Exception as exc:
-            if threads_future is not None:
-                threads_future.cancel()
+            cancel_future = getattr(threads_future, "cancel", None)
+            if callable(cancel_future):
+                cancel_future()
             self._mark_recoverable(session_id, exc)
             raise
 
