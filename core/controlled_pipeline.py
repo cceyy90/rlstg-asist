@@ -73,11 +73,12 @@ class ControlledPipeline:
         session_dir = self._session_dir(session_id)
         session_dir.mkdir(parents=True, exist_ok=True)
         extension = suffix if suffix is not None else source_path.suffix.lower()
-        fd, temporary_name = tempfile.mkstemp(
-            prefix=f".{name}.", suffix=".tmp", dir=str(session_dir),
-        )
-        temporary = Path(temporary_name)
         digest = hashlib.sha256()
+        with source_path.open("rb") as source_stream:
+            fd, temporary_name = tempfile.mkstemp(
+                prefix=f".{name}.", suffix=".tmp", dir=str(session_dir),
+            )
+        temporary = Path(temporary_name)
         try:
             with source_path.open("rb") as source_stream, os.fdopen(fd, "wb") as target:
                 for chunk in iter(lambda: source_stream.read(1024 * 1024), b""):
@@ -133,8 +134,6 @@ class ControlledPipeline:
         """Return a complete QA checkpoint only when every dependency hash matches."""
         try:
             qa_state = self._load_json(session_id, "qa_state")
-            if not self._qa_state_passed(qa_state):
-                raise SessionError("Render öncesi QA sonucu geçerli PASS değil.")
             context = self._load_json(session_id, "production_context")
         except SessionError:
             return None
@@ -335,6 +334,7 @@ class ControlledPipeline:
             except SessionError:
                 existing_story = None
             if existing_story is not None:
+                self._verify_story_context(manifest, existing_story)
                 manifest = self.store.transition(session_id, manifest["revision"], "HIKAYE_BEKLIYOR")
                 return {"manifest": manifest, "story": existing_story}
 
