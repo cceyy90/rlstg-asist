@@ -228,62 +228,64 @@ class SessionManifestStore:
         session_id = uuid.uuid4().hex
         now = time.time()
         session_dir = self._session_dir(session_id)
+        session_dir.mkdir(parents=True, exist_ok=False)
 
-        with _file_lock(self.index_lock):
-            index = self._read_index()
-            previous_id = index["active_by_chat"].get(chat_key)
-            if previous_id:
-                try:
-                    previous = self._read_manifest_unlocked(previous_id)
-                except SessionNotFound:
-                    previous = None
-                if previous and not _is_terminal(previous.get("status", "")):
-                    raise ActiveSessionExists(
-                        f"Bu sohbetin etkin oturumu var: {previous_id}"
-                    )
-
-            session_dir.mkdir(parents=True, exist_ok=False)
+        try:
             source_record = None
             input_hash = None
-            try:
-                if source is not None:
-                    if not source.is_file():
-                        raise FileNotFoundError(source)
-                    destination = session_dir / f"source{source.suffix.lower()}"
-                    shutil.copy2(source, destination)
-                    with destination.open("rb") as copied:
-                        os.fsync(copied.fileno())
-                    input_hash = sha256_file(destination)
-                    source_record = {
-                        "path": destination.name,
-                        "sha256": input_hash,
-                        "size_bytes": destination.stat().st_size,
-                    }
-                manifest = {
-                    "schema_version": SCHEMA_VERSION,
-                    "session_id": session_id,
-                    "chat_id": chat_key,
-                    "status": "A_KUYRUKTA",
-                    "revision": 1,
-                    "created_at": now,
-                    "updated_at": now,
-                    "last_user_activity_at": now,
-                    "input_hash": input_hash,
-                    "source_video": source_record,
-                    "artifacts": {},
-                    "approvals": {},
-                    "metadata": dict(metadata or {}),
-                    "resume_state": None,
-                    "last_error": None,
+            if source is not None:
+                if not source.is_file():
+                    raise FileNotFoundError(source)
+                destination = session_dir / f"source{source.suffix.lower()}"
+                shutil.copy2(source, destination)
+                with destination.open("rb") as copied:
+                    os.fsync(copied.fileno())
+                input_hash = sha256_file(destination)
+                source_record = {
+                    "path": destination.name,
+                    "sha256": input_hash,
+                    "size_bytes": destination.stat().st_size,
                 }
+            manifest = {
+                "schema_version": SCHEMA_VERSION,
+                "session_id": session_id,
+                "chat_id": chat_key,
+                "status": "A_KUYRUKTA",
+                "revision": 1,
+                "created_at": now,
+                "updated_at": now,
+                "last_user_activity_at": now,
+                "input_hash": input_hash,
+                "source_video": source_record,
+                "artifacts": {},
+                "approvals": {},
+                "metadata": dict(metadata or {}),
+                "resume_state": None,
+                "last_error": None,
+            }
+
+            # Copying a potentially large source file happens OUTSIDE the shared
+            # index lock, so another chat can still create/inspect its session.
+            with _file_lock(self.index_lock):
+                index = self._read_index()
+                previous_id = index["active_by_chat"].get(chat_key)
+                if previous_id:
+                    try:
+                        previous = self._read_manifest_unlocked(previous_id)
+                    except SessionNotFound:
+                        previous = None
+                    if previous and not _is_terminal(previous.get("status", "")):
+                        raise ActiveSessionExists(
+                            f"Bu sohbetin etkin oturumu var: {previous_id}"
+                        )
                 _atomic_json(session_dir / "manifest.json", manifest)
                 index["schema_version"] = SCHEMA_VERSION
                 index["active_by_chat"][chat_key] = session_id
                 _atomic_json(self.index_path, index)
-                return manifest
-            except Exception:
-                shutil.rmtree(session_dir, ignore_errors=True)
-                raise
+            return manifest
+        except Exception:
+            shutil.rmtree(session_dir, ignore_errors=True)
+            raise
 
     def _write_update(self, session_id: str, expected_revision: int,
                       mutate) -> dict[str, Any]:
