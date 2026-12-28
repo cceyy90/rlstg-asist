@@ -343,6 +343,7 @@ class SessionManifestStore:
             metadata = dict(manifest.get("metadata") or {})
             metadata.update(metadata_patch)
             manifest["metadata"] = metadata
+            manifest["last_user_activity_at"] = time.time()
             # Any material input edit invalidates approvals; callers must record
             # a new approval against the new revision/input hash.
             manifest["approvals"] = {}
@@ -420,6 +421,7 @@ class SessionManifestStore:
                 "input_hash": expected_hash,
                 "approved_at": time.time(),
             }
+            manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
 
     def replace_source(self, session_id: str, expected_revision: int,
