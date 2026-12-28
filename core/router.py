@@ -252,9 +252,13 @@ class SmartRouter:
 
         return sorted(API_KEYS.items(), key=lambda kv: _rank(kv[0]))
 
+    def _durum_kilidi(self):
+        """__init__ çalışmadan oluşturulan SmartRouter nesneleri için de kilit sağlar."""
+        return self.__dict__.setdefault("_state_lock", threading.Lock())
+
     def _ban(self, mail: str, model: str, cooldown: int, scope: str) -> None:
         key = f"*+{model}" if scope == "model" else (f"{mail}+*" if scope == "key" else f"{mail}+{model}")
-        with self._state_lock:
+        with self._durum_kilidi():
             self.blacklist[key] = time.time() + cooldown
 
     def _is_model_banned(self, model: str) -> bool:
@@ -262,7 +266,7 @@ class SmartRouter:
         key = f"*+{model}"
         # Okuma + süresi dolmuş kaydı silme tek işlem olmalı: başka bir kol
         # arada daha yeni bir yasak yazdıysa eski okuma onu silememeli.
-        with self._state_lock:
+        with self._durum_kilidi():
             until = self.blacklist.get(key)
             if until is None:
                 return False
@@ -272,11 +276,11 @@ class SmartRouter:
             return False
 
     def _mark_slow(self, model: str) -> None:
-        with self._state_lock:
+        with self._durum_kilidi():
             self._slow_models[model] = time.time() + SLOW_MODEL_COOLDOWN
 
     def _is_slow(self, model: str) -> bool:
-        with self._state_lock:
+        with self._durum_kilidi():
             until = self._slow_models.get(model)
             if until is None:
                 return False
@@ -287,8 +291,8 @@ class SmartRouter:
 
     def _is_key_banned(self, mail: str, model: str) -> bool:
         """Yalnızca bu key'e özel yasağı kontrol eder (ör. free-tier)."""
-        now = time.time()
-        with self._state_lock:
+        with self._durum_kilidi():
+            now = time.time()
             for key in (f"{mail}+*", f"{mail}+{model}"):
                 until = self.blacklist.get(key)
                 if until is None:
@@ -607,7 +611,7 @@ class SmartRouter:
             if round_transient == 0 and round_dogrulama == 0:
                 break
             if round_transient:
-                with self._state_lock:
+                with self._durum_kilidi():
                     self._last_full_overload_at = time.monotonic()
             if butce_doldu or round_no >= max_rounds:
                 break
@@ -643,7 +647,7 @@ class SmartRouter:
         """Son `pencere_saniye` içinde bir istek TAM TUR (tüm model+key) geçici
         hatayla düştüyse True. Atlanabilir ajanlar bu durumda API'yi hiç yormadan
         güvenli varsayılanla devam eder; bekleme bütçesi zorunlu adımlara kalır."""
-        with self._state_lock:
+        with self._durum_kilidi():
             son = getattr(self, "_last_full_overload_at", None)
         if son is None:
             return False
