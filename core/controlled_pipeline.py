@@ -270,6 +270,17 @@ class ControlledPipeline:
             raise InvalidTransition("TTS/QA aşaması yalnız C_KUYRUKTA/C_CALISIYOR durumunda çalışır.")
 
         try:
+            # If QA and cover were durably recorded before a worker restart, do not
+            # repeat TTS or QA; finish the state transition only.
+            try:
+                existing_cover = self._load_json(session_id, "cover")
+                existing_qa = self._load_json(session_id, "qa_state")
+            except SessionError:
+                existing_cover = existing_qa = None
+            if existing_cover is not None and isinstance(existing_qa, dict) and existing_qa.get("overall") == "PASS":
+                manifest = self.store.transition(session_id, self.store.read(session_id)["revision"], "KAPAK_BEKLIYOR")
+                return {"manifest": manifest, "qa_pass": True, "cover": existing_cover}
+
             metadata = manifest.get("metadata") or {}
             video_state = self._load_json(session_id, "video_state")
             fact_state = self._load_json(session_id, "fact_state")
@@ -285,26 +296,49 @@ class ControlledPipeline:
                 editorial_state, log, metadata.get("content_tone") or "dengeli",
                 kullanici_notu=metadata.get("production_notes") or "",
             )
-            result = agentic_icerik_uretimi(
-                router, video_state, fact_state, editorial_state,
-                float(metadata["sure_saniye"]), metadata.get("content_tone") or "dengeli",
-                metadata.get("legacy_voice") or "Autonoe", log,
-                production_notes=metadata.get("production_notes") or "",
-                approved_checkpoint=checkpoint,
-            )
-            (reels_state, model_reels, duo_plan, duo_script, ses_ok, tts_model,
-             ses_modu, ses_path, metadata_state) = result
-            if not ses_ok or not ses_path or not Path(ses_path).is_file():
-                raise SessionError("Onaylı senaryo için doğrulanmış TTS dosyası üretilemedi.")
 
-            session_audio = self._session_dir(session_id) / "tts.wav"
-            self.store.check_stage_capacity("C", Path(ses_path).stat().st_size, reserve_bytes)
-            shutil.copy2(ses_path, session_audio)
-            manifest = self.store.register_artifact(
-                session_id, self.store.read(session_id)["revision"], "tts_audio", session_audio,
-            )
-            manifest = self._register_json(session_id, "metadata_state", metadata_state)
+            # A crash after TTS is recoverable without spending another TTS call.
+            try:
+                session_audio = self._artifact_path(manifest, "tts_audio")
+                metadata_state = self._load_json(session_id, "metadata_state")
+                reels_state = self._load_json(session_id, "post_tts_reels_state")
+                duo_plan = self._load_json(session_id, "post_tts_duo_plan")
+                duo_script = self._load_json(session_id, "post_tts_duo_script")
+                agentic_context = self._load_json(session_id, "agentic_context")
+                model_reels = agentic_context["model_reels"]
+                tts_model = agentic_context.get("tts_model")
+                ses_modu = agentic_context["ses_modu"]
+                ses_ok = True
+                ses_path = str(session_audio)
+            except (SessionError, KeyError):
+                result = agentic_icerik_uretimi(
+                    router, video_state, fact_state, editorial_state,
+                    float(metadata["sure_saniye"]), metadata.get("content_tone") or "dengeli",
+                    metadata.get("legacy_voice") or "Autonoe", log,
+                    production_notes=metadata.get("production_notes") or "",
+                    approved_checkpoint=checkpoint,
+                )
+                (reels_state, model_reels, duo_plan, duo_script, ses_ok, tts_model,
+                 ses_modu, ses_path, metadata_state) = result
+                if not ses_ok or not ses_path or not Path(ses_path).is_file():
+                    raise SessionError("Onaylı senaryo için doğrulanmış TTS dosyası üretilemedi.")
 
+                session_audio = self._session_dir(session_id) / "tts.wav"
+                self.store.check_stage_capacity("C", Path(ses_path).stat().st_size, reserve_bytes)
+                shutil.copy2(ses_path, session_audio)
+                # Register all resume context before the audio marker. If the
+                # marker exists, every dependency needed to resume QA exists too.
+                manifest = self._register_json(session_id, "metadata_state", metadata_state)
+                manifest = self._register_json(session_id, "post_tts_reels_state", reels_state)
+                manifest = self._register_json(session_id, "post_tts_duo_plan", duo_plan)
+                manifest = self._register_json(session_id, "post_tts_duo_script", duo_script)
+                agentic_context = {
+                    "model_reels": model_reels, "tts_model": tts_model, "ses_modu": ses_modu,
+                }
+                manifest = self._register_json(session_id, "agentic_context", agentic_context)
+                manifest = self.store.register_artifact(
+                    session_id, manifest["revision"], "tts_audio", session_audio,
+                )
             caption_state = pipeline_core._caption_state_normalize(
                 metadata_state, log, preserve_diagnostics=False,
             )
