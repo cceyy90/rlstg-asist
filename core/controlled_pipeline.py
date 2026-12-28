@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -121,6 +122,20 @@ class ControlledPipeline:
         reels_state = self._load_json(manifest["session_id"], "reels_state")
         if cover.get("selected") != pipeline_core._kapak_qa_adayi(reels_state):
             raise SessionError("Render kapak seçimi, onaylanan kapak artifact'iyle aynı değil.")
+        preview = cover.get("visual_preview")
+        if preview is not None:
+            for name, key in (
+                ("cover_preview_jpg", "jpg_sha256"),
+                ("cover_preview_png", "png_sha256"),
+            ):
+                record = (manifest.get("artifacts") or {}).get(name)
+                expected_hash = preview.get(key)
+                if (
+                    not isinstance(record, dict)
+                    or record.get("sha256") != expected_hash
+                    or self.store._verified_named_artifact(manifest, name, expected_hash) != name
+                ):
+                    raise SessionError(f"Onaylanan kapak görseli doğrulanamadı: {name}")
         return cover
 
     def _require_text_approval(self, manifest: dict[str, Any]) -> None:
@@ -521,11 +536,57 @@ class ControlledPipeline:
             manifest = self._register_json(session_id, "reels_state", reels_state)
             manifest = self._register_json(session_id, "qa_state", qa_state)
             selected_cover = pipeline_core._kapak_qa_adayi(reels_state)
+            visual_preview = None
+            if pipeline_core.KAPAK_AKTIF and selected_cover is not None:
+                source = self.store.verify_source(session_id)
+                if source is None:
+                    raise SessionError("Kapak önizlemesi için doğrulanmış kaynak video bulunamadı.")
+                preview_dir = self._session_dir(session_id) / "cover_preview"
+                preview_dir.mkdir(parents=True, exist_ok=True)
+                vertical_filter = (
+                    pipeline_core.dikey_filtresi()
+                    if metadata.get("dikey_kompozisyon") else None
+                )
+                try:
+                    cover_asset = pipeline_core.kapak_hazirla(
+                        router, str(source), float(metadata["sure_saniye"]), reels_state,
+                        video_state, fact_state, editorial_state,
+                        metadata.get("production_notes") or "", log, preview_dir,
+                        kare_filtre=vertical_filter,
+                    )
+                except Exception as exc:
+                    log(f"⚠️ Kapak önizlemesi hazırlanamadı; onay kapaksız devam edecek: {type(exc).__name__}: {str(exc)[:160]}")
+                    cover_asset = None
+                if isinstance(cover_asset, dict):
+                    jpg_path = Path(str(cover_asset.get("kapak_jpg") or ""))
+                    png_path = Path(str(cover_asset.get("katman_png") or ""))
+                    if jpg_path.is_file() and png_path.is_file():
+                        manifest = self.store.register_artifact(
+                            session_id, self.store.read(session_id)["revision"],
+                            "cover_preview_jpg", jpg_path,
+                        )
+                        manifest = self.store.register_artifact(
+                            session_id, manifest["revision"],
+                            "cover_preview_png", png_path,
+                        )
+                        visual_preview = {
+                            "genislik": cover_asset.get("genislik"),
+                            "yukseklik": cover_asset.get("yukseklik"),
+                            "saniye": cover_asset.get("saniye"),
+                            "kare_kaynagi": cover_asset.get("kare_kaynagi"),
+                            "kare_gerekcesi": cover_asset.get("kare_gerekcesi"),
+                            "ust": cover_asset.get("ust"),
+                            "alt": cover_asset.get("alt"),
+                            "baslik_kaynagi": cover_asset.get("baslik_kaynagi"),
+                            "jpg_sha256": manifest["artifacts"]["cover_preview_jpg"]["sha256"],
+                            "png_sha256": manifest["artifacts"]["cover_preview_png"]["sha256"],
+                        }
             cover = {
                 "selected": selected_cover,
                 "alternatives": (reels_state or {}).get("kapak_basliklari") or [],
                 "qa_status": (qa_state.get("cover_asset_status") or {}).get("status"),
                 "reels_state_hash": manifest["artifacts"]["reels_state"]["sha256"],
+                "visual_preview": visual_preview,
             }
             manifest = self._register_json(session_id, "cover", cover)
             manifest = self.store.transition(session_id, manifest["revision"], "KAPAK_BEKLIYOR")
@@ -576,6 +637,7 @@ class ControlledPipeline:
             self._require_artifact_approval(manifest, "cover", "cover")
             story = self._load_json(session_id, "story")
             self._verify_story_context(manifest, story)
+            cover = self._load_json(session_id, "cover")
             reels_state = self._load_json(session_id, "reels_state")
             duo_plan = self._load_json(session_id, "duo_plan")
             duo_script = self._load_json(session_id, "duo_script")
@@ -597,6 +659,24 @@ class ControlledPipeline:
                 "caption_state": caption_state, "threads_state": threads_state,
                 "qa_state_final": qa_state, "ses_dosyasi_son": str(audio_path),
             }
+            prepared_cover_dir = None
+            prepared_cover = {}
+            preview = cover.get("visual_preview")
+            if preview is not None:
+                prepared_cover_dir = Path(tempfile.mkdtemp(prefix="rlstg-approved-cover-"))
+                jpg_source = self._artifact_path(manifest, "cover_preview_jpg")
+                png_source = self._artifact_path(manifest, "cover_preview_png")
+                jpg_target = prepared_cover_dir / "kapak.jpg"
+                png_target = prepared_cover_dir / "katman.png"
+                shutil.copy2(jpg_source, jpg_target)
+                shutil.copy2(png_source, png_target)
+                prepared_cover = {
+                    "kapak_jpg": str(jpg_target), "katman_png": str(png_target),
+                    "genislik": preview.get("genislik"), "yukseklik": preview.get("yukseklik"),
+                    "saniye": preview.get("saniye"), "kare_kaynagi": preview.get("kare_kaynagi"),
+                    "kare_gerekcesi": preview.get("kare_gerekcesi"), "ust": preview.get("ust"),
+                    "alt": preview.get("alt"), "baslik_kaynagi": preview.get("baslik_kaynagi"),
+                }
             payload = pipeline_core._render_video_stage(
                 router=router, temp_input_video=str(source),
                 sure_saniye=float(metadata["sure_saniye"]),
@@ -614,7 +694,10 @@ class ControlledPipeline:
                 dikey_kompozisyon=bool(context.get("dikey_kompozisyon")),
                 kullanici_notu=context.get("production_notes", ""),
                 pipeline_started=diagnostic(time.perf_counter), state=state,
+                prepared_cover=prepared_cover, prepared_cover_dir=str(prepared_cover_dir) if prepared_cover_dir else None,
             )
+            if prepared_cover_dir:
+                shutil.rmtree(prepared_cover_dir, ignore_errors=True)
             final_path = Path(str(payload.get("final_video") or ""))
             if not final_path.is_file():
                 raise SessionError("FFmpeg final video üretmedi; teslim hazır durumu verilmiyor.")
