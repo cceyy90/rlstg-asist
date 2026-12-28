@@ -338,6 +338,8 @@ class SessionManifestStore:
                     raise InvalidTransition("Gönderim sonucu belirsizken kalıcı hata verip medyayı silme.")
                 manifest["last_error"] = str(error or "")[:1000]
             elif new_status in {"IPTAL", "SURESI_DOLDU"}:
+                if current in ACTIVE_WORK_STATES and new_status == "SURESI_DOLDU":
+                    raise InvalidTransition("Çalışan aşama TTL ile silinemez.")
                 if current == "TESLIM_BELIRSIZ" and new_status != "SURESI_DOLDU":
                     raise InvalidTransition("Belirsiz teslimat medya silinerek iptal edilemez.")
             elif current == "HATA_KURTARILABILIR":
@@ -548,6 +550,8 @@ class SessionManifestStore:
                 manifest = self.read(session_id)
                 if _is_terminal(manifest.get("status", "")):
                     continue
+                if manifest.get("status") in ACTIVE_WORK_STATES:
+                    continue  # TTL hiçbir canlı worker'ın dosyalarını silmemeli.
                 if now - float(manifest.get("last_user_activity_at", 0)) < self.ttl_seconds:
                     continue
                 updated = self.transition(
