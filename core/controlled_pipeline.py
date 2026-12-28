@@ -559,7 +559,10 @@ class ControlledPipeline:
                         ),
                     )
                 except Exception as exc:
-                    log(f"⚠️ Kapak önizlemesi hazırlanamadı; onay kapaksız devam edecek: {type(exc).__name__}: {str(exc)[:160]}")
+                    log(
+                        f"⚠️ Kapak önizlemesi hazırlanamadı; onay kapaksız devam edecek: "
+                        f"{type(exc).__name__}: {str(exc)[:160]}"
+                    )
                     cover_asset = None
                 if isinstance(cover_asset, dict):
                     jpg_path = Path(str(cover_asset.get("kapak_jpg") or ""))
