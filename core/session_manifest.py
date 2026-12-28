@@ -97,7 +97,13 @@ def check_disk_space(path: str | Path, required_bytes: int = 0,
     """
     required = max(0, int(required_bytes))
     reserve = max(0, int(reserve_bytes))
-    free = shutil.disk_usage(Path(path)).free
+    disk_path = Path(path)
+    while not disk_path.exists():
+        parent = disk_path.parent
+        if parent == disk_path:
+            raise FileNotFoundError(path)
+        disk_path = parent
+    free = shutil.disk_usage(disk_path).free
     if free < required + reserve:
         raise InsufficientDiskSpace(
             f"Yetersiz disk alanı: {free} bayt boş, "
@@ -340,8 +346,12 @@ class SessionManifestStore:
 
             if current == "METIN_ONAYI_BEKLIYOR" and new_status == "C_KUYRUKTA":
                 approval = manifest.get("approvals", {}).get("text")
-                if not approval or approval.get("input_hash") != manifest.get("input_hash"):
-                    raise InvalidTransition("Güncel metin onayı olmadan C aşaması başlayamaz.")
+                if (
+                    not approval
+                    or approval.get("input_hash") != manifest.get("input_hash")
+                    or approval.get("revision") != manifest.get("revision")
+                ):
+                    raise InvalidTransition("Güncel revision/input_hash metin onayı olmadan C aşaması başlayamaz.")
             manifest["status"] = new_status
             if error is not None:
                 manifest["last_error"] = str(error)[:1000]
@@ -368,11 +378,67 @@ class SessionManifestStore:
             }
         return self._write_update(session_id, expected_revision, mutate)
 
+    def replace_source(self, session_id: str, expected_revision: int,
+                       source_path: str | Path, reserve_bytes: int = 0) -> dict[str, Any]:
+        """Replace the session input and invalidate every derived approval/artifact."""
+        source = Path(source_path).resolve()
+        if not source.is_file() or source.is_symlink():
+            raise SessionError("Kaynak video normal bir dosya olmalı.")
+        check_disk_space(self.root, source.stat().st_size, reserve_bytes)
+        session_dir = self._session_dir(session_id).resolve()
+        destination = session_dir / f"source{source.suffix.lower()}"
+        temporary = session_dir / f".{destination.name}.{uuid.uuid4().hex}.tmp"
+        shutil.copy2(source, temporary)
+        digest = sha256_file(temporary)
+        size = temporary.stat().st_size
+        try:
+            with _file_lock(self._manifest_lock(session_id)):
+                manifest = self._read_manifest_unlocked(session_id)
+                if int(manifest.get("revision", -1)) != int(expected_revision):
+                    raise RevisionConflict(
+                        f"Beklenen revision {expected_revision}, mevcut {manifest.get('revision')}."
+                    )
+                old_source = manifest.get("source_video") or {}
+                os.replace(temporary, destination)
+                manifest["source_video"] = {
+                    "path": destination.name,
+                    "sha256": digest,
+                    "size_bytes": size,
+                }
+                manifest["input_hash"] = digest
+                manifest["artifacts"] = {}
+                manifest["approvals"] = {}
+                manifest["revision"] = int(manifest["revision"]) + 1
+                manifest["updated_at"] = time.time()
+                manifest["last_user_activity_at"] = manifest["updated_at"]
+                _atomic_json(self._manifest_path(session_id), manifest)
+                old_name = old_source.get("path")
+                if old_name and old_name != destination.name:
+                    old_path = (session_dir / old_name).resolve()
+                    try:
+                        old_path.relative_to(session_dir)
+                        old_path.unlink(missing_ok=True)
+                    except (ValueError, OSError):
+                        pass
+                return manifest
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def check_stage_capacity(self, stage: str, required_bytes: int,
+                             reserve_bytes: int, path: str | Path | None = None) -> int:
+        """Explicit disk guard for the later C/E orchestration boundaries."""
+        if stage not in {"C", "E", "C_KUYRUKTA", "E_KUYRUKTA"}:
+            raise ValueError("Disk aşama kontrolü yalnız C/E girişinde kullanılabilir.")
+        return check_disk_space(path or self.root, required_bytes, reserve_bytes)
+
     def register_artifact(self, session_id: str, expected_revision: int,
                           name: str, artifact_path: str | Path,
                           input_hash: str | None = None) -> dict[str, Any]:
         session_dir = self._session_dir(session_id).resolve()
-        path = Path(artifact_path).resolve()
+        raw_path = Path(artifact_path)
+        if raw_path.is_symlink():
+            raise SessionError("Symlink artifact kabul edilmez.")
+        path = raw_path.resolve()
         try:
             relative = path.relative_to(session_dir)
         except ValueError as exc:
