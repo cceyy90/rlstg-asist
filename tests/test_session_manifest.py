@@ -706,7 +706,7 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
              patch("core.controlled_pipeline.pipeline_core._solo_duo_qa_korumasini_uygula", return_value=qa_state), \
              patch("core.controlled_pipeline.pipeline_core._qa_sonucunu_coz", return_value=("PASS", [], {})), \
              patch("core.controlled_pipeline.pipeline_core._kapak_qa_durumunu_uygula", return_value=(reels_state, qa_state)), \
-             patch("core.controlled_pipeline.pipeline_core._kapak_qa_adayi", return_value={"ust": "TEST KAPAK", "alt": "Alt başlık"}):
+             patch("core.controlled_pipeline.pipeline_core._kapak_qa_adayi", return_value={"ust": "TEST KAPAK", "alt": "Alt başlık", "vurgu": ""}):
             cover_result = flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
         assert len(agentic.call_args_list) == tts_calls_before_resume
         assert cover_result["manifest"]["status"] == "KAPAK_BEKLIYOR"
