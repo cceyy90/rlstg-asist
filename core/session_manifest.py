@@ -374,6 +374,8 @@ class SessionManifestStore:
             if current in TERMINAL_STATES:
                 raise InvalidTransition(f"Terminal durumdan geçiş yapılamaz: {current}")
             if new_status == "HATA_KURTARILABILIR":
+                if current == "HATA_KURTARILABILIR":
+                    raise InvalidTransition("Oturum zaten kurtarılabilir hata durumunda.")
                 if current in {"GONDERILIYOR", "TESLIM_BELIRSIZ"}:
                     raise InvalidTransition("Belirsiz Telegram teslimatı otomatik yeniden denenemez.")
                 if current not in STATES - TERMINAL_STATES:
