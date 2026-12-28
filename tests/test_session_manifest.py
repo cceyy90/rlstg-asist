@@ -652,6 +652,20 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
     }
     wav = tmp_path / "tts.wav"
 
+    def fake_cover(_router, _video_path, _duration, _reels, _video, _fact, _editorial,
+                    _notes, _log, folder, kare_filtre=None):
+        folder = Path(folder)
+        jpg = folder / "kapak.jpg"
+        png = folder / "katman.png"
+        jpg.write_bytes(b"approved-cover-jpg")
+        png.write_bytes(b"approved-cover-layer")
+        return {
+            "kapak_jpg": str(jpg), "katman_png": str(png),
+            "genislik": 1080, "yukseklik": 1920, "saniye": 1.0,
+            "kare_kaynagi": "test", "kare_gerekcesi": "test gerekçesi",
+            "ust": "TEST KAPAK", "alt": "Alt başlık", "baslik_kaynagi": "hook",
+        }
+
     def fake_agentic(*_args, **kwargs):
         if kwargs.get("defer_tts"):
             return (
@@ -706,11 +720,15 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
              patch("core.controlled_pipeline.pipeline_core._solo_duo_qa_korumasini_uygula", return_value=qa_state), \
              patch("core.controlled_pipeline.pipeline_core._qa_sonucunu_coz", return_value=("PASS", [], {})), \
              patch("core.controlled_pipeline.pipeline_core._kapak_qa_durumunu_uygula", return_value=(reels_state, qa_state)), \
-             patch("core.controlled_pipeline.pipeline_core._kapak_qa_adayi", return_value={"ust": "TEST KAPAK", "alt": "Alt başlık", "vurgu": ""}):
+             patch("core.controlled_pipeline.pipeline_core._kapak_qa_adayi", return_value={"ust": "TEST KAPAK", "alt": "Alt başlık", "vurgu": ""}), \
+             patch("core.controlled_pipeline.pipeline_core.KAPAK_AKTIF", True), \
+             patch("core.controlled_pipeline.pipeline_core.kapak_hazirla", side_effect=fake_cover):
             cover_result = flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
         assert len(agentic.call_args_list) == tts_calls_before_resume
         assert cover_result["manifest"]["status"] == "KAPAK_BEKLIYOR"
         assert cover_result["cover"]["reels_state_hash"] == cover_result["manifest"]["artifacts"]["reels_state"]["sha256"]
+        assert cover_result["cover"]["visual_preview"]["jpg_sha256"] == cover_result["manifest"]["artifacts"]["cover_preview_jpg"]["sha256"]
+        assert cover_result["cover"]["visual_preview"]["png_sha256"] == cover_result["manifest"]["artifacts"]["cover_preview_png"]["sha256"]
         resumed_checkpoint = agentic.call_args_list[1].kwargs["approved_checkpoint"]
         assert resumed_checkpoint["script_state"] == checkpoint["script_state"]
         assert resumed_checkpoint["_story_context_hashes"] == story_result["story"]["context_hashes"]
@@ -723,7 +741,10 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
 
     rendered = tmp_path / "rendered.mp4"
 
-    def fake_render(**_kwargs):
+    def fake_render(**kwargs):
+        prepared = kwargs["prepared_cover"]
+        assert Path(prepared["kapak_jpg"]).read_bytes() == b"approved-cover-jpg"
+        assert Path(prepared["katman_png"]).read_bytes() == b"approved-cover-layer"
         rendered.write_bytes(b"final-video")
         return {"final_video": str(rendered)}
 
