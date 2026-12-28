@@ -211,3 +211,50 @@ def test_state_machine_rejects_skipped_stage(tmp_path):
     session = store.create_session(42)
     with pytest.raises(InvalidTransition):
         store.transition(session["session_id"], session["revision"], "B_KUYRUKTA")
+
+
+
+def test_restart_reads_same_active_session_and_revision(tmp_path):
+    root = tmp_path / "sessions"
+    first_process = SessionManifestStore(root)
+    created = first_process.create_session(777)
+    updated = first_process.touch_user_activity(created["session_id"], created["revision"])
+
+    restarted_process = SessionManifestStore(root)
+    recovered = restarted_process.active_session(777)
+    assert recovered["session_id"] == created["session_id"]
+    assert recovered["revision"] == updated["revision"]
+
+
+def test_source_verification_rejects_tampered_input(tmp_path):
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source-content")
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(88, source_path=source)
+
+    assert store.verify_source(session["session_id"]).read_bytes() == b"source-content"
+    copied = store.verify_source(session["session_id"])
+    copied.write_bytes(b"changed-content")
+    assert store.verify_source(session["session_id"]) is None
+
+
+def test_uncertain_delivery_cannot_be_automatically_retried_or_cancelled(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(90)
+    for status in (
+        "A_CALISIYOR", "HIKAYE_BEKLIYOR", "B_KUYRUKTA", "B_CALISIYOR",
+        "SENARYO_BEKLIYOR", "METIN_ONAYI_BEKLIYOR",
+    ):
+        session = store.transition(session["session_id"], session["revision"], status)
+    session = store.approve_text(session["session_id"], session["revision"])
+    for status in (
+        "C_KUYRUKTA", "C_CALISIYOR", "KAPAK_BEKLIYOR", "E_KUYRUKTA",
+        "E_CALISIYOR", "TESLIM_HAZIR", "GONDERILIYOR",
+    ):
+        session = store.transition(session["session_id"], session["revision"], status)
+    session = store.transition(session["session_id"], session["revision"], "TESLIM_BELIRSIZ")
+
+    with pytest.raises(InvalidTransition):
+        store.transition(session["session_id"], session["revision"], "HATA_KURTARILABILIR")
+    with pytest.raises(InvalidTransition):
+        store.transition(session["session_id"], session["revision"], "IPTAL")
