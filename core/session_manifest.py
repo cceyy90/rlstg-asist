@@ -447,6 +447,8 @@ class SessionManifestStore:
                     raise RevisionConflict(
                         f"Beklenen revision {expected_revision}, mevcut {manifest.get('revision')}."
                     )
+                if manifest.get("status") != "A_KUYRUKTA":
+                    raise InvalidTransition("Kaynak video yalnız ilk kuyruk aşamasında değiştirilebilir.")
                 old_source = manifest.get("source_video") or {}
                 os.replace(temporary, destination)
                 directory_fd = os.open(session_dir, os.O_RDONLY)
