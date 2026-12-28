@@ -187,6 +187,25 @@ class SessionManifestStore:
             raise SessionError("Oturum indeks dosyası bozuk.")
         return data
 
+    def _find_active_session_unlocked(self, chat_id: str) -> dict[str, Any] | None:
+        """Repair a missing/stale index entry by scanning durable manifests."""
+        if not self.root.exists():
+            return None
+        candidates = []
+        for directory in self.root.iterdir():
+            if not directory.is_dir() or directory.name.startswith("."):
+                continue
+            try:
+                session_id = _safe_session_id(directory.name)
+                manifest = self._read_manifest_unlocked(session_id)
+            except (SessionError, ValueError, OSError):
+                continue
+            if manifest.get("chat_id") == chat_id and not _is_terminal(manifest.get("status", "")):
+                candidates.append(manifest)
+        if not candidates:
+            return None
+        return max(candidates, key=lambda item: float(item.get("updated_at", 0)))
+
     def _read_manifest_unlocked(self, session_id: str) -> dict[str, Any]:
         path = self._manifest_path(session_id)
         try:
@@ -204,16 +223,22 @@ class SessionManifestStore:
     def active_session(self, chat_id: str | int) -> dict[str, Any] | None:
         key = str(chat_id)
         with _file_lock(self.index_lock):
-            session_id = self._read_index()["active_by_chat"].get(key)
-        if not session_id:
-            return None
-        try:
-            manifest = self.read(session_id)
-        except SessionNotFound:
-            return None
-        if _is_terminal(manifest.get("status", "")):
-            return None
-        return manifest
+            index = self._read_index()
+            session_id = index["active_by_chat"].get(key)
+            manifest = None
+            if session_id:
+                try:
+                    manifest = self._read_manifest_unlocked(session_id)
+                except SessionNotFound:
+                    manifest = None
+            if manifest is None or _is_terminal(manifest.get("status", "")):
+                manifest = self._find_active_session_unlocked(key)
+                if manifest is not None:
+                    index["active_by_chat"][key] = manifest["session_id"]
+                    _atomic_json(self.index_path, index)
+            if manifest is None or _is_terminal(manifest.get("status", "")):
+                return None
+            return manifest
 
     def create_session(self, chat_id: str | int, source_path: str | Path | None = None,
                        metadata: dict[str, Any] | None = None,
@@ -269,15 +294,20 @@ class SessionManifestStore:
             with _file_lock(self.index_lock):
                 index = self._read_index()
                 previous_id = index["active_by_chat"].get(chat_key)
+                previous = None
                 if previous_id:
                     try:
                         previous = self._read_manifest_unlocked(previous_id)
                     except SessionNotFound:
                         previous = None
-                    if previous and not _is_terminal(previous.get("status", "")):
-                        raise ActiveSessionExists(
-                            f"Bu sohbetin etkin oturumu var: {previous_id}"
-                        )
+                if previous is None or _is_terminal(previous.get("status", "")):
+                    previous = self._find_active_session_unlocked(chat_key)
+                if previous and not _is_terminal(previous.get("status", "")):
+                    index["active_by_chat"][chat_key] = previous["session_id"]
+                    _atomic_json(self.index_path, index)
+                    raise ActiveSessionExists(
+                        f"Bu sohbetin etkin oturumu var: {previous['session_id']}"
+                    )
                 _atomic_json(session_dir / "manifest.json", manifest)
                 index["schema_version"] = SCHEMA_VERSION
                 index["active_by_chat"][chat_key] = session_id
