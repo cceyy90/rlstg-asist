@@ -203,7 +203,7 @@ class ControlledPipeline:
             session_id, expected_revision, manifest.get("resume_state"),
         )
 
-    def run_story(self, session_id: str, router, *, video_bytes: bytes | None = None, log=None) -> dict[str, Any]:
+    def run_story(self, session_id: str, router, *, video_bytes: bytes | None = None, gemini_dosya_yolu: str | Path | None = None, log=None) -> dict[str, Any]:
         log = self._log(log)
         manifest = self.store.read(session_id)
         self._require_controlled(manifest)
@@ -234,7 +234,7 @@ class ControlledPipeline:
             video_state, forensic_model = pipeline_core._forensic_analiz_calistir(
                 router, video_bytes,
                 metadata.get("mime_type") or "video/mp4", notes, duration, log,
-                dosya_yolu=str(source),
+                dosya_yolu=str(gemini_dosya_yolu or source),
             )
             fact_state, research_model = pipeline_core._research_calistir(
                 router, video_state, log, kullanici_notu=notes,
