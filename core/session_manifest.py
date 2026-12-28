@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -154,6 +155,20 @@ def _safe_session_id(value: str) -> str:
 
 def _is_terminal(status: str) -> bool:
     return status in TERMINAL_STATES
+
+
+def _safe_error_text(value: str | None) -> str:
+    """Keep a compact diagnostic without persisting common credential formats."""
+    text = str(value or "")
+    text = re.sub(r"\\d{8,}:[A-Za-z0-9_-]{20,}", "bot***", text)
+    text = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "AIza***", text)
+    text = re.sub(r"(?i)(authorization\\s*[:=]\\s*bearer\\s+)[^\\s,;]+", r"\\1***", text)
+    text = re.sub(
+        r"(?i)(api[_-]?key|token|secret|password)\\b\\s*[:=]\\s*[^\\s,;]+",
+        r"\\1=***",
+        text,
+    )
+    return text[:500]
 
 
 class SessionManifestStore:
@@ -367,7 +382,7 @@ class SessionManifestStore:
             elif new_status == "HATA_KALICI":
                 if current in {"GONDERILIYOR", "TESLIM_BELIRSIZ"}:
                     raise InvalidTransition("Gönderim sonucu belirsizken kalıcı hata verip medyayı silme.")
-                manifest["last_error"] = str(error or "")[:1000]
+                manifest["last_error"] = _safe_error_text(error)
             elif new_status in {"IPTAL", "SURESI_DOLDU"}:
                 if current in ACTIVE_WORK_STATES and new_status == "SURESI_DOLDU":
                     raise InvalidTransition("Çalışan aşama TTL ile silinemez.")
@@ -399,7 +414,7 @@ class SessionManifestStore:
                     raise InvalidTransition("Güncel revision/input_hash metin onayı olmadan C aşaması başlayamaz.")
             manifest["status"] = new_status
             if error is not None:
-                manifest["last_error"] = str(error)[:1000]
+                manifest["last_error"] = _safe_error_text(error)
 
         updated = self._write_update(session_id, expected_revision, mutate)
         if _is_terminal(updated["status"]):
@@ -413,6 +428,8 @@ class SessionManifestStore:
             if manifest["status"] != "METIN_ONAYI_BEKLIYOR":
                 raise InvalidTransition("Metin yalnız onay bekleme durumunda onaylanabilir.")
             expected_hash = manifest.get("input_hash")
+            if not expected_hash:
+                raise InvalidTransition("Metin onayı için doğrulanmış input_hash zorunlu.")
             if input_hash is not None and input_hash != expected_hash:
                 raise RevisionConflict("Onaylanan metnin input_hash değeri değişmiş.")
             manifest.setdefault("approvals", {})["text"] = {
@@ -512,6 +529,11 @@ class SessionManifestStore:
             raise SessionError("Artifact normal bir dosya olmalı.")
         with path.open("rb") as artifact_stream:
             os.fsync(artifact_stream.fileno())
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
         digest = sha256_file(path)
         size = path.stat().st_size
 
