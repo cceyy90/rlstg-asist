@@ -160,11 +160,11 @@ def _is_terminal(status: str) -> bool:
 def _safe_error_text(value: str | None) -> str:
     """Keep a compact diagnostic without persisting common credential formats."""
     text = str(value or "")
-    text = re.sub(r"\\d{8,}:[A-Za-z0-9_-]{20,}", "bot***", text)
+    text = re.sub(r"\d{8,}:[A-Za-z0-9_-]{20,}", "bot***", text)
     text = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "AIza***", text)
-    text = re.sub(r"(?i)(authorization\\s*[:=]\\s*bearer\\s+)[^\\s,;]+", r"\\1***", text)
+    text = re.sub(r"(?i)(authorization\s*[:=]\\s*bearer\s+)[^\s,;]+", r"\1***", text)
     text = re.sub(
-        r"(?i)(api[_-]?key|token|secret|password)\\b\\s*[:=]\\s*[^\\s,;]+",
+        r"(?i)(api[_-]?key|token|secret|password)\b\s*[:=]\\s*[^\\s,;]+",
         r"\\1=***",
         text,
     )
