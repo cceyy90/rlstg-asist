@@ -496,3 +496,86 @@ def test_parent_heartbeat_retries_one_transient_renew_failure(monkeypatch, tmp_p
     )
     assert result == 0
     assert len(renewals) >= 2
+
+
+def test_nonzero_worker_exit_after_report_delivery_is_failed_and_payload_is_kept(monkeypatch, tmp_path):
+    task_id = "tg_auto_42_35"
+    ledger = DeliveryLedger(tmp_path, task_id)
+    ledger.initialize_assets({"final_report": "pending", "video": "not_available"})
+    ledger.begin("final_report", 0, 1, lease_valid=lambda: True)
+    ledger.finish("final_report", 0, "delivered", message_id=704)
+
+    class Scheduler:
+        def __init__(self):
+            self.completed = []
+            self.released = []
+        def complete(self, *args):
+            self.completed.append(args)
+        def release(self, *args, **kwargs):
+            self.released.append((args, kwargs))
+
+    class Payloads:
+        deleted = False
+        def get(self, _task_id):
+            return {"chat_id": 42, "update_id": "35", "type": "text",
+                    "text": "input", "tone": "dengeli"}
+        def delete(self, _task_id):
+            self.deleted = True
+
+    scheduler, payloads, sent = Scheduler(), Payloads(), []
+    def failed_production(*_args, **_kwargs):
+        ledger.set_production_status("failed", error_type="RuntimeError", error="pipeline crashed")
+        return 1
+
+    monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", tmp_path)
+    monkeypatch.setattr(vds_bot, "job_calistir", failed_production)
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: sent.append(_a))
+    monkeypatch.setattr(vds_bot, "delete_message", lambda *_a, **_k: None)
+    vds_bot._scheduled_task_run(
+        {"task_id": task_id, "chat_id": "42", "lease_token": "lease"},
+        scheduler, payloads, "worker",
+    )
+    assert not scheduler.completed
+    assert scheduler.released
+    assert not payloads.deleted
+    assert not sent, "the already-delivered report is the only user-facing failure notice"
+
+
+def test_exhausted_lease_task_is_notified_once(monkeypatch, tmp_path):
+    task_id = "tg_auto_42_36"
+    payload = {"chat_id": 42, "update_id": "36", "type": "text",
+               "text": "input", "tone": "dengeli"}
+    class Scheduler:
+        def get(self, _task_id):
+            return {"state": "failed", "last_error": "worker_lease_expired"}
+    class Payloads:
+        def list(self):
+            return [(task_id, payload)]
+
+    sent = []
+    monkeypatch.setattr(vds_bot, "_scheduler_components",
+                        lambda: (Scheduler(), Payloads(), "worker"))
+    monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", tmp_path)
+    monkeypatch.setattr(vds_bot, "send",
+                        lambda *_a, **_k: sent.append(True) or {"message_id": 900})
+    vds_bot._notify_exhausted_tasks()
+    vds_bot._notify_exhausted_tasks()
+    assert len(sent) == 1
+    assert DeliveryLedger(tmp_path, task_id).summary()["assets"]["scheduler_failure_notice"]["status"] == "delivered"
+
+
+def test_durable_parent_failure_keeps_specific_reason_in_ledger(monkeypatch, tmp_path):
+    monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", tmp_path)
+    monkeypatch.setattr(vds_bot.tempfile, "mkdtemp",
+                        lambda **_k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    monkeypatch.setattr(vds_bot, "delete_message", lambda *_a, **_k: None)
+    result = vds_bot.job_calistir(
+        {"chat_id": 42, "update_id": "37", "type": "text", "text": "input",
+         "tone": "dengeli", "progress_message_id": 10},
+        lease_context={"scheduler": object(), "task_id": "tg_auto_42_37",
+                       "worker_id": "worker", "lease_token": "lease"},
+    )
+    assert result is None
+    status = DeliveryLedger(tmp_path, "tg_auto_42_37").summary()["production_status"]
+    assert status["status"] == "failed"
+    assert "No space left on device" in status["error"]
