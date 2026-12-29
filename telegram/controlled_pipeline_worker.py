@@ -207,7 +207,7 @@ def _send_cover(chat_id, result, session_id, store=None):
     preview = cover.get("visual_preview") or {}
     image_record = result.get("manifest", {}).get("artifacts", {}).get("cover_preview_jpg") or {}
     if store is None:
-        from core.session_manifest import SessionManifestStore, sha256_file
+        from core.session_manifest import SessionManifestStore
         store = SessionManifestStore()
     image_path = store._session_dir(session_id) / str(image_record.get("path") or "")
     context = _delivery_context()
@@ -235,7 +235,7 @@ def _main():
     from core.controlled_pipeline import ControlledPipeline
     from core.media import video_suresini_al
     from core.router import SmartRouter
-    from core.session_manifest import SessionManifestStore
+    from core.session_manifest import SessionManifestStore, sha256_file
     from telegram.telegram_pipeline_worker import _delivery_context
     from telegram.delivery_ledger import start_lease_watchdog
 
