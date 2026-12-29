@@ -439,6 +439,7 @@ class DeliveryLedger:
             "overall": self._overall(state["assets"]),
             "assets": state["assets"],
             "report_update_status": state.get("report_update_status", {"status": "not_attempted"}),
+            "production_status": state.get("production_status", {"status": "not_started"}),
         }
 
 
