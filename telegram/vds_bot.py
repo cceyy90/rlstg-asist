@@ -1336,7 +1336,8 @@ def mesaj_isle(update):
     if not chat_allowed(chat_id):
         send(chat_id, "⛔ Bu bot yalnızca yetkili sohbetlerde çalışır.")
         return
-    command = str(message.get("text") or "").strip().split(maxsplit=1)[0].split("@", 1)[0].lower()
+    command_text = str(message.get("text") or "").strip()
+    command = command_text.split(maxsplit=1)[0].split("@", 1)[0].lower() if command_text else ""
     if command == "/kontrollu_iptal":
         _controlled_cancel(chat_id)
         return
