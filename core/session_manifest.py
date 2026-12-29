@@ -556,6 +556,36 @@ class SessionManifestStore:
             self.cleanup_media(session_id)
         return updated
 
+    def resolve_ambiguous_delivery(
+        self, session_id: str, expected_revision: int, *, delivered: bool,
+    ) -> dict[str, Any]:
+        """Close an ambiguous Telegram delivery only after explicit operator confirmation."""
+        if type(delivered) is not bool:
+            raise ValueError("Teslimat sonucu açıkça True veya False olmalı.")
+
+        outcome = "delivered" if delivered else "not_delivered"
+        final_status = "TESLIM_EDILDI" if delivered else "HATA_KALICI"
+
+        def mutate(manifest):
+            if manifest.get("status") != "TESLIM_BELIRSIZ":
+                raise InvalidTransition("Yalnız belirsiz teslimat operatör onayıyla kapatılabilir.")
+            metadata = manifest.setdefault("metadata", {})
+            metadata["delivery_operator_resolution"] = {
+                "outcome": outcome,
+                "resolved_at": time.time(),
+            }
+            manifest["status"] = final_status
+            manifest["resume_state"] = None
+            manifest["last_error"] = (
+                None if delivered
+                else "Operatör Telegram teslimatının gerçekleşmediğini doğruladı."
+            )
+
+        updated = self._write_update(session_id, expected_revision, mutate)
+        self._release_active_chat(updated["chat_id"], session_id)
+        self.cleanup_media(session_id)
+        return updated
+
     def _verified_text_artifact(self, manifest: dict[str, Any],
                                 text_hash: str) -> str | None:
         if not re.fullmatch(r"[0-9a-f]{64}", str(text_hash or "")):
