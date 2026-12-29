@@ -244,6 +244,7 @@ def test_parent_heartbeat_renews_lease_during_child_execution(monkeypatch, tmp_p
 
     monkeypatch.setattr(vds_bot.tempfile, "mkdtemp", fake_mkdtemp)
     monkeypatch.setattr(vds_bot, "SCHEDULER_HEARTBEAT_SECONDS", 0.01)
+    monkeypatch.setattr(vds_bot, "SCHEDULER_HEARTBEAT_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(vds_bot, "_worker_calistir", fake_worker)
     monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
     monkeypatch.setattr(vds_bot, "delete_message", lambda *_a, **_k: None)
