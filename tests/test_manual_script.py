@@ -222,3 +222,12 @@ def test_solo_manual_script_accepts_only_its_explicit_matching_preview_speaker()
     assert result["script_state"]["segments"][0]["speaker"] == "female"
     assert result["script_state"]["segments"][0]["tts_tag"] == "meraklı"
     assert result["script_state"]["segments"][0]["style"] == "continue with a softer emphasis"
+
+
+def test_explicit_solo_female_mode_overrides_legacy_charon_voice():
+    result = parse_manual_script(
+        "KADIN: Bu metin kadın sesiyle okunmalı.",
+        "SOLO_FEMALE",
+        legacy_voice="Charon",
+    )
+    assert result["script_state"]["segments"][0]["speaker"] == "female"
