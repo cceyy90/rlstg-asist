@@ -1958,11 +1958,14 @@ def process(path):
     result["telegram_delivery_status"] = dict(delivery_status)
     report_message_ids = []
     try:
-        report_message_ids = _timed_action(log, "Telegram final rapor mesajı", lambda: _send_final_report(
+        sent_report_ids = _timed_action(log, "Telegram final rapor mesajı", lambda: _send_final_report(
             loading_id,
             _final_report(step_status, warnings, errors, result, tone_key,
                           kullanici_notu=user_video_note, timing=_worker_timing(log)),
+            on_page_sent=lambda message_id: report_message_ids.append(message_id) if message_id not in report_message_ids else None,
         ))
+        if sent_report_ids:
+            report_message_ids = list(dict.fromkeys([*report_message_ids, *sent_report_ids]))
         delivery_status["final_report"] = "delivered"
     except Exception as exc:
         delivery_status["final_report"] = "failed"
