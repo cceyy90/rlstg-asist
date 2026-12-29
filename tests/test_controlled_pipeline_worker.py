@@ -63,7 +63,16 @@ def test_stage_e_delivery_retry_reuses_existing_final_video_without_rendering(tm
     final_video = tmp_path / "final.mp4"
     final_video.write_bytes(b"valid-render")
 
+    transitions = []
+
+    class Store:
+        def transition(self, _session_id, _revision, status):
+            transitions.append(status)
+            return {"status": status}
+
     class Flow:
+        store = Store()
+
         def _artifact_path(self, _manifest, name):
             assert name == "final_video"
             return final_video
@@ -93,6 +102,7 @@ def test_stage_e_delivery_retry_reuses_existing_final_video_without_rendering(tm
     )
     assert reused == (final_video, {"caption_state": {"reels_aciklamasi": "approved"}})
     assert any("render tekrarlanmıyor" in line for line in logs)
+    assert transitions == ["TESLIM_HAZIR"]
 
 
 def test_stage_e_first_attempt_does_not_reuse_previous_render(tmp_path):
