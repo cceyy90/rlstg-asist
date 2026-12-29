@@ -84,9 +84,8 @@ def test_send_cover_initializes_default_store_before_reading_manifest(monkeypatc
         _delivery_context=lambda: None,
         _delivery_initialize_assets=lambda *_a, **_k: None,
         _tracked_telegram_request=lambda *_a, **_k: None,
-        _tracked_send=lambda *args, **kwargs: calls.append((args, kwargs)),
     ))
-    monkeypatch.setattr(worker, "_api", lambda *args, **kwargs: None)
+    monkeypatch.setattr(worker, "_api", lambda method, **kwargs: calls.append((method, kwargs)))
 
     worker._send_cover(
         42,
@@ -95,7 +94,8 @@ def test_send_cover_initializes_default_store_before_reading_manifest(monkeypatc
         store=None,
     )
 
-    assert calls
+    assert [method for method, _ in calls] == ["sendMessage"]
+    assert f"ctl:cover_ok:{session_id}:{'f' * 16}" in calls[0][1]["data"]["reply_markup"]
 
 def test_stage_e_delivery_retry_reuses_existing_final_video_without_rendering(tmp_path):
     final_video = tmp_path / "final.mp4"
