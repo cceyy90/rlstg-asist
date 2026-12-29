@@ -385,6 +385,46 @@ def test_production_outcome_is_separate_from_telegram_delivery(tmp_path):
     assert summary["production_status"]["error"] == "render failed"
 
 
+@pytest.mark.parametrize(
+    ("report_update_status", "expected_messages"),
+    [("not_attempted", 1), ("delivered", 0)],
+)
+def test_reported_task_with_pending_video_gets_one_missing_media_notice(
+    monkeypatch, tmp_path, report_update_status, expected_messages,
+):
+    task_id = "tg_auto_42_30b"
+    ledger = DeliveryLedger(tmp_path, task_id)
+    ledger.initialize_assets({"final_report": "pending", "video": "pending"})
+    ledger.begin("final_report", 0, 1, lease_valid=lambda: True)
+    ledger.finish("final_report", 0, "delivered", message_id=700)
+    ledger.set_production_status("running")
+    if report_update_status != "not_attempted":
+        ledger.set_report_update_status(report_update_status)
+
+    sent = []
+
+    class Scheduler:
+        def release(self, *_args, **_kwargs):
+            return None
+
+    class Payloads:
+        def get(self, _task_id):
+            return {"chat_id": 42, "update_id": "30b", "type": "video", "tone": "dengeli"}
+
+    monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", tmp_path)
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, message, **_kwargs: sent.append(message))
+    monkeypatch.setattr(vds_bot, "delete_message", lambda *_a, **_k: None)
+
+    vds_bot._scheduled_task_run(
+        {"task_id": task_id, "chat_id": "42", "lease_token": "lease"},
+        Scheduler(), Payloads(), "worker",
+    )
+
+    assert len(sent) == expected_messages
+    if expected_messages:
+        assert sent[0] == "⚠️ Rapordaki bekleyen parçalar tamamlanamadı; sohbeti kontrol et."
+
+
 def test_report_retry_is_allowed_only_after_definitive_rejection(monkeypatch, tmp_path):
     ledger = DeliveryLedger(tmp_path, "tg_auto_42_31")
     ledger.initialize_assets({"final_report": "pending"})
