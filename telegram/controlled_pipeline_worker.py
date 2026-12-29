@@ -63,6 +63,18 @@ def _stage_output_already_delivered(context, key):
     return False
 
 
+def _verify_existing_source(existing, source):
+    from core.session_manifest import sha256_file
+
+    expected_hash = str(existing.get("input_hash") or "")
+    if not expected_hash or sha256_file(source) != expected_hash:
+        raise RuntimeError(
+            "Bu sohbette başka bir MANUEL videonun oturumu açık. "
+            "Yeni video mevcut oturuma eklenmedi; önce açık oturumu tamamla, "
+            "ardından yeni videoyu tekrar gönder."
+        )
+
+
 def _approval_token(manifest, artifact_name):
     record = (manifest.get("artifacts") or {}).get(artifact_name) or {}
     digest = str(record.get("sha256") or "")
@@ -258,14 +270,7 @@ def _main():
         if existing and (existing.get("metadata") or {}).get("controlled_pipeline") is True:
             session_id = existing["session_id"]
             status = existing.get("status")
-            existing_input_hash = str(existing.get("input_hash") or "")
-            incoming_input_hash = sha256_file(source)
-            if not existing_input_hash or incoming_input_hash != existing_input_hash:
-                raise RuntimeError(
-                    "Bu sohbette başka bir MANUEL videonun oturumu açık. "
-                    "Yeni video mevcut oturuma eklenmedi; önce açık oturumu tamamla, "
-                    "ardından yeni videoyu tekrar gönder."
-                )
+            _verify_existing_source(existing, source)
             if status == "HATA_KURTARILABILIR":
                 if existing.get("resume_state") not in {"A_KUYRUKTA", "A_CALISIYOR"}:
                     raise RuntimeError("Bu sohbette başka aşamada bekleyen MANUEL oturum var; önce onu tamamla.")
