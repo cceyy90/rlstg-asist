@@ -445,7 +445,9 @@ class ControlledPipeline:
         )
         if not isinstance(editorial_state, dict) or not editorial_state:
             raise SessionError("Editorial Brain yeni bir hikâye üretemedi.")
+        previous_editorial_path = self._artifact_path(manifest, "editorial_state")
         manifest = self._register_json(session_id, "editorial_state", editorial_state)
+        new_editorial_hash = manifest["artifacts"]["editorial_state"]["sha256"]
         axis = pipeline_core.bilgi_yogunlugunu_olc(video_state, fact_state)
         context_hashes = {
             name: manifest["artifacts"][name]["sha256"]
@@ -456,7 +458,18 @@ class ControlledPipeline:
             "content_tone": metadata.get("content_tone") or "dengeli",
             "context_hashes": context_hashes,
         }
-        manifest = self._register_json(session_id, "story", story)
+        try:
+            manifest = self._register_json(session_id, "story", story)
+        except Exception:
+            # If the story envelope cannot be committed, restore the previous
+            # editorial artifact so the old story's context hashes remain valid.
+            current = self.store.read(session_id)
+            current_editorial = (current.get("artifacts") or {}).get("editorial_state") or {}
+            if current_editorial.get("sha256") == new_editorial_hash and previous_editorial_path.is_file():
+                self.store.register_artifact(
+                    session_id, current["revision"], "editorial_state", previous_editorial_path,
+                )
+            raise
         return {"manifest": manifest, "story": story, "model": model}
 
     def set_manual_story(self, session_id: str, topic: str) -> dict[str, Any]:
@@ -473,6 +486,14 @@ class ControlledPipeline:
         editorial["core_story"] = topic
         editorial["discussion_territory"] = topic
         editorial["selection_rationale"] = "Kullanıcının manuel hikâye tercihi."
+        # These claims belong to the previous AI-selected story, not the new
+        # user-authored angle. Research/fact artifacts remain untouched.
+        for stale_key in (
+            "story_options", "selected_story_index", "selected_story_category",
+            "why_it_matters", "primary_facts", "audience_trigger",
+            "things_to_avoid", "potential_hook_territories",
+        ):
+            editorial.pop(stale_key, None)
         metadata = manifest.get("metadata") or {}
         manifest = self.store.update_stage_feedback(
             session_id, manifest["revision"], "story", "MANUEL KONU: " + topic,
@@ -481,7 +502,9 @@ class ControlledPipeline:
             session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
             approvals=["text", "cover"],
         )
+        previous_editorial_path = self._artifact_path(manifest, "editorial_state")
         manifest = self._register_json(session_id, "editorial_state", editorial)
+        new_editorial_hash = manifest["artifacts"]["editorial_state"]["sha256"]
         axis = pipeline_core.bilgi_yogunlugunu_olc(
             self._load_json(session_id, "video_state"), self._load_json(session_id, "fact_state"),
         )
@@ -493,7 +516,16 @@ class ControlledPipeline:
                 for name in ("video_state", "fact_state", "editorial_state")
             },
         }
-        manifest = self._register_json(session_id, "story", story)
+        try:
+            manifest = self._register_json(session_id, "story", story)
+        except Exception:
+            current = self.store.read(session_id)
+            current_editorial = (current.get("artifacts") or {}).get("editorial_state") or {}
+            if current_editorial.get("sha256") == new_editorial_hash and previous_editorial_path.is_file():
+                self.store.register_artifact(
+                    session_id, current["revision"], "editorial_state", previous_editorial_path,
+                )
+            raise
         return {"manifest": manifest, "story": story}
 
     def run_script(self, session_id: str, router, log=None, *, feedback: str = "", force: bool = False) -> dict[str, Any]:
@@ -574,6 +606,13 @@ class ControlledPipeline:
                 raise SessionError("Onaylanabilir senaryo metni boş.")
             checkpoint = dict(pending["checkpoint"])
             checkpoint["_story_context_hashes"] = dict(story.get("context_hashes") or {})
+            if force:
+                # Invalidate the previous approved package only after a complete
+                # replacement checkpoint exists; failed model calls remain recoverable.
+                manifest = self.store.invalidate_artifacts(
+                    session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
+                    approvals=["text", "cover"],
+                )
             manifest = self._register_json(session_id, "script_checkpoint", checkpoint)
             manifest = self._register_json(session_id, "reels_state", reels_state)
             manifest = self._register_json(session_id, "duo_plan", duo_plan)
@@ -604,10 +643,6 @@ class ControlledPipeline:
         if manifest.get("status") not in {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}:
             raise InvalidTransition("Senaryo notu yalnız metin onay veya QA düzeltme aşamasında gönderilebilir.")
         manifest = self.store.update_stage_feedback(session_id, manifest["revision"], "script", note)
-        manifest = self.store.invalidate_artifacts(
-            session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
-            approvals=["cover"],
-        )
         if manifest["status"] == "QA_KALDI":
             manifest = self.store.transition(session_id, manifest["revision"], "METIN_ONAYI_BEKLIYOR")
         return self.run_script(session_id, router, log, feedback=note, force=True)
@@ -638,6 +673,9 @@ class ControlledPipeline:
         parsed["text"] = _senaryo_metni(prepared_script)
         if not parsed["text"].strip():
             raise SessionError("Fact Lock sonrasında seslendirilecek metin boş kaldı.")
+        from core.candidate_selection import _fact_lock_contradiction
+        if _fact_lock_contradiction(prepared_script, fact_state):
+            raise SessionError("Manuel metin doğrulanmış Fact Lock verileriyle çelişiyor; onaya sunulmadı.")
         rhythm_check = _duo_ritim_kontrolu(prepared_script) if parsed["mode"] == "DUO" else {"passed": True, "reason": "not_duo"}
         if not rhythm_check.get("passed", False):
             raise SessionError(
@@ -664,6 +702,7 @@ class ControlledPipeline:
             session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
             approvals=["text", "cover"],
         )
+        manifest = self.store.clear_stage_feedback(session_id, manifest["revision"], "script")
         if manifest["status"] == "QA_KALDI":
             manifest = self.store.transition(session_id, manifest["revision"], "METIN_ONAYI_BEKLIYOR")
         manifest = self._register_json(session_id, "script_checkpoint", checkpoint)
@@ -1014,6 +1053,14 @@ class ControlledPipeline:
         reels_state = dict(updated_reels)
         reels_state.pop("kapak_secim", None)
         reels_state.pop("secilen_kapak", None)
+        # Regenerated candidates must receive the same specialist selection used
+        # by the normal cover QA path; otherwise _kapak_qa_adayi is unverified.
+        reels_state = pipeline_core._kapak_qa_icin_sec(
+            router, reels_state, video_state, fact_state, editorial_state,
+            metadata.get("content_tone") or "dengeli",
+            str(metadata.get("production_notes") or "") + "\n\n" + note,
+            log, qa_context,
+        )
         qa_notes = "\n\n".join(filter(None, [
             str(metadata.get("production_notes") or ""),
             "KULLANICININ KAPAK YENİDEN DEĞERLENDİRME NOTU:\n" + note,
@@ -1046,6 +1093,16 @@ class ControlledPipeline:
         qa_pass = self._qa_state_passed(qa_state)
         if qa_pass:
             reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(reels_state, qa_state)
+            if pipeline_core._kapak_qa_adayi(reels_state) is None:
+                qa_pass = False
+                failing_checks = list(failing_checks or []) + ["cover_selection_unverified"]
+        if not qa_pass:
+            # Keep the previously approved/previewable cover package intact.
+            return {
+                "manifest": manifest, "qa_pass": False, "qa_state": qa_state,
+                "supported_targets": list(supported_targets) if type(supported_targets) is list else [],
+                "failing_checks": failing_checks,
+            }
         manifest = self._register_json(session_id, "reels_state", reels_state)
         context["qa_dependencies"] = {
             name: manifest["artifacts"][name]["sha256"]
@@ -1056,12 +1113,6 @@ class ControlledPipeline:
         }
         manifest = self._register_json(session_id, "production_context", context)
         manifest = self._register_json(session_id, "qa_state", qa_state)
-        if not qa_pass:
-            return {
-                "manifest": manifest, "qa_pass": False, "qa_state": qa_state,
-                "supported_targets": list(supported_targets) if type(supported_targets) is list else [],
-                "failing_checks": failing_checks,
-            }
         return self._prepare_cover_approval(session_id, router, manifest, log, refresh=True)
 
     def approve_cover(self, session_id: str, expected_revision: int) -> dict[str, Any]:
