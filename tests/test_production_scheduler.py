@@ -317,10 +317,10 @@ def test_cleanup_terminal_tasks_removes_only_expired_terminal_records(tmp_path):
     _task(scheduler, "old-cancelled", "AUTO")
     scheduler.cancel("old-cancelled")
 
+    now[0] = 1990.0
     _task(scheduler, "active", "AUTO")
     active = scheduler.claim_next("active-worker")
 
-    now[0] = 1900.0
     _task(scheduler, "recent", "AUTO")
     recent = scheduler.claim_next("recent-worker")
     scheduler.complete("recent", "recent-worker", recent["lease_token"])
