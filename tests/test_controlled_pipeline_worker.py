@@ -63,6 +63,40 @@ def test_send_cover_uses_the_active_session_store_root(tmp_path, monkeypatch):
     assert sent and sent[0][0] == "sendPhoto"
 
 
+
+def test_send_cover_initializes_default_store_before_reading_manifest(monkeypatch):
+    from core import session_manifest
+
+    session_id = "e" * 32
+    calls = []
+
+    class Store:
+        def read(self, requested_session_id):
+            assert requested_session_id == session_id
+            return {"artifacts": {"cover": {"sha256": "f" * 64}}}
+
+        def _session_dir(self, requested_session_id):
+            assert requested_session_id == session_id
+            return __import__("pathlib").Path("/nonexistent-controlled-session")
+
+    monkeypatch.setattr(session_manifest, "SessionManifestStore", Store)
+    monkeypatch.setitem(sys.modules, "telegram.telegram_pipeline_worker", SimpleNamespace(
+        _delivery_context=lambda: None,
+        _delivery_initialize_assets=lambda *_a, **_k: None,
+        _tracked_telegram_request=lambda *_a, **_k: None,
+        _tracked_send=lambda *args, **kwargs: calls.append((args, kwargs)),
+    ))
+    monkeypatch.setattr(worker, "_api", lambda *args, **kwargs: None)
+
+    worker._send_cover(
+        42,
+        {"cover": {"selected": {"ust": "Başlık"}}, "manifest": {"artifacts": {}}},
+        session_id,
+        store=None,
+    )
+
+    assert calls
+
 def test_stage_e_delivery_retry_reuses_existing_final_video_without_rendering(tmp_path):
     final_video = tmp_path / "final.mp4"
     final_video.write_bytes(b"valid-render")
