@@ -168,9 +168,18 @@ def _token():
     return os.environ["TELEGRAM_BOT_TOKEN"]
 
 
-def _button(text, action, session_id):
+def _approval_token(manifest, artifact_name):
+    record = (manifest.get("artifacts") or {}).get(artifact_name) or {}
+    digest = str(record.get("sha256") or "")
+    return digest[:16] if re.fullmatch(r"[0-9a-f]{64}", digest) else None
+
+
+def _button(text, action, session_id, approval_token=None):
     """Build one controlled-session callback button in the bot process."""
-    return {"text": text, "callback_data": f"ctl:{action}:{session_id}"}
+    callback = f"ctl:{action}:{session_id}"
+    if approval_token:
+        callback += f":{approval_token}"
+    return {"text": text, "callback_data": callback}
 
 
 def _scrub(metin):
@@ -861,7 +870,11 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                     elif status in {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}:
                         keyboard = {"inline_keyboard": [[{"text": "🤖 Senaryoyu notla yeniden hazırla", "callback_data": f"ctl:script_ai:{sid}"}, {"text": "✍️ Metni elle düzenle", "callback_data": f"ctl:script_manual:{sid}"}]]}
                     elif status == "KAPAK_BEKLIYOR":
-                        keyboard = {"inline_keyboard": [[{"text": "🤖 Kapağı notla yeniden hazırla", "callback_data": f"ctl:cover_ai:{sid}"}, {"text": "✅ Kapağı onayla", "callback_data": f"ctl:cover_ok:{sid}"}]]}
+                        cover_token = _approval_token(manifest, "cover")
+                        buttons = [_button("🤖 Kapağı notla yeniden hazırla", "cover_ai", sid)]
+                        if cover_token:
+                            buttons.append(_button("✅ Kapağı onayla", "cover_ok", sid, cover_token))
+                        keyboard = {"inline_keyboard": [buttons]}
             except Exception:
                 pass
             error_text = f"❌ Kontrollü üretim aşaması tamamlanamadı: {_scrub(str(exc))[:220]}"
@@ -989,10 +1002,11 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                             _button("✍️ Metni elle düzenle", "script_manual", session_id),
                         ]]}
                     elif status == "KAPAK_BEKLIYOR":
-                        keyboard = {"inline_keyboard": [[
-                            _button("🤖 Kapağı notla yeniden hazırla", "cover_ai", session_id),
-                            _button("✅ Kapağı onayla", "cover_ok", session_id),
-                        ]]}
+                        cover_token = _approval_token(failed_manifest or {}, "cover")
+                        buttons = [_button("🤖 Kapağı notla yeniden hazırla", "cover_ai", session_id)]
+                        if cover_token:
+                            buttons.append(_button("✅ Kapağı onayla", "cover_ok", session_id, cover_token))
+                        keyboard = {"inline_keyboard": [buttons]}
                     send(job["chat_id"], "❌ Kontrollü aşama tamamlanamadı. Oturum ve önceki onayların korundu; aşağıdaki düğmelerle güvenli biçimde devam edebilirsin." + suffix, reply_markup=keyboard)
                 elif current.get("overall") in {"ambiguous", "partial"} and not parent_error_reported:
                     send(job["chat_id"], "⚠️ Aşama mesajının bazı parçalarının teslim sonucu belirsiz. Çift gönderim yapmamak için otomatik tekrar durduruldu; sohbeti kontrol et.")
@@ -1149,6 +1163,14 @@ def _controlled_cancel(chat_id):
         )
         return
     try:
+        scheduler, _payload_store, _worker_id = _scheduler_components()
+        if scheduler.has_active_manual_session_tasks(session_id):
+            send(
+                chat_id,
+                "⚠️ Bu MANUEL oturum için kuyrukta veya çalışan bir işlem var. "
+                "Dosyaları korumak için iptali erteledim; işlem tamamlanınca /kontrollu_iptal komutunu tekrar kullan.",
+            )
+            return
         store.transition(
             session_id, manifest["revision"], "IPTAL",
             error="Kullanıcı kontrollü MANUEL oturumu iptal etti.",
