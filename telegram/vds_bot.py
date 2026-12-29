@@ -929,10 +929,24 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                 if status == "HATA_KURTARILABILIR":
                     if not parent_error_reported:
                         keyboard = {"inline_keyboard": [[{"text": "♻️ Teslimatı güvenli biçimde yeniden dene", "callback_data": f"ctl:resume:{session_id}"}]]}
+                        video_ready = False
+                        try:
+                            from core.session_manifest import SessionManifestStore
+                            current_manifest = SessionManifestStore().read(session_id)
+                            video_record = (current_manifest.get("artifacts") or {}).get("final_video") or {}
+                            video_ready = (
+                                SessionManifestStore()._verified_named_artifact(
+                                    current_manifest, "final_video", video_record.get("sha256"),
+                                ) == "final_video"
+                            )
+                        except Exception:
+                            video_ready = False
                         if current.get("overall") in {"ambiguous", "partial"}:
-                            message_text = "⚠️ Telegram bazı parçaları kesin olarak reddetti. Daha önce teslim edilen parçalar DeliveryLedger ile korunuyor; yalnız eksikler yeniden denenebilir."
+                            message_text = "⚠️ Telegram teslimatının bir bölümü tamamlandı, kalan bölüm tamamlanamadı. Teslim edilen parçalar korunuyor; yalnız güvenli biçimde eksik kalanlar yeniden denenebilir."
+                        elif video_ready:
+                            message_text = "❌ Telegram teslimatı tamamlanamadı. Doğrulanmış final video ve onaylar korundu; yalnız teslimat yeniden denenebilir."
                         else:
-                            message_text = "❌ Render/teslimat aşaması tamamlanamadı. Üretilmiş video ve onaylar korundu; güvenli aşamadan devam edebilirsin."
+                            message_text = "❌ Render/teslimat tamamlanamadı. Final video henüz doğrulanamadı; oturum ve onay kayıtları korundu, güvenli aşamadan devam edebilirsin."
                         send(job["chat_id"], message_text, reply_markup=keyboard)
                 elif (status == "TESLIM_BELIRSIZ" or current.get("overall") in {"ambiguous", "partial"}) and not parent_error_reported:
                     send(job["chat_id"], "⚠️ Aşama mesajının teslim sonucu belirsiz. Çift gönderim yapmamak için otomatik tekrar durduruldu; sohbeti kontrol et.")
