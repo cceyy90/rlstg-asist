@@ -238,6 +238,9 @@ def _send_cover(chat_id, result, session_id, store=None):
             else:
                 lines.append(f"{index}. {item}")
     text = "\n".join(lines)
+    if store is None:
+        from core.session_manifest import SessionManifestStore
+        store = SessionManifestStore()
     approval_manifest = store.read(session_id)
     keyboard = {"inline_keyboard": [[
         _button("✅ Kapağı onayla", "cover_ok", session_id,
@@ -246,9 +249,6 @@ def _send_cover(chat_id, result, session_id, store=None):
     ]]}
     preview = cover.get("visual_preview") or {}
     image_record = result.get("manifest", {}).get("artifacts", {}).get("cover_preview_jpg") or {}
-    if store is None:
-        from core.session_manifest import SessionManifestStore
-        store = SessionManifestStore()
     image_path = store._session_dir(session_id) / str(image_record.get("path") or "")
     context = _delivery_context()
     if context:
