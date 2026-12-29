@@ -103,7 +103,7 @@ def test_stage_e_delivery_retry_reuses_existing_final_video_without_rendering(tm
 
     logs = []
     reused = worker._existing_render_package(
-        Flow(), "c" * 32, {"status": "E_CALISIYOR"}, logs.append,
+        Flow(), "c" * 32, {"status": "E_CALISIYOR", "revision": 1}, logs.append,
     )
     assert reused == (final_video, {"caption_state": {"reels_aciklamasi": "approved"}})
     assert any("render tekrarlanmıyor" in line for line in logs)
