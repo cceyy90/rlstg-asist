@@ -41,6 +41,7 @@ PENDING_TTL_SECONDS = 24 * 60 * 60
 ORIJINAL_TTL_SECONDS = 24 * 60 * 60
 # Bot yeniden başlatılmasa bile disk temizliğinin günde bir kez tekrar çalışması.
 GUNLUK_TEMIZLIK_ARALIGI_SECONDS = 24 * 60 * 60
+DURABLE_TASK_RETENTION_SECONDS = 30 * 24 * 60 * 60
 # Telegram HOSTED Bot API (api.telegram.org) getFile ile botların indirebildiği
 # dosya sınırı 20 MB'tır. Bu bir kalite tercihi DEĞİL, indirme kısıtıdır; Local
 # Bot API Server kullanılırsa kalkar (bu kod hosted API'yi kullanıyor).
@@ -426,6 +427,28 @@ def _eski_orijinal_videolari_temizle(log_ekle=None, simdi=None):
     return silinen
 
 
+def _eski_kalici_gorevleri_temizle(log_ekle=None):
+    """Prune only terminal scheduler records older than the retention window."""
+    scheduler, payload_store, _worker_id = _scheduler_components()
+    task_ids = scheduler.cleanup_terminal_tasks(
+        retention_seconds=DURABLE_TASK_RETENTION_SECONDS,
+    )
+    for task_id in task_ids:
+        try:
+            payload_store.delete(task_id)
+        except Exception as exc:
+            if callable(log_ekle):
+                log_ekle(f"Eski payload temizlenemedi ({task_id}): {type(exc).__name__}")
+        try:
+            DeliveryLedger(TASK_QUEUE_ROOT, task_id).delete()
+        except Exception as exc:
+            if callable(log_ekle):
+                log_ekle(f"Eski teslimat kaydı temizlenemedi ({task_id}): {type(exc).__name__}")
+    if task_ids and callable(log_ekle):
+        log_ekle(f"🧹 {len(task_ids)} eski tamamlanmış/başarısız kuyruk kaydı temizlendi.")
+    return len(task_ids)
+
+
 def _gerekirse_gecici_temizlik_yap(son_temizlik, log_ekle=None, simdi=None):
     """Günde bir kez sahipsiz geçici dosyaları temizler; sonraki kontrol zamanını döndürür.
 
@@ -439,6 +462,11 @@ def _gerekirse_gecici_temizlik_yap(son_temizlik, log_ekle=None, simdi=None):
         return son_temizlik
     _eski_is_klasorlerini_temizle(log_ekle, simdi=simdi)
     _eski_orijinal_videolari_temizle(log_ekle, simdi=simdi)
+    try:
+        _eski_kalici_gorevleri_temizle(log_ekle)
+    except Exception as exc:
+        if callable(log_ekle):
+            log_ekle(f"Kalıcı görev temizlik hatası (üretim etkilenmedi): {type(exc).__name__}: {exc}")
     return simdi
 
 
@@ -839,6 +867,10 @@ def main():
     _scheduler_components()
     _recover_durable_payloads()
     _notify_exhausted_tasks()
+    try:
+        _eski_kalici_gorevleri_temizle(log)
+    except Exception as exc:
+        log(f"Kalıcı görev başlangıç temizliği atlandı (üretim etkilenmedi): {type(exc).__name__}: {exc}")
     threading.Thread(target=isci, name="isci", daemon=True).start()
     log("VDS botu başladı (long polling).")
     offset = None
