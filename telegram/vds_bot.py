@@ -703,6 +703,11 @@ def _delivery_recovery_message(overall):
     return "❌ Teslimat doğrulanamadı. Güvenlik nedeniyle otomatik tekrar yapılmadı."
 
 
+def _final_report_may_have_reached_user(summary):
+    status = (summary.get("assets", {}).get("final_report") or {}).get("status")
+    return status in {"delivered", "ambiguous", "partial", "sending"}
+
+
 def _scheduled_task_run(task, scheduler, payload_store, worker_id):
     task_id = task["task_id"]
     ledger = DeliveryLedger(TASK_QUEUE_ROOT, task_id)
@@ -730,8 +735,7 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
     if previous_production in {"running", "failed"} or previous["overall"] != "not_started":
         scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
                           error=f"production_{previous_production}_delivery_{previous['overall']}")
-        report_was_delivered = (previous.get("assets", {}).get("final_report", {}).get("status") == "delivered")
-        if not report_was_delivered:
+        if not _final_report_may_have_reached_user(previous):
             if previous_production in {"running", "failed"}:
                 send(job["chat_id"], "❌ Önceki üretim tamamlanmadan kesildi. İş verisi korundu; otomatik tekrar yapılmadı.")
             else:
@@ -753,8 +757,7 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                           error=f"worker_exit_{code}_production_{production_status}_delivery_{current['overall']}")
         # The worker's final report is already the terminal user notification.
         # Never send a second, potentially contradictory message after it.
-        report_was_delivered = (current.get("assets", {}).get("final_report", {}).get("status") == "delivered")
-        if not report_was_delivered:
+        if not _final_report_may_have_reached_user(current):
             detail = (current.get("production_status") or {}).get("error")
             if production_status in {"failed", "running"}:
                 message = "❌ Üretim tamamlanamadı."
