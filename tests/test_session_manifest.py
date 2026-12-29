@@ -1225,3 +1225,55 @@ def test_unclassified_stage_e_failure_is_not_allowed_to_retry_from_sending(tmp_p
             manifest["session_id"], manifest["revision"], "HATA_KURTARILABILIR",
             error="UnexpectedError",
         )
+
+
+def test_reevaluate_script_failure_keeps_qa_kaldi_until_replacement_is_ready(monkeypatch):
+    from core.controlled_pipeline import ControlledPipeline, SessionError
+
+    class Store:
+        def __init__(self):
+            self.manifest = {
+                "session_id": "c" * 32, "revision": 1, "status": "QA_KALDI",
+                "metadata": {"controlled_pipeline": True, "sure_saniye": 30,
+                             "content_tone": "dengeli", "legacy_voice": "Autonoe"},
+                "artifacts": {"text": {"sha256": "old-text-hash"}},
+                "approvals": {"story": {"approved": True}},
+            }
+
+        def read(self, _session_id):
+            return dict(self.manifest)
+
+        def update_stage_feedback(self, _session_id, revision, stage, note):
+            assert revision == self.manifest["revision"]
+            assert stage == "script"
+            self.manifest["revision"] += 1
+            self.manifest.setdefault("metadata", {}).setdefault("stage_feedback", {})[stage] = note
+            return dict(self.manifest)
+
+        def transition(self, _session_id, revision, status):
+            assert revision == self.manifest["revision"]
+            if self.manifest["status"] == "QA_KALDI" and status != "METIN_ONAYI_BEKLIYOR":
+                raise AssertionError("Unexpected transition")
+            self.manifest["revision"] += 1
+            self.manifest["status"] = status
+            return dict(self.manifest)
+
+    store = Store()
+    flow = ControlledPipeline(store)
+    flow._require_controlled = lambda _manifest: None
+    flow._require_artifact_approval = lambda *_args: None
+    flow._verify_story_context = lambda *_args: None
+    flow._load_json = lambda _sid, name: (
+        {"editorial_state": {}} if name == "story" else {}
+    )
+    monkeypatch.setattr(
+        "core.controlled_pipeline.agentic_icerik_uretimi",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("model unavailable")),
+    )
+
+    with pytest.raises(RuntimeError, match="model unavailable"):
+        flow.reevaluate_script("c" * 32, object(), "Eski metni koru; yeniden dene.")
+
+    assert store.manifest["status"] == "QA_KALDI"
+    assert store.manifest["artifacts"]["text"]["sha256"] == "old-text-hash"
+    assert store.manifest["metadata"]["stage_feedback"]["script"] == "Eski metni koru; yeniden dene."
