@@ -417,6 +417,26 @@ class DeliveryLedger:
 
         self._store.mutate(self._initial(), update)
 
+    def delete(self) -> None:
+        """Remove an old terminal ledger while retaining its lock inode."""
+        path = self._store.path
+        lock_path = self._store.lock_path
+        if path.is_symlink() or lock_path.is_symlink():
+            raise DeliveryLedgerError("Delivery state paths cannot be symlinks.")
+        with lock_path.open("a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                if path.is_symlink():
+                    raise DeliveryLedgerError("Delivery state cannot be a symlink.")
+                path.unlink(missing_ok=True)
+                directory_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
     def recover(self) -> dict[str, Any]:
         """A crash after 'sending' is always ambiguous; never silently retry it."""
         def update(state):
