@@ -1294,6 +1294,16 @@ def _telegram_report_parts(text, limit=TELEGRAM_TEXT_LIMIT):
         reserve = needed
 
 
+def _final_report_retry_allowed():
+    """Retry a report only when Telegram definitively rejected its first page."""
+    context = _delivery_context()
+    if not context:
+        return False
+    asset = context[0].summary().get("assets", {}).get("final_report", {})
+    part = asset.get("parts", {}).get("0", {})
+    return part.get("status") == "failed_definitive"
+
+
 def _send_video_final_report(message_id, text, on_page_sent=None):
     # Keep the legacy AUTO/test call signature unchanged when durable scheduling is off.
     if _delivery_context():
@@ -1322,7 +1332,10 @@ def _send_final_report(message_id, text, on_page_sent=None, delivery_key="final_
     except Exception as exc:
         if context:
             try:
-                ledger.finish(delivery_key, 0, "ambiguous", error_type=type(exc).__name__)
+                status_code = getattr(exc, "status_code", None)
+                outcome = "failed_definitive" if status_code in {400, 401, 403, 404, 413, 429} else "ambiguous"
+                ledger.finish(delivery_key, 0, outcome, http_status=status_code,
+                              error_type=type(exc).__name__)
             except Exception:
                 pass
         raise
@@ -2227,6 +2240,7 @@ def process_text(text):
                     loading_id,
                     final_report,
                     on_page_sent=lambda message_id: report_message_ids.append(message_id) if message_id not in report_message_ids else None,
+                    allow_retry=_final_report_retry_allowed(),
                 ),
             )
             if fallback_ids:
