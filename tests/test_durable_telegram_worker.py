@@ -280,3 +280,16 @@ def test_startup_recovers_payload_saved_before_scheduler_enqueue(monkeypatch, tm
     assert len(scheduler.enqueued) == 1
     assert scheduler.enqueued[0]["task_id"] == "tg_auto_42_18"
     assert scheduler.enqueued[0]["mode"] == "AUTO"
+
+
+def test_completed_payload_can_be_removed_without_touching_delivery_ledger(tmp_path):
+    store = TaskPayloadStore(tmp_path)
+    payload = {"chat_id": 42, "update_id": "19", "type": "text",
+               "text": "completed text", "tone": "dengeli"}
+    store.put("tg_auto_42_19", payload)
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_19")
+    ledger.initialize_assets({"final_report": "not_available"})
+    store.delete("tg_auto_42_19")
+    with pytest.raises(FileNotFoundError):
+        store.get("tg_auto_42_19")
+    assert ledger.summary()["overall"] == "delivered"
