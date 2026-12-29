@@ -1237,12 +1237,12 @@ def _controlled_callback(callback):
                 raise
             edit(chat_id, message_id, "✅ Kapak onaylandı. Render ve teslimat kuyruğa alındı...")
         elif action == "resolve_delivered":
-            resolved = store.resolve_ambiguous_delivery(
+            store.resolve_ambiguous_delivery(
                 session_id, manifest["revision"], delivered=True,
             )
             edit(chat_id, message_id, "✅ Teslimatın gerçekleştiği operatör tarafından doğrulandı; oturum kapatıldı.")
         elif action == "resolve_not_delivered":
-            resolved = store.resolve_ambiguous_delivery(
+            store.resolve_ambiguous_delivery(
                 session_id, manifest["revision"], delivered=False,
             )
             edit(chat_id, message_id, "🛑 Teslimatın gerçekleşmediği operatör tarafından doğrulandı; oturum kapatıldı. Yeni video gönderebilirsin.")
