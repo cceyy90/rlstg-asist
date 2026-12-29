@@ -1,8 +1,8 @@
 """Durable AUTO-priority queue for production work.
 
-This module is deliberately not wired into Telegram or the live AUTO worker.
-Consumers must renew leases while working and stop when their fencing token
-is no longer valid. AUTO capacity is reserved independently of queue order.
+The Telegram AUTO worker uses this durable queue with a single production
+slot. Consumers must renew leases while working and stop when their fencing
+token is no longer valid. AUTO capacity is reserved independently of queue order.
 """
 from __future__ import annotations
 
