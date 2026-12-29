@@ -425,6 +425,24 @@ class ProductionScheduler:
                 raise TaskNotFound(task_id)
             return self._public_task(task)
 
+    def cleanup_terminal_tasks(self, *, retention_seconds: float = 30 * 24 * 60 * 60) -> list[str]:
+        """Remove only old terminal tasks; active and recent records are untouched."""
+        if not math.isfinite(float(retention_seconds)) or retention_seconds < 0:
+            raise ValueError("retention_seconds must be a finite non-negative number.")
+        cutoff = float(self._clock()) - float(retention_seconds)
+
+        def mutate(state):
+            removable = [
+                task_id for task_id, task in state["tasks"].items()
+                if task.get("state") in {"completed", "failed", "cancelled"}
+                and float(task.get("updated_at", float("inf"))) <= cutoff
+            ]
+            for task_id in removable:
+                del state["tasks"][task_id]
+            return removable
+
+        return self._mutate(mutate)
+
     def snapshot(self) -> dict[str, Any]:
         with self._locked():
             state = self._read_unlocked()
