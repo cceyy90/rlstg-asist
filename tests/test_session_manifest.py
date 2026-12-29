@@ -1280,3 +1280,56 @@ def test_reevaluate_script_failure_keeps_qa_kaldi_until_replacement_is_ready(mon
     assert store.manifest["status"] == "QA_KALDI"
     assert store.manifest["artifacts"]["text"]["sha256"] == "old-text-hash"
     assert store.manifest["metadata"]["stage_feedback"]["script"] == "Eski metni koru; yeniden dene."
+
+
+
+def test_operator_resolves_ambiguous_delivery_as_delivered(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    manifest = store.create_session(42, source_path=source, reserve_bytes=0)
+    session_id = manifest["session_id"]
+    manifest = store._write_update(
+        session_id, manifest["revision"],
+        lambda current: current.update(status="TESLIM_BELIRSIZ"),
+    )
+
+    resolved = store.resolve_ambiguous_delivery(
+        session_id, manifest["revision"], delivered=True,
+    )
+
+    assert resolved["status"] == "TESLIM_EDILDI"
+    assert resolved["metadata"]["delivery_operator_resolution"]["outcome"] == "delivered"
+    assert store.active_session(42) is None
+
+
+def test_operator_resolves_ambiguous_delivery_as_not_delivered(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    manifest = store.create_session(42, source_path=source, reserve_bytes=0)
+    session_id = manifest["session_id"]
+    manifest = store._write_update(
+        session_id, manifest["revision"],
+        lambda current: current.update(status="TESLIM_BELIRSIZ"),
+    )
+
+    resolved = store.resolve_ambiguous_delivery(
+        session_id, manifest["revision"], delivered=False,
+    )
+
+    assert resolved["status"] == "HATA_KALICI"
+    assert resolved["metadata"]["delivery_operator_resolution"]["outcome"] == "not_delivered"
+    assert store.active_session(42) is None
+
+
+def test_operator_cannot_resolve_a_non_ambiguous_delivery(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    manifest = store.create_session(42, source_path=source, reserve_bytes=0)
+
+    with pytest.raises(InvalidTransition, match="Yalnız belirsiz teslimat"):
+        store.resolve_ambiguous_delivery(
+            manifest["session_id"], manifest["revision"], delivered=True,
+        )
