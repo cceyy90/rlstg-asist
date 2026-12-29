@@ -1231,7 +1231,7 @@ def test_unclassified_stage_e_failure_is_not_allowed_to_retry_from_sending(tmp_p
 
 
 def test_reevaluate_script_failure_keeps_qa_kaldi_until_replacement_is_ready(monkeypatch):
-    from core.controlled_pipeline import ControlledPipeline, SessionError
+    from core.controlled_pipeline import ControlledPipeline
 
     class Store:
         def __init__(self):
