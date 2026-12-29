@@ -53,6 +53,11 @@ def test_active_manual_session_task_query_matches_queued_and_running_only(tmp_pa
     assert scheduler.has_active_manual_session_tasks("target-session") is True
     scheduler.complete(manual["task_id"], "worker-2", manual["lease_token"])
     assert scheduler.has_active_manual_session_tasks("target-session") is True
+    final_manual = scheduler.claim_next("worker-3")
+    assert final_manual["task_id"] == "manual-running"
+    assert scheduler.has_active_manual_session_tasks("target-session") is True
+    scheduler.complete(final_manual["task_id"], "worker-3", final_manual["lease_token"])
+    assert scheduler.has_active_manual_session_tasks("target-session") is False
 
 def test_auto_is_claimed_before_older_manual_and_each_mode_is_fifo(tmp_path):
     scheduler = ProductionScheduler(tmp_path, max_concurrent=3, auto_reserved_slots=1)
