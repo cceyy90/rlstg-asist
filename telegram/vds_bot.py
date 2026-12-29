@@ -61,6 +61,7 @@ KLAVYE = {"inline_keyboard": [
      {"text": "⚖️ Dengeli", "callback_data": "mode:dengeli:{id}"}],
     [{"text": "🧠 Bilgi Ağırlıklı", "callback_data": "mode:bilgi:{id}"},
      {"text": "📊 Teknik / Detaylı", "callback_data": "mode:teknik:{id}"}],
+    [{"text": "🛠 Kontrollü MANUEL üretim", "callback_data": "manual:dengeli:{id}"}],
 ]}
 
 PENDING = {}
@@ -116,12 +117,14 @@ def _recover_durable_payloads():
                         pass
                     log(f"Saklama süresi dolmuş sahipsiz payload temizlendi: {task_id}")
                     continue
+                mode = str(payload.get("mode") or "AUTO").upper()
+                stage = str(payload.get("stage") or ("PIPELINE" if mode == "AUTO" else "A")).upper()
+                session_id = str(payload.get("session_id") or f"tg_{payload['update_id']}")
                 scheduler.enqueue(
-                    task_id=task_id,
-                    session_id=f"tg_{payload['update_id']}",
-                    chat_id=payload["chat_id"], mode="AUTO", stage="PIPELINE",
+                    task_id=task_id, session_id=session_id,
+                    chat_id=payload["chat_id"], mode=mode, stage=stage,
                 )
-                log(f"Önceki kesintide kuyruğa eklenemeyen iş kurtarıldı: {task_id}")
+                log(f"Önceki kesintide kuyruğa eklenemeyen {mode} işi kurtarıldı: {task_id}")
             except Exception as exc:
                 log(f"Payload kuyruğa eklenemedi ({task_id}): {type(exc).__name__}: {exc}")
         except Exception as exc:
@@ -165,12 +168,35 @@ def _token():
     return os.environ["TELEGRAM_BOT_TOKEN"]
 
 
+def _approval_token(manifest, artifact_name):
+    record = (manifest.get("artifacts") or {}).get(artifact_name) or {}
+    digest = str(record.get("sha256") or "")
+    return digest[:16] if re.fullmatch(r"[0-9a-f]{64}", digest) else None
+
+
+def _button(text, action, session_id, approval_token=None):
+    """Build one controlled-session callback button in the bot process."""
+    callback = f"ctl:{action}:{session_id}"
+    if approval_token:
+        callback += f":{approval_token}"
+    return {"text": text, "callback_data": callback}
+
+
 def _scrub(metin):
     ham = str(metin or "")
     try:
         ham = ham.replace(_token(), "bot***")
     except Exception:
         pass
+    patterns = (
+        (r"(?i)(https?://api\.telegram\.org/bot)\d+:[A-Za-z0-9_-]+", r"\1[REDACTED]"),
+        (r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+", r"\1[REDACTED]"),
+        (r"(?i)([?&](?:key|api_key|token|access_token)=)[^&\s]+", r"\1[REDACTED]"),
+        (r"(?i)(api[_-]?key|token|password|secret)(\s*[:=]\s*)[^\s,;]+", r"\1\2[REDACTED]"),
+        (r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED_BOT_TOKEN]"),
+    )
+    for pattern, replacement in patterns:
+        ham = re.sub(pattern, replacement, ham)
     return ham
 
 
@@ -723,6 +749,89 @@ def _final_report_requires_missing_media_notice(summary):
     return bool(media_assets)
 
 
+def _manual_job_calistir(job, lease_context=None):
+    """Run one MANUEL controlled stage in the same fenced single worker slot."""
+    chat_id = job["chat_id"]
+    stage = str(job.get("stage") or "").upper()
+    if stage not in {"A", "B", "C", "E"}:
+        raise ValueError("Geçersiz kontrollü üretim aşaması.")
+    work_dir = Path(tempfile.mkdtemp(prefix=f"{IS_KLASORU_ONEKI}{os.getpid()}_manual_"))
+    heartbeat_stop = threading.Event()
+    cancel_event = threading.Event()
+    heartbeat_thread = None
+    source_path = None
+    try:
+        if stage == "A" and not job.get("session_id"):
+            if job.get("type") != "video":
+                raise ValueError("MANUEL başlangıç için video gönderilmelidir.")
+            _indirme_boyutunu_dogrula(job.get("file_size"))
+            source_path = work_dir / _safe_filename(job.get("filename") or "manual.mp4")
+            video_indir(job["file_id"], source_path)
+
+        if lease_context:
+            def _heartbeat():
+                while not heartbeat_stop.wait(SCHEDULER_HEARTBEAT_SECONDS):
+                    for attempt in range(3):
+                        try:
+                            lease_context["scheduler"].renew(
+                                lease_context["task_id"], lease_context["worker_id"], lease_context["lease_token"],
+                            )
+                            break
+                        except LeaseError as exc:
+                            log(f"MANUEL lease kaybedildi; aşama durdurulacak: {exc}")
+                            cancel_event.set()
+                            return
+                        except Exception as exc:
+                            log(f"MANUEL lease yenileme geçici hatası ({attempt + 1}/3): {type(exc).__name__}: {exc}")
+                            if attempt == 2:
+                                cancel_event.set()
+                                return
+                            if heartbeat_stop.wait(SCHEDULER_HEARTBEAT_RETRY_SECONDS):
+                                return
+            heartbeat_thread = threading.Thread(target=_heartbeat, name="manual-lease-heartbeat", daemon=True)
+            heartbeat_thread.start()
+
+        env = dict(os.environ)
+        env.update({
+            "TELEGRAM_CHAT_ID": str(chat_id),
+            "TELEGRAM_UPDATE_ID": str(job.get("update_id") or "0"),
+            "CONTENT_TONE": str(job.get("tone") or "dengeli"),
+            "VIDEO_ANALYSIS_NOTE": str(job.get("note") or ""),
+            "CONTROLLED_STAGE": stage,
+            "CONTROLLED_ACTION": str(job.get("action") or "run"),
+            "CONTROLLED_NOTE": str(job.get("note") or ""),
+            "CONTROLLED_SESSION_ID": str(job.get("session_id") or ""),
+            "PYTHONUNBUFFERED": "1",
+            "TMPDIR": str(work_dir),
+        })
+        if source_path is not None:
+            env["CONTROLLED_SOURCE_PATH"] = str(source_path)
+        else:
+            env.pop("CONTROLLED_SOURCE_PATH", None)
+        env.pop("VIDEO_FILES", None)
+        env.pop("TEXT_INPUT", None)
+        if lease_context:
+            env.update({
+                "DELIVERY_TASK_ID": lease_context["task_id"],
+                "DELIVERY_LEDGER_ID": str(job.get("delivery_task_id") or lease_context["task_id"]),
+                "DELIVERY_WORKER_ID": lease_context["worker_id"],
+                "DELIVERY_LEASE_TOKEN": lease_context["lease_token"],
+                "DELIVERY_QUEUE_ROOT": str(TASK_QUEUE_ROOT),
+                "DELIVERY_PARENT_PID": str(os.getpid()),
+            })
+        if cancel_event.is_set():
+            raise LeaseLostError("MANUEL stage lease lost before child start.")
+        return _worker_calistir(
+            env, cancel_event=cancel_event if lease_context else None,
+            komut=[sys.executable, "-m", "telegram.controlled_pipeline_worker"],
+        )
+    finally:
+        if heartbeat_thread is not None:
+            heartbeat_stop.set()
+            heartbeat_thread.join(timeout=10)
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def _scheduled_task_run(task, scheduler, payload_store, worker_id):
     task_id = task["task_id"]
     ledger = DeliveryLedger(TASK_QUEUE_ROOT, task_id)
@@ -736,6 +845,173 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
         send(task["chat_id"], "❌ Kuyruk kaydı bulundu ancak iş verisi okunamadı. Güvenlik için üretim başlatılmadı.")
         return
     job["chat_id"] = task["chat_id"]
+    if task.get("mode") == "MANUEL" and job.get("delivery_task_id"):
+        ledger = DeliveryLedger(TASK_QUEUE_ROOT, str(job["delivery_task_id"]))
+    if task.get("mode") == "MANUEL":
+        parent_error_reported = False
+        try:
+            code = _manual_job_calistir(job, lease)
+        except Exception as exc:
+            code = 1
+            parent_error_reported = True
+            log(f"MANUEL aşama hatası: {type(exc).__name__}: {exc}")
+            keyboard = None
+            try:
+                from core.session_manifest import SessionManifestStore
+                store = SessionManifestStore()
+                manifest = store.read(str(job.get("session_id") or "")) if job.get("session_id") else store.active_session(job["chat_id"])
+                if manifest and (manifest.get("metadata") or {}).get("controlled_pipeline") is True:
+                    sid = manifest["session_id"]
+                    status = manifest.get("status")
+                    if status in {"HATA_KURTARILABILIR", "A_CALISIYOR", "B_CALISIYOR", "C_CALISIYOR", "E_CALISIYOR"}:
+                        keyboard = {"inline_keyboard": [[{"text": "♻️ Güvenli aşamadan devam et", "callback_data": f"ctl:resume:{sid}"}]]}
+                    elif status == "HIKAYE_BEKLIYOR":
+                        keyboard = {"inline_keyboard": [[{"text": "🤖 Hikâyeyi notla yeniden değerlendir", "callback_data": f"ctl:story_ai:{sid}"}, {"text": "✍️ Konuyu elle gir", "callback_data": f"ctl:story_manual:{sid}"}]]}
+                    elif status in {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}:
+                        keyboard = {"inline_keyboard": [[{"text": "🤖 Senaryoyu notla yeniden hazırla", "callback_data": f"ctl:script_ai:{sid}"}, {"text": "✍️ Metni elle düzenle", "callback_data": f"ctl:script_manual:{sid}"}]]}
+                    elif status == "KAPAK_BEKLIYOR":
+                        cover_token = _approval_token(manifest, "cover")
+                        buttons = [_button("🤖 Kapağı notla yeniden hazırla", "cover_ai", sid)]
+                        if cover_token:
+                            buttons.append(_button("✅ Kapağı onayla", "cover_ok", sid, cover_token))
+                        keyboard = {"inline_keyboard": [buttons]}
+            except Exception:
+                pass
+            error_text = f"❌ Kontrollü üretim aşaması tamamlanamadı: {_scrub(str(exc))[:220]}"
+            if keyboard:
+                send(job["chat_id"], error_text, reply_markup=keyboard)
+            else:
+                send(job["chat_id"], error_text)
+        current = ledger.recover()
+        final_asset = (current.get("assets") or {}).get("controlled_final_video") or {}
+        final_status = final_asset.get("status")
+        delivery_complete = current.get("overall") == "delivered"
+        stage_output_status = ((current.get("assets") or {}).get(f"controlled_stage_{task.get('stage')}") or {}).get("status")
+        session_id = str(job.get("session_id") or "")
+        if task.get("stage") == "E" and final_status == "delivered" and delivery_complete and session_id:
+            try:
+                from core.session_manifest import SessionManifestStore
+                store = SessionManifestStore()
+                manifest = store.read(session_id)
+                if manifest.get("status") == "GONDERILIYOR":
+                    store.transition(session_id, manifest["revision"], "TESLIM_EDILDI")
+            except Exception as exc:
+                log(f"MANUEL teslimat manifesti kurtarılamadı: {type(exc).__name__}: {exc}")
+        if (
+            (task.get("stage") != "E" and stage_output_status == "delivered")
+            or (task.get("stage") == "E" and delivery_complete)
+            or (code == 0 and task.get("stage") != "E")
+        ):
+            scheduler.complete(task_id, worker_id, task["lease_token"])
+            try:
+                payload_store.delete(task_id)
+            except Exception as exc:
+                log(f"Tamamlanan MANUEL payload temizlenemedi ({task_id}): {type(exc).__name__}")
+        else:
+            delivery_failure_status = ""
+            if task.get("stage") == "E" and session_id and current.get("overall") in {"ambiguous", "partial", "failed"}:
+                try:
+                    from core.session_manifest import SessionManifestStore
+                    store = SessionManifestStore()
+                    manifest = store.read(session_id)
+                    assets = current.get("assets") or {}
+                    uncertain = current.get("overall") == "ambiguous" or any(
+                        (asset or {}).get("status") in {"ambiguous", "sending"}
+                        for asset in assets.values()
+                    )
+                    if manifest.get("status") == "GONDERILIYOR":
+                        manifest = store.transition(
+                            session_id, manifest["revision"],
+                            "TESLIM_BELIRSIZ" if uncertain else "HATA_KURTARILABILIR",
+                            error=("Telegram teslimat sonucu belirsiz." if uncertain
+                                   else "Telegram teslimatı: kesin ret; teslim edilmeyen parçalar güvenli biçimde yeniden denenebilir."),
+                        )
+                    delivery_failure_status = str(manifest.get("status") or "")
+                except Exception as exc:
+                    log(f"MANUEL teslimat hata durumu kaydedilemedi: {type(exc).__name__}: {exc}")
+            scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
+                              error=f"manual_stage_{task.get('stage')}_exit_{code}")
+            if task.get("stage") == "E":
+                status = delivery_failure_status
+                if not status:
+                    try:
+                        from core.session_manifest import SessionManifestStore
+                        status = str(SessionManifestStore().read(session_id).get("status") or "")
+                    except Exception:
+                        status = ""
+                if status == "HATA_KURTARILABILIR":
+                    if not parent_error_reported:
+                        keyboard = {"inline_keyboard": [[{"text": "♻️ Teslimatı güvenli biçimde yeniden dene", "callback_data": f"ctl:resume:{session_id}"}]]}
+                        video_ready = False
+                        try:
+                            from core.session_manifest import SessionManifestStore
+                            current_manifest = SessionManifestStore().read(session_id)
+                            video_record = (current_manifest.get("artifacts") or {}).get("final_video") or {}
+                            video_ready = (
+                                SessionManifestStore()._verified_named_artifact(
+                                    current_manifest, "final_video", video_record.get("sha256"),
+                                ) == "final_video"
+                            )
+                        except Exception:
+                            video_ready = False
+                        if current.get("overall") in {"ambiguous", "partial"}:
+                            message_text = "⚠️ Telegram teslimatının bir bölümü tamamlandı, kalan bölüm tamamlanamadı. Teslim edilen parçalar korunuyor; yalnız güvenli biçimde eksik kalanlar yeniden denenebilir."
+                        elif video_ready:
+                            message_text = "❌ Telegram teslimatı tamamlanamadı. Doğrulanmış final video ve onaylar korundu; yalnız teslimat yeniden denenebilir."
+                        else:
+                            message_text = "❌ Render/teslimat tamamlanamadı. Final video henüz doğrulanamadı; oturum ve onay kayıtları korundu, güvenli aşamadan devam edebilirsin."
+                        send(job["chat_id"], message_text, reply_markup=keyboard)
+                elif (status == "TESLIM_BELIRSIZ" or current.get("overall") in {"ambiguous", "partial"}) and not parent_error_reported:
+                    send(job["chat_id"], "⚠️ Aşama mesajının teslim sonucu belirsiz. Çift gönderim yapmamak için otomatik tekrar durduruldu; sohbeti kontrol et.")
+                elif current.get("overall") == "not_started" and not parent_error_reported:
+                    keyboard = None
+                    detail = ""
+                    try:
+                        from core.session_manifest import SessionManifestStore
+                        detail = str(SessionManifestStore().read(session_id).get("last_error") or "").strip()
+                    except Exception:
+                        pass
+                    suffix = f"\nAyrıntı: {_scrub(detail)[:180]}" if detail else ""
+                    if status in {"HATA_KURTARILABILIR", "E_CALISIYOR", "E_KUYRUKTA"}:
+                        keyboard = {"inline_keyboard": [[{"text": "♻️ Güvenli aşamadan devam et", "callback_data": f"ctl:resume:{session_id}"}]]}
+                    message_text = "❌ Kontrollü render/teslimat aşaması tamamlanamadı. Oturum kayıtları korundu; güvenli devam için düğmeyi kullan." if keyboard else "❌ Kontrollü render/teslimat aşaması tamamlanamadı. Oturum kayıtları korundu; hata incelenmeli."
+                    send(job["chat_id"], message_text + suffix, reply_markup=keyboard)
+            elif stage_output_status != "delivered":
+                if current.get("overall") == "not_started" and not parent_error_reported:
+                    detail = ""
+                    status = ""
+                    try:
+                        from core.session_manifest import SessionManifestStore
+                        failed_manifest = SessionManifestStore().read(session_id) if session_id else None
+                        detail = str((failed_manifest or {}).get("last_error") or "").strip()
+                        status = str((failed_manifest or {}).get("status") or "")
+                    except Exception:
+                        pass
+                    suffix = f"\nAyrıntı: {_scrub(detail)[:180]}" if detail else ""
+                    keyboard = None
+                    if status in {"HATA_KURTARILABILIR", "A_CALISIYOR", "B_CALISIYOR", "C_CALISIYOR", "E_CALISIYOR", "B_KUYRUKTA", "C_KUYRUKTA", "E_KUYRUKTA"}:
+                        keyboard = {"inline_keyboard": [[{"text": "♻️ Güvenli aşamadan devam et", "callback_data": f"ctl:resume:{session_id}"}]]}
+                    elif status == "HIKAYE_BEKLIYOR":
+                        keyboard = {"inline_keyboard": [[
+                            _button("🤖 Hikâyeyi notla yeniden değerlendir", "story_ai", session_id),
+                            _button("✍️ Konuyu elle gir", "story_manual", session_id),
+                        ]]}
+                    elif status in {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}:
+                        keyboard = {"inline_keyboard": [[
+                            _button("🤖 Senaryoyu notla yeniden hazırla", "script_ai", session_id),
+                            _button("✍️ Metni elle düzenle", "script_manual", session_id),
+                        ]]}
+                    elif status == "KAPAK_BEKLIYOR":
+                        cover_token = _approval_token(failed_manifest or {}, "cover")
+                        buttons = [_button("🤖 Kapağı notla yeniden hazırla", "cover_ai", session_id)]
+                        if cover_token:
+                            buttons.append(_button("✅ Kapağı onayla", "cover_ok", session_id, cover_token))
+                        keyboard = {"inline_keyboard": [buttons]}
+                    send(job["chat_id"], "❌ Kontrollü aşama tamamlanamadı. Oturum ve önceki onayların korundu; aşağıdaki düğmelerle güvenli biçimde devam edebilirsin." + suffix, reply_markup=keyboard)
+                elif current.get("overall") in {"ambiguous", "partial"} and not parent_error_reported:
+                    send(job["chat_id"], "⚠️ Aşama mesajının bazı parçalarının teslim sonucu belirsiz. Çift gönderim yapmamak için otomatik tekrar durduruldu; sohbeti kontrol et.")
+        delete_message(job.get("chat_id"), job.get("progress_message_id"))
+        return
     previous = ledger.recover()
     previous_production = (previous.get("production_status") or {}).get("status", "not_started")
     # A delivered report is not proof that a Reels/video was produced.
@@ -827,6 +1103,261 @@ def eski_bekleyenleri_temizle():
             PENDING.pop(anahtar, None)
 
 
+def _enqueue_manual_task(chat_id, session_id, stage, action, *, note="", source_payload=None, update_id=None):
+    scheduler, payload_store, _worker_id = _scheduler_components()
+    update_id = str(update_id or int(time.time() * 1000))
+    task_id = f"tg_man_{chat_id}_{session_id or 'new'}_{stage}_{action}_{update_id}"
+    payload = dict(source_payload or {})
+    payload.update({
+        "type": payload.get("type") or "text",
+        "text": payload.get("text") or str(note or "controlled-stage"),
+        "chat_id": chat_id, "update_id": update_id,
+        "tone": payload.get("tone") or "dengeli",
+        "mode": "MANUEL", "stage": stage, "action": action,
+        "session_id": session_id or "",
+        "note": str(note or payload.get("note") or ""),
+    })
+    if str(stage).upper() == "E" and session_id:
+        payload["delivery_task_id"] = f"controlled_{session_id}_E"
+    payload_store.put(task_id, payload)
+    scheduler.enqueue(
+        task_id=task_id, session_id=session_id or f"tg_{update_id}",
+        chat_id=chat_id, mode="MANUEL", stage=stage,
+    )
+    SCHEDULER_WAKE.set()
+    return task_id
+
+
+def _controlled_store():
+    from core.session_manifest import SessionManifestStore
+    return SessionManifestStore()
+
+
+def _controlled_cancel(chat_id):
+    """Cancel a waiting MANUEL session, or request explicit resolution if delivery is ambiguous."""
+    store = _controlled_store()
+    manifest = store.active_session(chat_id)
+    if not manifest or (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
+        send(chat_id, "Açık bir kontrollü MANUEL oturum bulunamadı.")
+        return
+    session_id = manifest["session_id"]
+    status = manifest.get("status")
+    if status == "TESLIM_BELIRSIZ":
+        keyboard = {"inline_keyboard": [[
+            {"text": "Teslim edildiğini doğruladım", "callback_data": f"ctl:resolve_delivered:{session_id}"},
+        ], [
+            {"text": "Teslim edilmediğini doğruladım", "callback_data": f"ctl:resolve_not_delivered:{session_id}"},
+        ]]}
+        send(
+            chat_id,
+            "⚠️ Telegram teslimatının sonucu belirsiz. Önce sohbeti kontrol et. "
+            "Yalnız gerçekten doğruladığın sonucu seç; seçim oturumu kapatacak.",
+            reply_markup=keyboard,
+        )
+        return
+    if status not in {"HIKAYE_BEKLIYOR", "METIN_ONAYI_BEKLIYOR", "KAPAK_BEKLIYOR", "QA_KALDI", "HATA_KURTARILABILIR"}:
+        send(
+            chat_id,
+            "⚠️ Bu aşama kuyrukta veya çalışıyor. Çift işlem/yarım dosya riskini önlemek için "
+            "şu anda iptal etmedim; aşama tamamlanınca /kontrollu_iptal komutunu tekrar kullan.",
+        )
+        return
+    try:
+        scheduler, _payload_store, _worker_id = _scheduler_components()
+        if scheduler.has_active_manual_session_tasks(session_id):
+            send(
+                chat_id,
+                "⚠️ Bu MANUEL oturum için kuyrukta veya çalışan bir işlem var. "
+                "Dosyaları korumak için iptali erteledim; işlem tamamlanınca /kontrollu_iptal komutunu tekrar kullan.",
+            )
+            return
+        store.transition(
+            session_id, manifest["revision"], "IPTAL",
+            error="Kullanıcı kontrollü MANUEL oturumu iptal etti.",
+        )
+    except Exception as exc:
+        send(
+            chat_id,
+            "⚠️ Oturum şu anda güvenle iptal edilemiyor. "
+            f"Aşama tamamlandıktan sonra tekrar dene. ({str(exc)[:160]})",
+        )
+        return
+    send(chat_id, "🛑 Kontrollü MANUEL oturum iptal edildi. Yeni bir iş başlatabilirsin.")
+
+
+def _controlled_callback(callback):
+    from core.controlled_pipeline import ControlledPipeline
+
+    chat_id = ((callback.get("message") or {}).get("chat") or {}).get("id")
+    message_id = (callback.get("message") or {}).get("message_id")
+    cb_id = callback.get("id")
+    parts = str(callback.get("data") or "").split(":")
+    if not chat_id or len(parts) not in {3, 4} or parts[0] != "ctl" or not chat_allowed(chat_id):
+        api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Geçersiz seçim."})
+        return
+    action, session_id = parts[1], parts[2]
+    store = _controlled_store()
+    try:
+        manifest = store.read(session_id)
+        if manifest.get("chat_id") != str(chat_id) or (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
+            raise ValueError("Oturum doğrulanamadı.")
+        flow = ControlledPipeline(store)
+        approval_artifacts = {"story_ok": "story", "script_ok": "script_checkpoint", "cover_ok": "cover"}
+        expected_artifact = approval_artifacts.get(action)
+        if expected_artifact:
+            record = (manifest.get("artifacts") or {}).get(expected_artifact) or {}
+            expected_token = str(record.get("sha256") or "")[:16]
+            supplied_token = parts[3] if len(parts) == 4 else ""
+            if len(expected_token) != 16 or supplied_token != expected_token:
+                raise ValueError("Bu onay düğmesi eski veya içeriği değişmiş. Güncel mesajdaki onay düğmesini kullan.")
+        elif len(parts) != 3:
+            raise ValueError("Geçersiz kontrollü işlem düğmesi.")
+        if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai"}:
+            waiting = {
+                "story_ai": "story_feedback", "story_manual": "story_manual",
+                "script_ai": "script_feedback", "script_manual": "script_manual",
+                "cover_ai": "cover_feedback",
+            }[action]
+            store.set_interaction_state(session_id, manifest["revision"], waiting)
+            prompts = {
+                "story_ai": "Hikâyeyi nasıl yeniden değerlendireyim? Notunu gönder.",
+                "story_manual": "Kullanmak istediğin hikâye konusunu/açısını gönder.",
+                "script_ai": "Senaryoda neyi değiştireyim? Notunu gönder. Örn. fiyatı düzelt, daha vurucu yap, teknik bilgileri ve DUO doğallığını koru.",
+                "script_manual": "Tam seslendirme metnini gönder. DUO için KADIN/ERKEK etiketlerini açıkça kullan.",
+                "cover_ai": "Kapak için istediğin değişiklikleri not olarak gönder.",
+            }
+            send(chat_id, prompts[action])
+        elif action == "story_ok":
+            if (manifest.get("metadata") or {}).get("awaiting_input"):
+                manifest = store.set_interaction_state(session_id, manifest["revision"], None)
+            flow.approve_story(session_id, manifest["revision"])
+            try:
+                _enqueue_manual_task(chat_id, session_id, "B", "script_generate", update_id=callback.get("message", {}).get("message_id"))
+            except Exception:
+                current = store.read(session_id)
+                if current.get("status") == "B_KUYRUKTA":
+                    store.transition(session_id, current["revision"], "HIKAYE_BEKLIYOR")
+                raise
+            edit(chat_id, message_id, "✅ Hikâye onaylandı. Senaryo hazırlanıyor...")
+        elif action == "script_ok":
+            text_hash = (manifest.get("artifacts") or {}).get("text", {}).get("sha256")
+            if not text_hash:
+                raise ValueError("Onaylanacak seslendirme metni bulunamadı.")
+            if (manifest.get("metadata") or {}).get("awaiting_input"):
+                manifest = store.set_interaction_state(session_id, manifest["revision"], None)
+            flow.approve_script(session_id, manifest["revision"], text_hash)
+            try:
+                _enqueue_manual_task(chat_id, session_id, "C", "audio_qa_cover", update_id=callback.get("message", {}).get("message_id"))
+            except Exception:
+                current = store.read(session_id)
+                if current.get("status") == "C_KUYRUKTA":
+                    store.transition(session_id, current["revision"], "METIN_ONAYI_BEKLIYOR")
+                raise
+            edit(chat_id, message_id, "✅ Seslendirme metni onaylandı. Seslendirme ve QA başlıyor...")
+        elif action == "cover_ok":
+            if (manifest.get("metadata") or {}).get("awaiting_input"):
+                manifest = store.set_interaction_state(session_id, manifest["revision"], None)
+            flow.approve_cover(session_id, manifest["revision"])
+            try:
+                _enqueue_manual_task(chat_id, session_id, "E", "render_delivery", update_id=callback.get("message", {}).get("message_id"))
+            except Exception:
+                current = store.read(session_id)
+                if current.get("status") == "E_KUYRUKTA":
+                    store.transition(session_id, current["revision"], "KAPAK_BEKLIYOR")
+                raise
+            edit(chat_id, message_id, "✅ Kapak onaylandı. Render ve teslimat kuyruğa alındı...")
+        elif action == "resolve_delivered":
+            store.resolve_ambiguous_delivery(
+                session_id, manifest["revision"], delivered=True,
+            )
+            edit(chat_id, message_id, "✅ Teslimatın gerçekleştiği operatör tarafından doğrulandı; oturum kapatıldı.")
+        elif action == "resolve_not_delivered":
+            store.resolve_ambiguous_delivery(
+                session_id, manifest["revision"], delivered=False,
+            )
+            edit(chat_id, message_id, "🛑 Teslimatın gerçekleşmediği operatör tarafından doğrulandı; oturum kapatıldı. Yeni video gönderebilirsin.")
+        elif action == "resume":
+            if manifest.get("status") == "HATA_KURTARILABILIR":
+                resumed = flow.resume(session_id, manifest["revision"])
+            else:
+                resumed = manifest
+            resume_stage = {
+                "A_CALISIYOR": ("A", "run"), "B_CALISIYOR": ("B", "script_generate"),
+                "C_CALISIYOR": ("C", "audio_qa_cover"), "E_CALISIYOR": ("E", "render_delivery"),
+                "B_KUYRUKTA": ("B", "script_generate"), "C_KUYRUKTA": ("C", "audio_qa_cover"),
+                "E_KUYRUKTA": ("E", "render_delivery"),
+            }.get(resumed.get("status"))
+            if resume_stage is None:
+                raise ValueError("Oturumun güvenli devam aşaması bulunamadı.")
+            _enqueue_manual_task(chat_id, session_id, resume_stage[0], resume_stage[1],
+                                 update_id=callback.get("message", {}).get("message_id"))
+            edit(chat_id, message_id, "♻️ Kontrollü oturum güvenli kaldığı aşamadan devam ediyor...")
+        else:
+            raise ValueError("Bilinmeyen kontrollü işlem.")
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "İşlem alındı."})
+        except Exception:
+            pass
+    except Exception as exc:
+        log(f"Kontrollü callback hatası: {type(exc).__name__}: {exc}")
+        try:
+            api("answerCallbackQuery", {"callback_query_id": cb_id, "text": str(exc)[:180], "show_alert": True})
+        except Exception:
+            pass
+
+
+def _controlled_text_input(chat_id, message):
+    """Consume a text reply only when a controlled stage explicitly awaits it."""
+    text = str(message.get("text") or "").strip()
+    if not text:
+        return False
+    store = _controlled_store()
+    manifest = store.active_session(chat_id)
+    if not manifest or (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
+        return False
+    metadata = manifest.get("metadata") or {}
+    action = metadata.get("awaiting_input")
+    if not action:
+        # No MANUEL prompt is awaiting a reply: leave ordinary text/link input
+        # to the existing AUTO intake path instead of consuming it here.
+        return False
+    stage_action = {
+        "story_feedback": ("A", "story_ai", {"HIKAYE_BEKLIYOR"}),
+        "story_manual": ("A", "story_manual", {"HIKAYE_BEKLIYOR"}),
+        "script_feedback": ("B", "script_ai", {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}),
+        "script_manual": ("B", "script_manual", {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}),
+        "cover_feedback": ("C", "cover_ai", {"KAPAK_BEKLIYOR"}),
+    }.get(action)
+    if stage_action is None:
+        return False
+    if manifest.get("status") not in stage_action[2]:
+        send(chat_id, "⚠️ Bu yanıt artık geçerli aşamada beklenmiyor. İlgili aşama düğmesini yeniden kullan.")
+        return True
+    cleared = False
+    try:
+        # Clear before enqueue so the worker cannot race a manifest revision
+        # update while its stage is starting. Restore the prompt if enqueue fails.
+        store.set_interaction_state(manifest["session_id"], manifest["revision"], None)
+        cleared = True
+        _enqueue_manual_task(
+            chat_id, manifest["session_id"], stage_action[0], stage_action[1],
+            note=text, update_id=message.get("message_id"),
+        )
+        send(chat_id, "📝 Notun alındı. Aynı model sırası ve kalite kapılarıyla yeniden hazırlanıyor...")
+        return True
+    except Exception as exc:
+        if cleared:
+            try:
+                current = store.read(manifest["session_id"])
+                if current.get("status") in stage_action[2] and not (current.get("metadata") or {}).get("awaiting_input"):
+                    store.set_interaction_state(current["session_id"], current["revision"], action)
+            except Exception as restore_exc:
+                log(f"Kontrollü giriş bekleme durumu geri yüklenemedi: {type(restore_exc).__name__}: {restore_exc}")
+        log(f"Kontrollü kullanıcı girdisi kuyruğa alınamadı: {type(exc).__name__}: {exc}")
+        send(chat_id, "❌ Not güvenli biçimde kuyruğa alınamadı. Bekleme durumu korundu; lütfen tekrar gönder.")
+        return True
+
+
 def mesaj_isle(update):
     message = update.get("message") or {}
     chat_id = (message.get("chat") or {}).get("id")
@@ -834,6 +1365,13 @@ def mesaj_isle(update):
         return
     if not chat_allowed(chat_id):
         send(chat_id, "⛔ Bu bot yalnızca yetkili sohbetlerde çalışır.")
+        return
+    command_text = str(message.get("text") or "").strip()
+    command = command_text.split(maxsplit=1)[0].split("@", 1)[0].lower() if command_text else ""
+    if command == "/kontrollu_iptal":
+        _controlled_cancel(chat_id)
+        return
+    if _controlled_text_input(chat_id, message):
         return
     girdi = parse_message(message, update["update_id"])
     if girdi is None:
@@ -854,11 +1392,15 @@ def mesaj_isle(update):
 
 
 def buton_isle(callback):
+    if str(callback.get("data") or "").startswith("ctl:"):
+        _controlled_callback(callback)
+        return
     chat_id = ((callback.get("message") or {}).get("chat") or {}).get("id")
     message_id = (callback.get("message") or {}).get("message_id")
     veri = str(callback.get("data") or "").split(":")
     cb_id = callback.get("id")
-    if not chat_id or len(veri) != 3 or veri[0] != "mode" or veri[1] not in TON_ETIKETLERI or not chat_allowed(chat_id):
+    manual_selected = len(veri) == 3 and veri[0] == "manual" and veri[1] in TON_ETIKETLERI
+    if not chat_id or (not manual_selected and (len(veri) != 3 or veri[0] != "mode" or veri[1] not in TON_ETIKETLERI)) or not chat_allowed(chat_id):
         try:
             api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Geçersiz seçim."})
         except Exception:
@@ -876,7 +1418,12 @@ def buton_isle(callback):
     bekleyen = dict(bekleyen)
     bekleyen["tone"] = ton
     bekleyen["progress_message_id"] = message_id
-    task_id = f"tg_auto_{chat_id}_{bekleyen['update_id']}"
+    if manual_selected:
+        bekleyen.update({"mode": "MANUEL", "stage": "A", "action": "run"})
+        task_id = f"tg_man_{chat_id}_{bekleyen['update_id']}"
+    else:
+        bekleyen.update({"mode": "AUTO", "stage": "PIPELINE"})
+        task_id = f"tg_auto_{chat_id}_{bekleyen['update_id']}"
     scheduler, payload_store, _worker_id = _scheduler_components()
     try:
         # Payload is durable before enqueue; PENDING is removed only after both succeed.
@@ -888,7 +1435,8 @@ def buton_isle(callback):
     try:
         scheduler.enqueue(
             task_id=task_id, session_id=f"tg_{bekleyen['update_id']}",
-            chat_id=chat_id, mode="AUTO", stage="PIPELINE",
+            chat_id=chat_id, mode="MANUEL" if manual_selected else "AUTO",
+            stage="A" if manual_selected else "PIPELINE",
         )
     except Exception as exc:
         log(f"Kalıcı kuyruğa alma başarısız: {type(exc).__name__}: {exc}")
@@ -900,10 +1448,14 @@ def buton_isle(callback):
         PENDING.pop(veri[2], None)
     SCHEDULER_WAKE.set()
     snapshot = scheduler.snapshot()
-    sira = max(0, snapshot["queued_auto"] + snapshot["running_auto"] - 1)
-    durum = "⏳ Reels pipeline başlatılıyor..." if sira == 0 else f"⏳ Kuyrukta, önünde {sira} iş var."
+    if manual_selected:
+        sira = max(0, snapshot["queued_manual"] + snapshot["running_manual"] - 1)
+        durum = "⏳ Kontrollü MANUEL üretim başlatılıyor..." if sira == 0 else f"⏳ MANUEL kuyruğunda, önünde {sira} iş var."
+    else:
+        sira = max(0, snapshot["queued_auto"] + snapshot["running_auto"] - 1)
+        durum = "⏳ Reels pipeline başlatılıyor..." if sira == 0 else f"⏳ Kuyrukta, önünde {sira} iş var."
     try:
-        api("answerCallbackQuery", {"callback_query_id": cb_id, "text": f"{TON_ETIKETLERI[ton]} seçildi."})
+        api("answerCallbackQuery", {"callback_query_id": cb_id, "text": ("MANUEL üretim seçildi." if manual_selected else f"{TON_ETIKETLERI[ton]} seçildi.")})
     except Exception:
         pass
     edit(chat_id, message_id, f"🎯 İçerik türü: {TON_ETIKETLERI[ton]}\n\n{durum}")

@@ -468,17 +468,20 @@ class DeliveryLedger:
 def delivery_context_from_env():
     """Return (ledger, lease validator), or None outside a scheduled AUTO task."""
     task_id = os.environ.get("DELIVERY_TASK_ID", "").strip()
+    ledger_id = os.environ.get("DELIVERY_LEDGER_ID", "").strip() or task_id
     worker_id = os.environ.get("DELIVERY_WORKER_ID", "").strip()
     lease_token = os.environ.get("DELIVERY_LEASE_TOKEN", "").strip()
     queue_root = os.environ.get("DELIVERY_QUEUE_ROOT", "").strip()
-    if not all((task_id, worker_id, lease_token, queue_root)):
+    if not all((task_id, ledger_id, worker_id, lease_token, queue_root)):
         return None
     from core.production_scheduler import ProductionScheduler
 
     scheduler = ProductionScheduler(
         root=queue_root, max_concurrent=1, auto_reserved_slots=0, lease_seconds=180.0,
     )
-    ledger = DeliveryLedger(queue_root, task_id)
+    # Delivery identity may outlive one scheduler attempt (controlled Stage E
+    # retries), but fencing must always validate the current scheduler task id.
+    ledger = DeliveryLedger(queue_root, ledger_id)
     return ledger, lambda: scheduler.lease_is_valid(task_id, worker_id, lease_token)
 
 

@@ -23,6 +23,42 @@ def _task(scheduler, task_id, mode, created=None, stage=None):
     )
 
 
+def test_active_manual_session_task_query_matches_queued_and_running_only(tmp_path):
+    scheduler = ProductionScheduler(tmp_path, max_concurrent=2, auto_reserved_slots=1)
+    scheduler.enqueue(
+        task_id="manual-queued", session_id="target-session", chat_id="42",
+        mode="MANUEL", stage="A",
+    )
+    scheduler.enqueue(
+        task_id="manual-running", session_id="target-session", chat_id="42",
+        mode="MANUEL", stage="B",
+    )
+    scheduler.enqueue(
+        task_id="other-session", session_id="other-session", chat_id="42",
+        mode="MANUEL", stage="C",
+    )
+    scheduler.enqueue(
+        task_id="auto-task", session_id="target-session", chat_id="42",
+        mode="AUTO", stage="PIPELINE",
+    )
+
+    assert scheduler.has_active_manual_session_tasks("target-session") is True
+    running = scheduler.claim_next("worker")
+    assert running["task_id"] == "auto-task"  # AUTO priority remains unchanged
+    scheduler.complete(running["task_id"], "worker", running["lease_token"])
+    assert scheduler.has_active_manual_session_tasks("target-session") is True
+
+    manual = scheduler.claim_next("worker-2")
+    assert manual["task_id"] == "manual-queued"
+    assert scheduler.has_active_manual_session_tasks("target-session") is True
+    scheduler.complete(manual["task_id"], "worker-2", manual["lease_token"])
+    assert scheduler.has_active_manual_session_tasks("target-session") is True
+    final_manual = scheduler.claim_next("worker-3")
+    assert final_manual["task_id"] == "manual-running"
+    assert scheduler.has_active_manual_session_tasks("target-session") is True
+    scheduler.complete(final_manual["task_id"], "worker-3", final_manual["lease_token"])
+    assert scheduler.has_active_manual_session_tasks("target-session") is False
+
 def test_auto_is_claimed_before_older_manual_and_each_mode_is_fifo(tmp_path):
     scheduler = ProductionScheduler(tmp_path, max_concurrent=3, auto_reserved_slots=1)
     _task(scheduler, "m1", "MANUEL", created=1)

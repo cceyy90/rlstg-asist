@@ -477,3 +477,577 @@ def test_buton_kuyruga_alma_hatasinda_pending_kaybi_yasanmaz(monkeypatch):
     })
 
     assert "78" in bekleyen, "enqueue başarısızsa PENDING silinmemeli"
+
+
+def test_manual_secimi_ayni_durable_worker_uzerinden_a_asamasina_kuyruklanir(monkeypatch):
+    pending = {"91": {"chat_id": 42, "update_id": "91", "type": "video",
+                      "file_id": "FILE", "filename": "video.mp4", "file_size": 100,
+                      "note": "Fiyatı özellikle doğrula.", "created": time.time()}}
+    saved = []
+    enqueued = []
+
+    class PayloadStore:
+        def put(self, task_id, payload):
+            saved.append((task_id, dict(payload)))
+
+    class Scheduler:
+        def enqueue(self, **kwargs):
+            enqueued.append(kwargs)
+
+        def snapshot(self):
+            return {"queued_manual": 1, "running_manual": 0}
+
+    monkeypatch.setattr(vds_bot, "PENDING", pending)
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (Scheduler(), PayloadStore(), "worker"))
+    monkeypatch.setattr(vds_bot, "api", lambda *_a, **_k: True)
+    monkeypatch.setattr(vds_bot, "edit", lambda *_a, **_k: None)
+
+    vds_bot.buton_isle({
+        "id": "manual-callback", "data": "manual:dengeli:91",
+        "message": {"chat": {"id": 42}, "message_id": 901},
+    })
+
+    assert saved[0][1]["mode"] == "MANUEL"
+    assert saved[0][1]["stage"] == "A"
+    assert saved[0][1]["note"] == "Fiyatı özellikle doğrula."
+    assert enqueued[0]["mode"] == "MANUEL" and enqueued[0]["stage"] == "A"
+    assert "91" not in pending
+
+
+def test_manual_stage_worker_uses_existing_single_slot_child_and_lease(monkeypatch):
+    captured = {}
+
+    def fake_worker(env, **kwargs):
+        captured["env"] = env
+        captured["kwargs"] = kwargs
+        return 0
+
+    monkeypatch.setattr(vds_bot, "_worker_calistir", fake_worker)
+    result = vds_bot._manual_job_calistir({
+        "chat_id": 42, "update_id": "123", "type": "text", "text": "run",
+        "tone": "dengeli", "mode": "MANUEL", "stage": "B",
+        "action": "script_generate", "session_id": "a" * 32,
+    }, lease_context={
+        "task_id": "manual-task", "worker_id": "worker", "lease_token": "lease",
+        "scheduler": object(),
+    })
+    assert result == 0
+    assert captured["env"]["CONTROLLED_STAGE"] == "B"
+    assert captured["env"]["CONTROLLED_SESSION_ID"] == "a" * 32
+    assert captured["env"]["DELIVERY_TASK_ID"] == "manual-task"
+    assert captured["kwargs"]["komut"][-1] == "telegram.controlled_pipeline_worker"
+
+
+def test_durable_recovery_preserves_manual_mode_and_stage(monkeypatch):
+    payload = {
+        "type": "text", "text": "not", "chat_id": 42, "update_id": "222",
+        "tone": "dengeli", "mode": "MANUEL", "stage": "C",
+        "session_id": "b" * 32, "action": "audio_qa_cover",
+    }
+    enqueued = []
+
+    class PayloadStore:
+        def list(self):
+            return [("manual-recovery", payload)]
+
+        def _path(self, _task_id):
+            class P:
+                def stat(self):
+                    import os
+                    return os.stat(__file__)
+            return P()
+
+    class Scheduler:
+        def get(self, _task_id):
+            raise vds_bot.TaskNotFound("missing")
+
+        def enqueue(self, **kwargs):
+            enqueued.append(kwargs)
+
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (Scheduler(), PayloadStore(), "worker"))
+    vds_bot._recover_durable_payloads()
+    assert enqueued == [{
+        "task_id": "manual-recovery", "session_id": "b" * 32,
+        "chat_id": 42, "mode": "MANUEL", "stage": "C",
+    }]
+
+
+def test_controlled_text_reply_becomes_stage_note_not_a_new_auto_job(monkeypatch):
+    queued = []
+    manifest = {
+        "session_id": "c" * 32, "revision": 7, "chat_id": "42", "status": "METIN_ONAYI_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True, "awaiting_input": "script_feedback"},
+    }
+
+    class Store:
+        def active_session(self, _chat_id):
+            return dict(manifest)
+
+        def set_interaction_state(self, _session_id, _revision, value):
+            if value is None:
+                manifest["metadata"].pop("awaiting_input", None)
+            else:
+                manifest["metadata"]["awaiting_input"] = value
+            return dict(manifest)
+
+        def read(self, _session_id):
+            return dict(manifest)
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "_enqueue_manual_task", lambda *a, **k: queued.append((a, k, manifest["metadata"].get("awaiting_input"))))
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
+    consumed = vds_bot._controlled_text_input(42, {"message_id": 123, "text": "Fiyatı güncelle, DUO doğallığını koru."})
+    assert consumed is True
+    assert queued[0][0][2:4] == ("B", "script_ai")
+    assert queued[0][1]["note"] == "Fiyatı güncelle, DUO doğallığını koru."
+    assert queued[0][2] is None
+    assert "awaiting_input" not in manifest["metadata"]
+
+
+def test_controlled_session_unprompted_text_falls_through_to_auto_intake(monkeypatch):
+    manifest = {
+        "session_id": "d" * 32, "revision": 3, "chat_id": "42", "status": "HIKAYE_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+    }
+
+    class Store:
+        def active_session(self, _chat_id):
+            return manifest
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    messages = []
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: messages.append(text))
+    assert vds_bot._controlled_text_input(42, {"text": "https://example.com/new-auto-input"}) is False
+    assert messages == []
+
+
+
+def test_controlled_text_input_keeps_awaiting_state_when_enqueue_fails(monkeypatch):
+    manifest = {
+        "session_id": "e" * 32, "revision": 4, "chat_id": "42",
+        "status": "METIN_ONAYI_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True, "awaiting_input": "script_feedback"},
+    }
+    calls = []
+
+    class Store:
+        def active_session(self, _chat_id):
+            return dict(manifest)
+
+        def read(self, _session_id):
+            return dict(manifest)
+
+        def set_interaction_state(self, _session_id, _revision, value):
+            calls.append(value)
+            if value is None:
+                manifest["metadata"].pop("awaiting_input", None)
+            else:
+                manifest["metadata"]["awaiting_input"] = value
+            return dict(manifest)
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "_enqueue_manual_task",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("queue unavailable")))
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
+    assert vds_bot._controlled_text_input(42, {"message_id": 456, "text": "Daha kısa yaz."}) is True
+    assert manifest["metadata"].get("awaiting_input") == "script_feedback"
+    assert calls == [None, "script_feedback"]
+
+
+def test_controlled_text_input_rejects_stale_waiting_state(monkeypatch):
+    manifest = {
+        "session_id": "f" * 32, "revision": 5, "chat_id": "42",
+        "status": "KAPAK_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True, "awaiting_input": "script_manual"},
+    }
+    messages = []
+
+    class Store:
+        def active_session(self, _chat_id):
+            return dict(manifest)
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_k: messages.append(text))
+    assert vds_bot._controlled_text_input(42, {"text": "Yanlış aşama girdisi."}) is True
+    assert messages and "geçerli aşamada" in messages[0]
+
+
+def test_manual_enqueue_task_id_is_deterministic(monkeypatch):
+    enqueued = []
+
+    class PayloadStore:
+        def put(self, task_id, _payload):
+            enqueued.append(("payload", task_id))
+
+    class Scheduler:
+        def enqueue(self, **kwargs):
+            enqueued.append(("queue", kwargs["task_id"]))
+
+    monkeypatch.setattr(vds_bot, "_scheduler_components",
+                        lambda: (Scheduler(), PayloadStore(), "worker"))
+    monkeypatch.setattr(vds_bot, "SCHEDULER_WAKE", type("Wake", (), {"set": lambda self: None})())
+    first = vds_bot._enqueue_manual_task(42, "a" * 32, "B", "script_generate", update_id=999)
+    second = vds_bot._enqueue_manual_task(42, "a" * 32, "B", "script_generate", update_id=999)
+    assert first == second
+
+
+def test_manual_stage_e_payload_uses_stable_delivery_ledger_id(monkeypatch):
+    payloads = []
+
+    class PayloadStore:
+        def put(self, _task_id, payload):
+            payloads.append(dict(payload))
+
+    class Scheduler:
+        def enqueue(self, **_kwargs):
+            pass
+
+    monkeypatch.setattr(vds_bot, "_scheduler_components",
+                        lambda: (Scheduler(), PayloadStore(), "worker"))
+    monkeypatch.setattr(vds_bot, "SCHEDULER_WAKE", type("Wake", (), {"set": lambda self: None})())
+    vds_bot._enqueue_manual_task(42, "a" * 32, "E", "render_delivery", update_id=100)
+    vds_bot._enqueue_manual_task(42, "a" * 32, "E", "render_delivery", update_id=101)
+    assert payloads[0]["delivery_task_id"] == payloads[1]["delivery_task_id"] == f"controlled_{'a' * 32}_E"
+
+
+def test_story_approval_enqueue_failure_rolls_manifest_back_to_approval_stage(monkeypatch):
+    sid = "b" * 32
+    manifest = {
+        "session_id": sid, "revision": 9, "chat_id": "42", "status": "HIKAYE_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+        "artifacts": {"story": {"sha256": "a" * 64}},
+    }
+
+    class Store:
+        def read(self, _session_id):
+            return manifest
+
+        def transition(self, _session_id, _revision, status):
+            manifest["status"] = status
+            manifest["revision"] += 1
+            return manifest
+
+    class Flow:
+        def __init__(self, _store):
+            pass
+
+        def approve_story(self, _session_id, _revision):
+            manifest["status"] = "B_KUYRUKTA"
+            manifest["revision"] += 1
+            return manifest
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
+    monkeypatch.setattr(vds_bot, "_enqueue_manual_task",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("queue down")))
+    monkeypatch.setattr(vds_bot, "api", lambda *_a, **_k: None)
+    monkeypatch.setattr(vds_bot, "edit", lambda *_a, **_k: None)
+    monkeypatch.setattr(vds_bot, "log", lambda *_a, **_k: None)
+    from core import controlled_pipeline
+    monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
+
+    vds_bot._controlled_callback({
+        "id": "callback-1", "data": f"ctl:story_ok:{sid}:{'a' * 16}",
+        "message": {"message_id": 77, "chat": {"id": 42}},
+    })
+    assert manifest["status"] == "HIKAYE_BEKLIYOR"
+
+
+
+
+def test_controlled_callback_rejects_stale_script_approval(monkeypatch):
+    sid = "c" * 32
+    manifest = {
+        "session_id": sid, "revision": 4, "chat_id": "42",
+        "status": "METIN_ONAYI_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+        "artifacts": {"text": {"sha256": "b" * 64}},
+    }
+    responses = []
+
+    class Store:
+        def read(self, _session_id):
+            return manifest
+
+    class Flow:
+        def __init__(self, _store):
+            pass
+
+        def approve_script(self, *_args):
+            pytest.fail("Eski onay düğmesi senaryoyu onaylamamalı")
+
+    from core import controlled_pipeline
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
+    monkeypatch.setattr(vds_bot, "api", lambda method, params=None, **_kwargs: responses.append((method, params)))
+    monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
+
+    vds_bot._controlled_callback({
+        "id": "stale-callback",
+        "data": f"ctl:script_ok:{sid}:{'a' * 16}",
+        "message": {"message_id": 88, "chat": {"id": 42}},
+    })
+
+    assert responses
+    assert "eski" in responses[-1][1]["text"].lower()
+
+
+def test_controlled_error_buttons_are_available_in_parent_bot():
+    sid = "a" * 32
+    assert vds_bot._button("Metni düzelt", "script_manual", sid) == {
+        "text": "Metni düzelt",
+        "callback_data": f"ctl:script_manual:{sid}",
+    }
+
+
+def test_scrub_masks_telegram_bot_urls_bearer_and_query_credentials(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:test-only-token-value")
+    value = (
+        "https://api.telegram.org/bot987654321:another-secret-token/sendMessage "
+        "Authorization: Bearer bearer-secret ?key=query-secret API_KEY=plain-secret"
+    )
+    redacted = vds_bot._scrub(value)
+    for secret in ("another-secret-token", "bearer-secret", "query-secret", "plain-secret"):
+        assert secret not in redacted
+    assert "[REDACTED]" in redacted
+
+
+def test_manual_script_explicit_solo_female_overrides_legacy_charon():
+    from core.manual_script import parse_manual_script
+
+    parsed = parse_manual_script(
+        "KADIN: Bu metin kadın sesiyle okunmalı.",
+        "SOLO_FEMALE",
+        legacy_voice="Charon",
+    )
+    assert parsed["script_state"]["segments"][0]["speaker"] == "female"
+
+
+
+def test_controlled_cancel_closes_a_waiting_manual_session(monkeypatch):
+    manifest = {
+        "session_id": "d" * 32, "revision": 8, "chat_id": "42",
+        "status": "HIKAYE_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+    }
+    messages = []
+
+    class Store:
+        def active_session(self, _chat_id):
+            return manifest
+
+        def transition(self, _session_id, _revision, status, error=None):
+            manifest["status"] = status
+            manifest["last_error"] = error
+            return manifest
+
+    class Scheduler:
+        def has_active_manual_session_tasks(self, _session_id):
+            return False
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (Scheduler(), None, "worker"))
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: messages.append(text))
+
+    vds_bot._controlled_cancel(42)
+
+    assert manifest["status"] == "IPTAL"
+    assert messages and "iptal edildi" in messages[0].lower()
+
+
+def test_controlled_cancel_offers_explicit_resolution_for_ambiguous_delivery(monkeypatch):
+    manifest = {
+        "session_id": "e" * 32, "revision": 9, "chat_id": "42",
+        "status": "TESLIM_BELIRSIZ",
+        "metadata": {"controlled_pipeline": True},
+    }
+    messages = []
+
+    class Store:
+        def active_session(self, _chat_id):
+            return manifest
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(
+        vds_bot, "send",
+        lambda _chat, text, **kwargs: messages.append((text, kwargs.get("reply_markup"))),
+    )
+
+    vds_bot._controlled_cancel(42)
+
+    keyboard = messages[0][1]["inline_keyboard"]
+    callbacks = [button["callback_data"] for row in keyboard for button in row]
+    assert callbacks == [
+        f"ctl:resolve_delivered:{'e' * 32}",
+        f"ctl:resolve_not_delivered:{'e' * 32}",
+    ]
+
+
+def test_controlled_callback_resolves_ambiguous_delivery(monkeypatch):
+    sid = "f" * 32
+    manifest = {
+        "session_id": sid, "revision": 5, "chat_id": "42",
+        "status": "TESLIM_BELIRSIZ",
+        "metadata": {"controlled_pipeline": True},
+    }
+    edits = []
+
+    class Store:
+        def read(self, _session_id):
+            return manifest
+
+        def resolve_ambiguous_delivery(self, _session_id, _revision, *, delivered):
+            manifest["status"] = "TESLIM_EDILDI" if delivered else "HATA_KALICI"
+            return manifest
+
+    class Flow:
+        def __init__(self, _store):
+            pass
+
+    from core import controlled_pipeline
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
+    monkeypatch.setattr(vds_bot, "api", lambda *_a, **_k: None)
+    monkeypatch.setattr(vds_bot, "edit", lambda _chat, _message, text: edits.append(text))
+    monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
+
+    vds_bot._controlled_callback({
+        "id": "resolve-callback",
+        "data": f"ctl:resolve_not_delivered:{sid}",
+        "message": {"message_id": 99, "chat": {"id": 42}},
+    })
+
+    assert manifest["status"] == "HATA_KALICI"
+    assert edits and "gerçekleşmediği" in edits[0]
+
+
+
+def test_video_without_text_caption_still_reaches_normal_intake(monkeypatch):
+    pending = {}
+    sent = []
+
+    monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
+    monkeypatch.setattr(vds_bot, "_controlled_text_input", lambda *_args: False)
+    monkeypatch.setattr(vds_bot, "parse_message", lambda _message, _uid: {
+        "type": "video", "file_id": "VIDEO", "filename": "video.mp4",
+        "file_size": 100, "note": "",
+    })
+    monkeypatch.setattr(vds_bot, "PENDING", pending)
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: sent.append(text))
+
+    vds_bot.mesaj_isle({
+        "update_id": 321,
+        "message": {"chat": {"id": 42}, "video": {"file_id": "VIDEO"}},
+    })
+
+    assert pending["321"]["type"] == "video"
+    assert sent and "Videonu aldım" in sent[0]
+
+
+
+def test_controlled_cancel_does_not_interrupt_a_running_stage(monkeypatch):
+    manifest = {
+        "session_id": "1" * 32, "revision": 10, "chat_id": "42",
+        "status": "A_CALISIYOR",
+        "metadata": {"controlled_pipeline": True},
+    }
+    messages = []
+
+    class Store:
+        def active_session(self, _chat_id):
+            return manifest
+
+        def transition(self, *_args, **_kwargs):
+            pytest.fail("Çalışan aşama iptal edilmemeli")
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: messages.append(text))
+
+    vds_bot._controlled_cancel(42)
+
+    assert manifest["status"] == "A_CALISIYOR"
+    assert messages and "şu anda iptal etmedim" in messages[0]
+
+
+
+def test_cover_error_approval_button_uses_current_artifact_token():
+    digest = "c" * 64
+    manifest = {"artifacts": {"cover": {"sha256": digest}}}
+    token = vds_bot._approval_token(manifest, "cover")
+    button = vds_bot._button("Kapağı onayla", "cover_ok", "a" * 32, token)
+    assert token == "c" * 16
+    assert button["callback_data"] == "ctl:cover_ok:" + ("a" * 32) + ":" + ("c" * 16)
+
+
+
+def test_controlled_cancel_defers_when_manual_session_task_is_queued_or_running(monkeypatch):
+    manifest = {
+        "session_id": "2" * 32, "revision": 11, "chat_id": "42",
+        "status": "HIKAYE_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+    }
+    messages = []
+
+    class Store:
+        def active_session(self, _chat_id):
+            return manifest
+
+        def transition(self, *_args, **_kwargs):
+            pytest.fail("Aktif MANUEL işi varken oturum iptal edilmemeli")
+
+    class Scheduler:
+        def has_active_manual_session_tasks(self, session_id):
+            assert session_id == manifest["session_id"]
+            return True
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (Scheduler(), None, "worker"))
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: messages.append(text))
+    vds_bot._controlled_cancel(42)
+
+    assert manifest["status"] == "HIKAYE_BEKLIYOR"
+    assert messages and "kuyrukta veya çalışan" in messages[0]
+
+
+
+def test_script_approval_rejects_old_text_only_token_when_checkpoint_changes(monkeypatch):
+    sid = "7" * 32
+    text_hash = "a" * 64
+    checkpoint_hash = "b" * 64
+    manifest = {
+        "session_id": sid, "revision": 12, "chat_id": "42",
+        "status": "METIN_ONAYI_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+        "artifacts": {
+            "text": {"sha256": text_hash},
+            "script_checkpoint": {"sha256": checkpoint_hash},
+        },
+    }
+    responses = []
+
+    class Store:
+        def read(self, _session_id):
+            return manifest
+
+    class Flow:
+        def __init__(self, _store):
+            pass
+
+        def approve_script(self, *_args):
+            pytest.fail("Eski düz metin hash'i yeni konuşmacı yapısını onaylamamalı")
+
+    from core import controlled_pipeline
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
+    monkeypatch.setattr(vds_bot, "api", lambda method, params=None, **_kwargs: responses.append((method, params)))
+    monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
+
+    # Eski düğme yalnızca düz metin hash'ini taşıyor; checkpoint hash'i farklı.
+    vds_bot._controlled_callback({
+        "id": "old-script-approval",
+        "data": f"ctl:script_ok:{sid}:{text_hash[:16]}",
+        "message": {"message_id": 91, "chat": {"id": 42}},
+    })
+
+    assert responses
+    assert "eski" in responses[-1][1]["text"].lower()

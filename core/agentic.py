@@ -8,6 +8,7 @@ kapısıdır ve geçerli onay vermeden senaryo TTS/render aşamasına geçmez.
 Bu modül `core.pipeline`'ı İTHAL ETMEZ (pipeline bu modülden agentic_icerik_uretimi
 ve ortak yardımcılarını alır); import döngüsü oluşmaz.
 """
+import hashlib
 import json
 import os
 import re
@@ -1776,6 +1777,12 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
         baglam["hook_ajan_basarili"] = True
         baglam["dual_format_selection"] = False
         baglam["tts_measurements"] = list(approved_checkpoint.get("tts_measurements") or [])
+    manual_user_supplied = bool(
+        isinstance(approved_checkpoint, dict)
+        and approved_checkpoint.get("manual_user_supplied") is True
+    )
+    if manual_user_supplied and approved_checkpoint.get("critic", {}).get("status") != "manual_user_supplied":
+        raise ValueError("Manuel kullanıcı senaryosu checkpoint imzası doğrulanamadı.")
     tts_history = baglam.get("tts_measurements")
     if not isinstance(tts_history, list):
         tts_history = baglam["tts_measurements"] = []
@@ -2042,6 +2049,17 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             critic_durumu = dict(secim["selected"].get("critic") or {"status": "unverified", "reason": "missing_critic", "evaluations": 0})
             rhythm_check = secim["selected"].get("rhythm_check") or {"passed": True, "reason": "not_duo"}
             rhythm_failed = False
+        elif manual_user_supplied:
+            # The user explicitly approved this exact text. It bypasses AI Critic,
+            # but still passes deterministic rhythm, Fact Lock and QA gates.
+            critic_durumu = dict(onceki_critic_durumu)
+            rhythm_check = approved_checkpoint.get("rhythm_check")
+            if not isinstance(rhythm_check, dict):
+                rhythm_check = (
+                    _duo_ritim_kontrolu(script_state)
+                    if mod == "DUO" else {"passed": True, "reason": "not_duo"}
+                )
+            rhythm_failed = not bool(rhythm_check.get("passed", False))
         elif mod == "DUO" and strateji == "tts_tekrar":
             # Aynı onaylı metin için TTS tekrarı: yeni aday YOK, Writer YOK.
             # Kayıtlı onay bu metne aittir ve yeniden kullanılır.
@@ -2500,6 +2518,10 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
                 continue
             _konusma, stil = replik_tts_hazirla(text, seg.get("tts_tag"))
             text = _konusma or text
+            if manual_user_supplied:
+                preserved_style = str(seg.get("style") or "").strip()
+                if preserved_style and preserved_style not in stil:
+                    stil = f"{preserved_style}; {stil}".strip("; ")
             if mod == "SOLO_FEMALE":
                 speaker = "female"
             elif mod == "SOLO_MALE":
@@ -2512,6 +2534,9 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
         if soru:
             last_speaker = tts_segments[-1].get("speaker", "female") if tts_segments else "female"
             final_speaker = "male" if last_speaker == "female" else "female"
+            requested_question_speaker = str(script_state.get("yorum_tetikleyici_soru_speaker") or "").strip().lower()
+            if manual_user_supplied and requested_question_speaker in {"female", "male"}:
+                final_speaker = requested_question_speaker
             if mod == "SOLO_FEMALE":
                 final_speaker = "female"
             elif mod == "SOLO_MALE":
@@ -2566,6 +2591,17 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
         son_reels, son_duo_plan, son_duo_script = reels_state, duo_plan, duo_script
 
         if not tts_segments:
+            if manual_user_supplied:
+                # A malformed/tampered manual checkpoint must fail closed;
+                # never fall through to Writer and rewrite user-approved text.
+                duo_script = dict(duo_script or {})
+                duo_script["status"] = "quality_failed"
+                duo_script["quality_failure"] = {
+                    "reason": "manual_script_empty",
+                    "target": "DUO_SCRIPT_FAIL" if mod == "DUO" else "VOICEOVER_FAIL",
+                }
+                son_duo_script = duo_script
+                break
             if mod == "DUO" and duo_candidate_diagnostics:
                 failed_candidate = duo_candidate_diagnostics[-1]
                 reason = failed_candidate.get("rejection_reason") or "writer_empty_response"
@@ -2604,6 +2640,13 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             log("⚠️ Bağımsız kurtarma: kalite eşiği geçilmedi; güvenli fallback TTS'e uyarıyla gönderiliyor.")
         if secim is not None and secim.get("status") == "fallback_selected":
             gate_valid = fallback_valid
+        elif manual_user_supplied:
+            gate_valid = (
+                critic_durumu.get("status") == "manual_user_supplied"
+                and critic_durumu.get("approved") is True
+                and approved_checkpoint.get("manual_script_hash")
+                == hashlib.sha256(_senaryo_metni(script_state).encode("utf-8")).hexdigest()
+            )
         else:
             gate_valid = _critic_kayitli_onay_gecerli_mi(critic_durumu, mod=mod)
         if not gate_valid:
@@ -2626,6 +2669,17 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             sapma = abs(adet - hedef) / float(hedef or 1)
             if sapma <= VOICE_WORD_TOLERANCE_RATIO:
                 log(f'🎚️ Kelime sayısı aralık dışında ama tolerans içinde (sapma %{sapma*100:.0f} ≤ %{VOICE_WORD_TOLERANCE_RATIO*100:.0f}); yeniden yazım atlandı, video senkron katmanı dengeleyecek.')
+            elif manual_user_supplied:
+                # Never rewrite a user-approved manual script to chase the model's
+                # word target. Keep it verbatim and let the existing measured WAV /
+                # video-sync safety gate decide whether its real duration is usable.
+                duo_script["manual_word_count_warning"] = {
+                    "word_count": adet, "target_words": hedef,
+                    "minimum_words": minimum, "maximum_words": maksimum,
+                    "deviation_ratio": sapma,
+                    "resolution": "defer_to_measured_audio_sync_gate",
+                }
+                log("⚠️ Manuel metin kelime hedefinin dışında; metin değiştirilmeden TTS'e aktarılacak, gerçek WAV süresi mevcut senkron kapısında doğrulanacak.")
             elif deneme < VOICE_REGEN_MAX:
                 if adet < minimum:
                     # Kısa senaryo: sıfırdan yeniden yazım aynı kısa metni geri

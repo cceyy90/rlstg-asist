@@ -37,14 +37,15 @@ TRANSITIONS = {
     "A_KUYRUKTA": {"A_CALISIYOR"},
     "A_CALISIYOR": {"HIKAYE_BEKLIYOR", "ADAY_YOK", "HIKAYE_YOK"},
     "HIKAYE_BEKLIYOR": {"B_KUYRUKTA"},
-    "B_KUYRUKTA": {"B_CALISIYOR"},
+    "B_KUYRUKTA": {"B_CALISIYOR", "HIKAYE_BEKLIYOR"},
     "B_CALISIYOR": {"SENARYO_BEKLIYOR"},
     "SENARYO_BEKLIYOR": {"METIN_ONAYI_BEKLIYOR"},
     "METIN_ONAYI_BEKLIYOR": {"C_KUYRUKTA"},
-    "C_KUYRUKTA": {"C_CALISIYOR"},
+    "C_KUYRUKTA": {"C_CALISIYOR", "METIN_ONAYI_BEKLIYOR"},
     "C_CALISIYOR": {"KAPAK_BEKLIYOR", "QA_KALDI"},
+    "QA_KALDI": {"METIN_ONAYI_BEKLIYOR"},
     "KAPAK_BEKLIYOR": {"E_KUYRUKTA"},
-    "E_KUYRUKTA": {"E_CALISIYOR"},
+    "E_KUYRUKTA": {"E_CALISIYOR", "KAPAK_BEKLIYOR"},
     "E_CALISIYOR": {"TESLIM_HAZIR"},
     "TESLIM_HAZIR": {"GONDERILIYOR"},
     "GONDERILIYOR": {"TESLIM_EDILDI", "TESLIM_BELIRSIZ"},
@@ -372,6 +373,81 @@ class SessionManifestStore:
             manifest["approvals"] = {}
         return self._write_update(session_id, expected_revision, mutate)
 
+    def set_interaction_state(self, session_id: str, expected_revision: int,
+                              awaiting_input: str | None) -> dict[str, Any]:
+        """Persist Telegram's next expected user input without invalidating approvals."""
+        value = str(awaiting_input or "").strip() or None
+        allowed = {None, "story_feedback", "story_manual", "script_feedback",
+                   "script_manual", "cover_feedback"}
+        if value not in allowed:
+            raise ValueError("Unknown controlled interaction state.")
+
+        def mutate(manifest):
+            metadata = dict(manifest.get("metadata") or {})
+            if value is None:
+                metadata.pop("awaiting_input", None)
+            else:
+                metadata["awaiting_input"] = value
+            manifest["metadata"] = metadata
+            manifest["last_user_activity_at"] = time.time()
+        return self._write_update(session_id, expected_revision, mutate)
+
+    def update_stage_feedback(self, session_id: str, expected_revision: int,
+                              stage: str, note: str) -> dict[str, Any]:
+        """Persist one stage's feedback and invalidate only that stage's approval."""
+        stage = str(stage or "").strip().lower()
+        approval_key = {"story": "story", "script": "text", "cover": "cover"}.get(stage)
+        if approval_key is None:
+            raise ValueError("Unknown controlled stage feedback key.")
+        value = str(note or "").strip()
+        if not value:
+            raise ValueError("Stage feedback cannot be empty.")
+
+        def mutate(manifest):
+            metadata = dict(manifest.get("metadata") or {})
+            feedback = dict(metadata.get("stage_feedback") or {})
+            feedback[stage] = value
+            metadata["stage_feedback"] = feedback
+            manifest["metadata"] = metadata
+            manifest.setdefault("approvals", {}).pop(approval_key, None)
+            manifest["last_user_activity_at"] = time.time()
+        return self._write_update(session_id, expected_revision, mutate)
+
+    def clear_stage_feedback(self, session_id: str, expected_revision: int,
+                             stage: str) -> dict[str, Any]:
+        """Clear one stale user note without touching approvals or artifacts."""
+        stage = str(stage or "").strip().lower()
+        if stage not in {"story", "script", "cover"}:
+            raise ValueError("Unknown controlled stage feedback key.")
+
+        def mutate(manifest):
+            metadata = dict(manifest.get("metadata") or {})
+            feedback = dict(metadata.get("stage_feedback") or {})
+            feedback.pop(stage, None)
+            if feedback:
+                metadata["stage_feedback"] = feedback
+            else:
+                metadata.pop("stage_feedback", None)
+            manifest["metadata"] = metadata
+            manifest["last_user_activity_at"] = time.time()
+        return self._write_update(session_id, expected_revision, mutate)
+
+    def invalidate_artifacts(self, session_id: str, expected_revision: int,
+                             names: list[str], *, approvals: list[str] | None = None) -> dict[str, Any]:
+        """Forget selected derived artifact registrations without deleting files."""
+        clean_names = {str(name).strip() for name in names if str(name).strip()}
+        clean_approvals = {str(name).strip() for name in (approvals or []) if str(name).strip()}
+
+        def mutate(manifest):
+            artifacts = manifest.setdefault("artifacts", {})
+            for name in clean_names:
+                artifacts.pop(name, None)
+            approval_map = manifest.setdefault("approvals", {})
+            for name in clean_approvals:
+                approval_map.pop(name, None)
+            manifest["last_user_activity_at"] = time.time()
+        return self._write_update(session_id, expected_revision, mutate)
+
     def transition(self, session_id: str, expected_revision: int,
                    new_status: str, error: str | None = None) -> dict[str, Any]:
         if new_status not in STATES:
@@ -384,11 +460,23 @@ class SessionManifestStore:
             if new_status == "HATA_KURTARILABILIR":
                 if current == "HATA_KURTARILABILIR":
                     raise InvalidTransition("Oturum zaten kurtarılabilir hata durumunda.")
-                if current in {"GONDERILIYOR", "TESLIM_BELIRSIZ"}:
+                if current == "TESLIM_BELIRSIZ":
                     raise InvalidTransition("Belirsiz Telegram teslimatı otomatik yeniden denenemez.")
-                if current not in STATES - TERMINAL_STATES:
+                if current == "GONDERILIYOR":
+                    # Definite Telegram rejection is retried with the delivery
+                    # ledger. A local Stage E failure is recoverable only when
+                    # the worker explicitly classifies it as non-ambiguous.
+                    safe_error = str(error or "")
+                    if not (
+                        safe_error.startswith("Telegram teslimatı:")
+                        or safe_error.startswith("Kontrollü Stage E:")
+                    ):
+                        raise InvalidTransition("Gönderim aşaması yalnız kesin ret veya güvenli yerel Stage E hatasında kurtarılabilir.")
+                    manifest["resume_state"] = "E_CALISIYOR"
+                elif current in STATES - TERMINAL_STATES:
+                    manifest["resume_state"] = current
+                else:
                     raise InvalidTransition(current)
-                manifest["resume_state"] = current
             elif new_status == "HATA_KALICI":
                 if current in {"GONDERILIYOR", "TESLIM_BELIRSIZ"}:
                     raise InvalidTransition("Gönderim sonucu belirsizken kalıcı hata verip medyayı silme.")
@@ -466,6 +554,36 @@ class SessionManifestStore:
         if _is_terminal(updated["status"]):
             self._release_active_chat(updated["chat_id"], session_id)
             self.cleanup_media(session_id)
+        return updated
+
+    def resolve_ambiguous_delivery(
+        self, session_id: str, expected_revision: int, *, delivered: bool,
+    ) -> dict[str, Any]:
+        """Close an ambiguous Telegram delivery only after explicit operator confirmation."""
+        if type(delivered) is not bool:
+            raise ValueError("Teslimat sonucu açıkça True veya False olmalı.")
+
+        outcome = "delivered" if delivered else "not_delivered"
+        final_status = "TESLIM_EDILDI" if delivered else "HATA_KALICI"
+
+        def mutate(manifest):
+            if manifest.get("status") != "TESLIM_BELIRSIZ":
+                raise InvalidTransition("Yalnız belirsiz teslimat operatör onayıyla kapatılabilir.")
+            metadata = manifest.setdefault("metadata", {})
+            metadata["delivery_operator_resolution"] = {
+                "outcome": outcome,
+                "resolved_at": time.time(),
+            }
+            manifest["status"] = final_status
+            manifest["resume_state"] = None
+            manifest["last_error"] = (
+                None if delivered
+                else "Operatör Telegram teslimatının gerçekleşmediğini doğruladı."
+            )
+
+        updated = self._write_update(session_id, expected_revision, mutate)
+        self._release_active_chat(updated["chat_id"], session_id)
+        self.cleanup_media(session_id)
         return updated
 
     def _verified_text_artifact(self, manifest: dict[str, Any],

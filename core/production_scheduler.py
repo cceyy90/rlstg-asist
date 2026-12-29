@@ -443,6 +443,18 @@ class ProductionScheduler:
 
         return self._mutate(mutate)
 
+    def has_active_manual_session_tasks(self, session_id: str) -> bool:
+        """Return whether a MANUEL task for this session is queued or running."""
+        session_id = _safe_text(session_id, "session_id")
+        with self._locked():
+            tasks = self._read_unlocked()["tasks"].values()
+            return any(
+                task.get("mode") == "MANUEL"
+                and task.get("session_id") == session_id
+                and task.get("state") in {"queued", "running"}
+                for task in tasks
+            )
+
     def snapshot(self) -> dict[str, Any]:
         with self._locked():
             state = self._read_unlocked()

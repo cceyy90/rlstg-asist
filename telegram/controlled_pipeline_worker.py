@@ -1,0 +1,521 @@
+"""Single-slot worker for Telegram's explicitly controlled MANUEL flow."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+import requests
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _token():
+    return os.environ["TELEGRAM_BOT_TOKEN"]
+
+
+def _api(method: str, *, data=None, files=None, timeout=60):
+    response = requests.post(
+        f"https://api.telegram.org/bot{_token()}/{method}",
+        data=data or {}, files=files, timeout=timeout,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not payload.get("ok"):
+        raise RuntimeError(f"Telegram {method}: {str(payload.get('description') or '')[:180]}")
+    return payload.get("result")
+
+
+def _send(chat_id, text, keyboard=None):
+    data = {"chat_id": chat_id, "text": str(text or "")[:4096]}
+    if keyboard:
+        data["reply_markup"] = json.dumps(keyboard, ensure_ascii=False)
+    return _api("sendMessage", data=data)
+
+
+def _tracked_send(chat_id, text, keyboard, delivery_key, *, part_index=0, part_count=1):
+    from telegram.telegram_pipeline_worker import _delivery_context, _delivery_initialize_assets, _tracked_telegram_request
+    context = _delivery_context()
+    if context:
+        _delivery_initialize_assets({delivery_key: "pending"})
+        return _tracked_telegram_request(
+            "sendMessage",
+            data={"chat_id": chat_id, "text": str(text or ""),
+                  **({"reply_markup": json.dumps(keyboard, ensure_ascii=False)} if keyboard else {})},
+            timeout=60, delivery_key=delivery_key, part_index=part_index, part_count=part_count,
+        )
+    return _send(chat_id, text, keyboard)
+
+
+def _stage_output_already_delivered(context, key):
+    if not context:
+        return False
+    summary = context[0].summary()
+    status = ((summary.get("assets") or {}).get(key) or {}).get("status")
+    if status == "delivered":
+        return True
+    if status in {"ambiguous", "sending"}:
+        raise RuntimeError(f"{key} Telegram sonucu belirsiz; güvenlik için yeniden gönderilmeyecek.")
+    return False
+
+
+def _verify_existing_source(existing, source):
+    from core.session_manifest import sha256_file
+
+    expected_hash = str(existing.get("input_hash") or "")
+    if not expected_hash or sha256_file(source) != expected_hash:
+        raise RuntimeError(
+            "Bu sohbette başka bir MANUEL videonun oturumu açık. "
+            "Yeni video mevcut oturuma eklenmedi; önce açık oturumu tamamla, "
+            "ardından yeni videoyu tekrar gönder."
+        )
+
+
+def _approval_token(manifest, artifact_name):
+    record = (manifest.get("artifacts") or {}).get(artifact_name) or {}
+    digest = str(record.get("sha256") or "")
+    if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest.lower()):
+        raise RuntimeError(f"Güncel {artifact_name} onay özeti bulunamadı.")
+    return digest[:16]
+
+
+def _button(text, action, session_id, approval_token=None):
+    callback = f"ctl:{action}:{session_id}"
+    if approval_token:
+        callback += f":{approval_token}"
+    return {"text": text, "callback_data": callback}
+
+
+def _story_text(story):
+    editorial = story.get("editorial_state") or {}
+    lines = ["📚 HİKÂYE / EDİTORYAL SEÇİM", ""]
+    for label, key in (("Ana hikâye", "core_story"), ("Neden önemli", "why_it_matters"),
+                       ("Tartışma ekseni", "discussion_territory"),
+                       ("Seçim gerekçesi", "selection_rationale")):
+        value = str(editorial.get(key) or "").strip()
+        if value:
+            lines.extend([f"{label}: {value}", ""])
+    facts = editorial.get("primary_facts") or []
+    if facts:
+        lines.append("Doğrulanmış temel noktalar:")
+        for item in facts[:8]:
+            lines.append(f"• {item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)}")
+    return "\n".join(lines).strip()
+
+
+def _script_text(result):
+    plan = result.get("duo_plan") or {}
+    mode = str(plan.get("mode") or "DUO").upper()
+    duo = result.get("duo_script") or {}
+    segments = duo.get("segments") or []
+    if not segments:
+        return str(result.get("text") or "")
+    lines = ["🎙️ TAM SESLENDİRME METNİ", f"Ses modu: {mode}", ""]
+    for item in segments:
+        speaker = str(item.get("speaker") or "").lower()
+        label = "KADIN" if speaker == "female" else "ERKEK" if speaker == "male" else "SOLO"
+        tag = str(item.get("tts_tag") or "").strip()
+        style = str(item.get("style") or "").strip()
+        body = str(item.get("text") or "").strip()
+        if body:
+            lines.append(f"{label}{' [' + tag + ']' if tag else ''}: {body}")
+            if style:
+                lines.append(f"TTS_STYLE: {style}")
+    question = str(duo.get("yorum_tetikleyici_soru") or "").strip()
+    if question:
+        question_speaker = str(duo.get("yorum_tetikleyici_soru_speaker") or "").lower()
+        if question_speaker not in {"female", "male"}:
+            last_speaker = str((segments[-1] if segments else {}).get("speaker") or "female").lower()
+            question_speaker = "male" if last_speaker == "female" else "female"
+        if mode == "SOLO_FEMALE":
+            question_speaker = "female"
+        elif mode == "SOLO_MALE":
+            question_speaker = "male"
+        reader = "KADIN" if question_speaker == "female" else "ERKEK"
+        lines.extend(["", f"SORU: {question}", f"SORU_OKUYUCU: {reader}"])
+    return "\n".join(lines)
+
+
+def _send_long_text(chat_id, text, keyboard=None, *, delivery_key="controlled_stage_B"):
+    text = str(text or "")
+    chunks = [text[i:i + 3500] for i in range(0, len(text), 3500)] or ["Metin boş."]
+    from telegram.telegram_pipeline_worker import _delivery_context, _delivery_initialize_assets
+    context = _delivery_context()
+    if context:
+        _delivery_initialize_assets({delivery_key: "pending"})
+    for index, chunk in enumerate(chunks):
+        _tracked_send(
+            chat_id, chunk, keyboard if index == len(chunks) - 1 else None,
+            delivery_key, part_index=index, part_count=len(chunks),
+        )
+
+
+def _redact_error(value):
+    text = str(value or "")
+    patterns = (
+        (r"(?i)(https?://api\.telegram\.org/bot)\d+:[A-Za-z0-9_-]+", r"\1[REDACTED]"),
+        (r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+", r"\1[REDACTED]"),
+        (r"(?i)([?&](?:key|api_key|token|access_token)=)[^&\s]+", r"\1[REDACTED]"),
+        (r"(?i)(api[_-]?key|token|password|secret)(\s*[:=]\s*)[^\s,;]+", r"\1\2[REDACTED]"),
+        (r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b", "[REDACTED_BOT_TOKEN]"),
+    )
+    for pattern, replacement in patterns:
+        text = re.sub(pattern, replacement, text)
+    return text
+
+
+def _existing_render_package(flow, session_id, manifest, log):
+    """Return the already validated render on a delivery-only Stage E retry."""
+    if manifest.get("status") != "E_CALISIYOR":
+        return None
+    try:
+        # Reuse only while the original cover approval, QA binding and story context remain valid.
+        flow._require_artifact_approval(manifest, "cover", "cover")
+        flow._verify_cover_binding(manifest)
+        story = flow._load_json(session_id, "story")
+        flow._verify_story_context(manifest, story)
+        qa_state = flow._load_json(session_id, "qa_state")
+        if not flow._qa_state_passed(qa_state):
+            raise RuntimeError("Önceki render paketi güncel QA PASS doğrulamasını geçemedi.")
+        final_video = flow._artifact_path(manifest, "final_video")
+        payload = flow._load_json(session_id, "payload")
+        if final_video.is_file() and isinstance(payload, dict):
+            flow.store.transition(session_id, manifest["revision"], "TESLIM_HAZIR")
+            log("♻️ Önceki final video ve onay paketi doğrulandı; render tekrarlanmıyor.")
+            return final_video, payload
+    except Exception as exc:
+        log(f"Önceki final paket doğrulanamadı; render yeniden çalıştırılacak: {type(exc).__name__}")
+    return None
+
+
+def _send_cover(chat_id, result, session_id, store=None):
+    from telegram.telegram_pipeline_worker import _delivery_context, _delivery_initialize_assets, _tracked_telegram_request
+
+    cover = result.get("cover") or {}
+    selected = cover.get("selected") or {}
+    lines = ["🖼️ KAPAK ONAYI", ""]
+    for key, label in (("ust", "Üst başlık"), ("alt", "Alt başlık")):
+        if selected.get(key):
+            lines.append(f"{label}: {selected[key]}")
+    alternatives = cover.get("alternatives") or []
+    if alternatives:
+        lines.extend(["", "Alternatifler:"])
+        for index, item in enumerate(alternatives[:5], 1):
+            if isinstance(item, dict):
+                lines.append(f"{index}. {item.get('ust', '')} — {item.get('alt', '')}")
+            else:
+                lines.append(f"{index}. {item}")
+    text = "\n".join(lines)
+    approval_manifest = store.read(session_id)
+    keyboard = {"inline_keyboard": [[
+        _button("✅ Kapağı onayla", "cover_ok", session_id,
+                _approval_token(approval_manifest, "cover")),
+        _button("🤖 Notla yeniden hazırla", "cover_ai", session_id),
+    ]]}
+    preview = cover.get("visual_preview") or {}
+    image_record = result.get("manifest", {}).get("artifacts", {}).get("cover_preview_jpg") or {}
+    if store is None:
+        from core.session_manifest import SessionManifestStore
+        store = SessionManifestStore()
+    image_path = store._session_dir(session_id) / str(image_record.get("path") or "")
+    context = _delivery_context()
+    if context:
+        _delivery_initialize_assets({"controlled_stage_C": "pending"})
+    if preview and image_path.is_file() and context:
+        with image_path.open("rb") as handle:
+            _tracked_telegram_request(
+                "sendPhoto",
+                data={"chat_id": chat_id, "caption": text[:900],
+                      "reply_markup": json.dumps(keyboard, ensure_ascii=False)},
+                files={"photo": (image_path.name, handle, "image/jpeg")},
+                delivery_key="controlled_stage_C",
+            )
+    elif preview and image_path.is_file():
+        with image_path.open("rb") as handle:
+            _api("sendPhoto", data={"chat_id": chat_id, "caption": text[:900],
+                                    "reply_markup": json.dumps(keyboard, ensure_ascii=False)},
+                 files={"photo": (image_path.name, handle, "image/jpeg")})
+    else:
+        _tracked_send(chat_id, text, keyboard, "controlled_stage_C")
+
+
+def _main():
+    from core.controlled_pipeline import ControlledPipeline
+    from core.media import video_suresini_al
+    from core.router import SmartRouter
+    from core.session_manifest import SessionManifestStore
+    from telegram.telegram_pipeline_worker import _delivery_context
+    from telegram.delivery_ledger import start_lease_watchdog
+
+    delivery_context = _delivery_context()
+    if delivery_context:
+        start_lease_watchdog(delivery_context)
+        delivery_context[0].recover()
+    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+    stage = os.environ["CONTROLLED_STAGE"].upper()
+    action = os.environ.get("CONTROLLED_ACTION", "run").strip().lower()
+    session_id = os.environ.get("CONTROLLED_SESSION_ID", "").strip()
+    store = SessionManifestStore()
+    flow = ControlledPipeline(store)
+    router = SmartRouter()
+    log = lambda message, *_args, **_kwargs: print(str(message), flush=True)
+
+    if not session_id and stage == "A":
+        source = Path(os.environ["CONTROLLED_SOURCE_PATH"])
+        existing = store.active_session(chat_id)
+        if existing and (existing.get("metadata") or {}).get("controlled_pipeline") is True:
+            session_id = existing["session_id"]
+            status = existing.get("status")
+            _verify_existing_source(existing, source)
+            if status == "HATA_KURTARILABILIR":
+                if existing.get("resume_state") not in {"A_KUYRUKTA", "A_CALISIYOR"}:
+                    raise RuntimeError("Bu sohbette başka aşamada bekleyen MANUEL oturum var; önce onu tamamla.")
+                flow.resume(session_id, existing["revision"])
+            elif status not in {"A_KUYRUKTA", "A_CALISIYOR"}:
+                raise RuntimeError("Bu sohbette zaten etkin bir MANUEL oturum var; önce onu tamamla.")
+        else:
+            duration = video_suresini_al(str(source))
+            if not duration or duration <= 0:
+                raise RuntimeError("Video süresi güvenli biçimde okunamadı.")
+            session = flow.create_session(
+                chat_id, source, mime_type="video/mp4", sure_saniye=duration,
+                content_tone=os.environ.get("CONTENT_TONE", "dengeli"),
+                production_notes=os.environ.get("VIDEO_ANALYSIS_NOTE", ""),
+                legacy_voice="Autonoe", reserve_bytes=0,
+            )
+            session_id = session["session_id"]
+    if not session_id:
+        raise RuntimeError("Kontrollü oturum kimliği bulunamadı.")
+
+    manifest = store.read(session_id)
+    if manifest.get("chat_id") != str(chat_id):
+        raise RuntimeError("Kontrollü oturum bu Telegram sohbetine ait değil.")
+    stage_key = f"controlled_stage_{stage}"
+    if stage in {"A", "B", "C"} and _stage_output_already_delivered(delivery_context, stage_key):
+        return
+
+    if stage == "A":
+        if action == "story_ai":
+            result = flow.reevaluate_story(session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log)
+        elif action == "story_manual":
+            result = flow.set_manual_story(session_id, os.environ.get("CONTROLLED_NOTE", ""))
+        elif action == "run" and manifest.get("status") == "HIKAYE_BEKLIYOR":
+            result = {"story": flow._load_json(session_id, "story")}
+        else:
+            result = flow.run_story(session_id, router, log=log)
+        text = _story_text(result.get("story") or {})
+        approval_manifest = store.read(session_id)
+        keyboard = {"inline_keyboard": [
+            [_button("✅ Hikâyeyi onayla", "story_ok", session_id,
+                     _approval_token(approval_manifest, "story"))],
+            [_button("🤖 Notla yeniden değerlendir", "story_ai", session_id),
+             _button("✍️ Konuyu kendim yazacağım", "story_manual", session_id)],
+        ]}
+        _tracked_send(chat_id, text, keyboard, stage_key)
+        return
+
+    if stage == "B":
+        if action == "script_ai":
+            result = flow.reevaluate_script(session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log)
+        elif action == "script_manual":
+            result = flow.set_manual_script(session_id, os.environ.get("CONTROLLED_NOTE", ""))
+        elif action == "script_generate" and manifest.get("status") == "METIN_ONAYI_BEKLIYOR":
+            current = store.read(session_id)
+            result = {
+                "manifest": current, "text": flow._load_text(session_id, "text"),
+                "reels_state": flow._load_json(session_id, "reels_state"),
+                "duo_plan": flow._load_json(session_id, "duo_plan"),
+                "duo_script": flow._load_json(session_id, "duo_script"),
+            }
+        else:
+            result = flow.run_script(session_id, router, log)
+        approval_manifest = store.read(session_id)
+        keyboard = {"inline_keyboard": [
+            [_button("✅ Seslendirme metnini onayla", "script_ok", session_id,
+                     _approval_token(approval_manifest, "script_checkpoint"))],
+            [_button("🤖 Notla yeniden hazırla", "script_ai", session_id),
+             _button("✍️ Metni kendim düzenleyeceğim", "script_manual", session_id)],
+        ]}
+        _send_long_text(chat_id, _script_text(result), keyboard, delivery_key=stage_key)
+        return
+
+    if stage == "C":
+        if action == "cover_ai":
+            result = flow.reevaluate_cover(session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log)
+        elif action == "audio_qa_cover" and manifest.get("status") in {"KAPAK_BEKLIYOR", "QA_KALDI"}:
+            qa_state = flow._load_json(session_id, "qa_state")
+            if flow._qa_state_passed(qa_state):
+                result = {"manifest": manifest, "qa_pass": True, "cover": flow._load_json(session_id, "cover")}
+            else:
+                result = {"manifest": manifest, "qa_pass": False, "qa_state": qa_state}
+        else:
+            result = flow.run_audio_qa_cover(session_id, router, reserve_bytes=0, log=log)
+        if not result.get("qa_pass", True):
+            if action == "cover_ai":
+                _tracked_send(chat_id, "❌ Yeni kapak QA kontrolünden geçmedi. Başka bir notla yeniden değerlendirebilirsin; render kapalı.",
+                              {"inline_keyboard": [[_button("🤖 Kapak için yeni not gönder", "cover_ai", session_id)]]}, stage_key)
+            else:
+                _tracked_send(chat_id, "❌ QA geçişi onay vermedi. Render durduruldu. Senaryoyu notla yeniden hazırlatabilir veya elle düzeltebilirsin.",
+                              {"inline_keyboard": [[
+                                  _button("🤖 Senaryoyu notla düzelt", "script_ai", session_id),
+                                  _button("✍️ Senaryoyu elle düzenle", "script_manual", session_id),
+                              ]]}, stage_key)
+            return
+        _send_cover(chat_id, result, session_id, store=store)
+        return
+
+    if stage == "E":
+        manifest = store.read(session_id)
+        if manifest.get("status") in {"E_KUYRUKTA", "E_CALISIYOR"}:
+            reused = _existing_render_package(flow, session_id, manifest, log)
+            if reused is not None:
+                final_video, payload = reused
+            else:
+                result = flow.run_render(session_id, router, reserve_bytes=0, log=log)
+                final_video = Path(result["final_video"])
+                payload = result.get("payload") or {}
+        elif manifest.get("status") == "TESLIM_HAZIR":
+            final_video = flow._artifact_path(manifest, "final_video")
+            payload = flow._load_json(session_id, "payload")
+        elif manifest.get("status") == "GONDERILIYOR":
+            delivery_state = delivery_context[0].summary() if delivery_context else {"overall": "not_started"}
+            if delivery_state.get("overall") == "delivered":
+                current = store.read(session_id)
+                store.transition(session_id, current["revision"], "TESLIM_EDILDI")
+                return
+            delivery_assets = delivery_state.get("assets") or {}
+            uncertain = delivery_state.get("overall") == "ambiguous" or any(
+                (asset or {}).get("status") in {"ambiguous", "sending"}
+                for asset in delivery_assets.values()
+            )
+            if uncertain:
+                current = store.read(session_id)
+                store.transition(
+                    session_id, current["revision"], "TESLIM_BELIRSIZ",
+                    error="Önceki Telegram teslimatının sonucu belirsiz; tekrar gönderim engellendi.",
+                )
+                raise RuntimeError("Önceki Telegram teslimatı belirsiz; çift gönderimi önlemek için durduruldu.")
+            if delivery_state.get("overall") in {"partial", "failed"}:
+                current = store.read(session_id)
+                store.transition(
+                    session_id, current["revision"], "HATA_KURTARILABILIR",
+                    error="Telegram teslimatı: önceki kesin ret; yalnız eksik parçalar yeniden denenebilir.",
+                )
+                raise RuntimeError("Telegram bazı parçaları kesin olarak reddetti; güvenli yeniden deneme gerekli.")
+            final_video = flow._artifact_path(manifest, "final_video")
+            payload = flow._load_json(session_id, "payload")
+        elif manifest.get("status") == "TESLIM_EDILDI":
+            return
+        else:
+            raise RuntimeError(f"Teslimat aşaması beklenmeyen durumda: {manifest.get('status')}")
+
+        caption_state = payload.get("caption_state") or {}
+        caption = str(caption_state.get("reels_aciklamasi") or "").strip()
+        hashtags = caption_state.get("reels_hashtagleri") or []
+        if isinstance(hashtags, str):
+            hashtags = [hashtags]
+        if isinstance(hashtags, list) and hashtags:
+            caption = (caption + "\n\n" + " ".join(str(tag) for tag in hashtags)).strip()
+        from telegram.telegram_pipeline_worker import (
+            _delivery_initialize_assets, send_message, send_video,
+        )
+        caption_fits_video = len(caption.encode("utf-16-le")) // 2 <= 1024
+        video_caption = caption if caption_fits_video else ""
+        caption_parts = [] if caption_fits_video else [caption[i:i + 3500] for i in range(0, len(caption), 3500)]
+        if delivery_context:
+            _delivery_initialize_assets({
+                "controlled_final_video": "pending",
+                "controlled_caption": "pending" if caption_parts else "not_available",
+            })
+        current = store.read(session_id)
+        if current.get("status") != "GONDERILIYOR":
+            current = store.transition(session_id, current["revision"], "GONDERILIYOR")
+        try:
+            delivery_assets = (delivery_context[0].summary().get("assets") or {}) if delivery_context else {}
+            video_asset = delivery_assets.get("controlled_final_video") or {}
+            video_status = video_asset.get("status")
+            if video_status in {"ambiguous", "sending"}:
+                raise RuntimeError("Final video Telegram teslimatının sonucu belirsiz; tekrar gönderilmeyecek.")
+            if video_status != "delivered":
+                send_video(
+                    str(final_video), video_caption,
+                    delivery_key="controlled_final_video",
+                    allow_retry=video_status == "failed_definitive",
+                )
+            caption_asset = delivery_assets.get("controlled_caption") or {}
+            caption_status = caption_asset.get("status")
+            caption_parts_state = caption_asset.get("parts") or {}
+            if caption_parts and caption_status in {"ambiguous", "sending"}:
+                raise RuntimeError("Açıklama parçalarının Telegram teslimat sonucu belirsiz; tekrar gönderilmeyecek.")
+            for index, part in enumerate(caption_parts):
+                part_status = (caption_parts_state.get(str(index)) or {}).get("status")
+                if part_status == "delivered":
+                    continue
+                if part_status in {"ambiguous", "sending"}:
+                    raise RuntimeError(f"Açıklamanın {index + 1}. parçasının teslim sonucu belirsiz.")
+                send_message(
+                    part, delivery_key="controlled_caption", part_index=index,
+                    part_count=len(caption_parts),
+                    allow_retry=part_status == "failed_definitive",
+                )
+        except Exception as exc:
+            current = store.read(session_id)
+            if current.get("status") == "GONDERILIYOR":
+                summary = delivery_context[0].summary() if delivery_context else {"overall": "not_started"}
+                assets = summary.get("assets") or {}
+                ambiguous = bool(getattr(exc, "ambiguous", False)) or summary.get("overall") == "ambiguous" or any(
+                    (asset or {}).get("status") in {"ambiguous", "sending"}
+                    for asset in assets.values()
+                )
+                definite_rejection = any(
+                    (asset or {}).get("status") == "failed_definitive"
+                    for asset in assets.values()
+                )
+                if ambiguous:
+                    new_status = "TESLIM_BELIRSIZ"
+                    error = f"Telegram teslimatı belirsiz: {type(exc).__name__}"
+                elif definite_rejection:
+                    new_status = "HATA_KURTARILABILIR"
+                    error = f"Telegram teslimatı: {type(exc).__name__}"
+                else:
+                    new_status = "HATA_KURTARILABILIR"
+                    error = f"Kontrollü Stage E: {type(exc).__name__}"
+                store.transition(session_id, current["revision"], new_status, error=error)
+            raise
+        current = store.read(session_id)
+        store.transition(session_id, current["revision"], "TESLIM_EDILDI")
+        _send(chat_id, "✅ Reels üretildi ve Telegram'a teslim edildi.")
+        return
+
+    raise ValueError(f"Bilinmeyen kontrollü aşama: {stage}")
+
+
+def main():
+    try:
+        _main()
+    except Exception as exc:
+        # Child failures must leave a concise, redacted reason for the durable
+        # parent worker to show with the stage-specific recovery controls.
+        try:
+            from core.session_manifest import SessionManifestStore
+            store = SessionManifestStore()
+            session_id = os.environ.get("CONTROLLED_SESSION_ID", "").strip()
+            manifest = store.read(session_id) if session_id else store.active_session(os.environ.get("TELEGRAM_CHAT_ID", ""))
+            if manifest:
+                message = _redact_error(exc).replace("\n", " ").replace("\r", " ")
+                summary = f"{type(exc).__name__}: {message}"[:280]
+                store._write_update(
+                    manifest["session_id"], manifest["revision"],
+                    lambda current: current.update(last_error=summary),
+                )
+        except Exception:
+            pass
+        raise
+
+
+if __name__ == "__main__":
+    main()
