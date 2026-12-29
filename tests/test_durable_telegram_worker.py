@@ -16,6 +16,7 @@ from telegram.delivery_ledger import (
     DeliveryLedger,
     PayloadConflict,
     TaskPayloadStore,
+    start_lease_watchdog,
 )
 from telegram import telegram_pipeline_worker as pipeline_worker
 from telegram import vds_bot
@@ -181,3 +182,16 @@ def test_scheduler_recovery_never_restarts_an_ambiguous_delivery(monkeypatch, tm
     assert scheduler.released
     assert scheduler.released[0][1]["retry"] is False
     assert not scheduler.completed
+
+
+def test_child_watchdog_kills_orphaned_process_group(monkeypatch, tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_14")
+    killed = []
+    monkeypatch.setenv("DELIVERY_PARENT_PID", "999999")
+    monkeypatch.setattr("telegram.delivery_ledger.os.getppid", lambda: 1)
+    monkeypatch.setattr("telegram.delivery_ledger.os.killpg", lambda pgid, sig: killed.append((pgid, sig)))
+    watchdog = start_lease_watchdog((ledger, lambda: True), interval=0.01)
+    assert watchdog is not None
+    watchdog[1].join(timeout=1)
+    watchdog[0].set()
+    assert killed and killed[0][1] == __import__("signal").SIGKILL
