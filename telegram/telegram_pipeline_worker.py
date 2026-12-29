@@ -1797,17 +1797,22 @@ def _send_video_with_fallback(final_path: str, caption: str, log, warnings: list
         if exc.status_code == 413:
             log(f"⚠️ Telegram 413 (dosya çok büyük) alındı; ek sıkıştırma deneniyor: {msg[:180]}")
             warnings.append("⚠️ Telegram 413: gönderilen video limiti aştı; ek sıkıştırma deneniyor.")
+            # Compression preparation failure preserves the original 413. Once the
+            # fallback upload starts, its outcome must not be masked by that 413.
             try:
-                # Hedef, yapılandırılmış limitin kendisidir (varsayılan 45 MB; resmî
-                # sendVideo sınırı 50 MB ve multipart başlık payı bu tamponun içinde).
                 fallback_path = telegram_limitine_sigdir(final_path, log, limit_mb=_telegram_video_limit_mb())
-                if fallback_path and Path(fallback_path).exists() and fallback_path != final_path:
-                    log(f"🔁 Fallback sıkıştırma sonrası yeniden gönderiliyor: {dosya_boyutu_mb(fallback_path):.1f} MB")
+            except Exception as compression_exc:
+                log(f"⚠️ Fallback sıkıştırma hazırlanamadı: {compression_exc}")
+                raise
+            if fallback_path and Path(fallback_path).exists() and fallback_path != final_path:
+                log(f"🔁 Fallback sıkıştırma sonrası yeniden gönderiliyor: {dosya_boyutu_mb(fallback_path):.1f} MB")
+                try:
                     if context:
                         return send_video(fallback_path, caption, delivery_key="video", allow_retry=True)
                     return send_video(fallback_path, caption)
-            except Exception as exc2:
-                log(f"⚠️ Fallback sıkıştırma gönderimi de başarısız: {exc2}")
+                except Exception as fallback_exc:
+                    log(f"⚠️ Fallback video gönderimi başarısız: {fallback_exc}")
+                    raise
         raise
 
 
