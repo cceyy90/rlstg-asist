@@ -70,7 +70,7 @@ def test_gecici_klasor_hatasi_kullaniciya_mesaj_gonderir(monkeypatch):
     vds_bot.job_calistir({"chat_id": 42, "update_id": "1", "type": "text", "text": "x", "tone": "dengeli"})
     assert mesajlar, "kullanıcıya mesaj gönderilmeli"
     assert "Geçici çalışma klasörü oluşturulamadı" in mesajlar[0]
-    assert "disk" in mesajlar[0].lower()
+    assert "No space left on device" in mesajlar[0]
 
 
 def _yaslandir(yol, saniye):
