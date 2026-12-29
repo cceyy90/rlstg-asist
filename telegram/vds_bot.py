@@ -1202,7 +1202,7 @@ def _controlled_callback(callback):
         if manifest.get("chat_id") != str(chat_id) or (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
             raise ValueError("Oturum doğrulanamadı.")
         flow = ControlledPipeline(store)
-        approval_artifacts = {"story_ok": "story", "script_ok": "text", "cover_ok": "cover"}
+        approval_artifacts = {"story_ok": "story", "script_ok": "script_checkpoint", "cover_ok": "cover"}
         expected_artifact = approval_artifacts.get(action)
         if expected_artifact:
             record = (manifest.get("artifacts") or {}).get(expected_artifact) or {}
