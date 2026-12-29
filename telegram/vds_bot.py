@@ -117,6 +117,39 @@ def _recover_durable_payloads():
             log(f"Payload görev durumu doğrulanamadı ({task_id}): {type(exc).__name__}: {exc}")
 
 
+def _notify_exhausted_tasks():
+    """Notify once when expired leases exhaust the scheduler's retry budget."""
+    scheduler, payload_store, _worker_id = _scheduler_components()
+    for task_id, payload in payload_store.list():
+        try:
+            task = scheduler.get(task_id)
+        except Exception:
+            continue
+        if task.get("state") != "failed" or task.get("last_error") != "worker_lease_expired":
+            continue
+        try:
+            ledger = DeliveryLedger(TASK_QUEUE_ROOT, task_id)
+            summary = ledger.recover()
+            notice = summary.get("assets", {}).get("scheduler_failure_notice", {})
+            if notice.get("status") in {"delivered", "ambiguous", "sending"}:
+                continue
+            ledger.initialize_assets({"scheduler_failure_notice": "pending"})
+            ledger.begin("scheduler_failure_notice", 0, 1, lease_valid=lambda: True)
+            response = send(
+                payload.get("chat_id"),
+                "⚠️ Üretim görevi worker kesintileri nedeniyle 3 denemede tamamlanamadı. "
+                "İş verisi korundu; yeniden başlatmak için videoyu/metni tekrar gönderebilirsin.",
+            )
+            message_id = response.get("message_id") if isinstance(response, dict) else None
+            ledger.finish(
+                "scheduler_failure_notice", 0,
+                "delivered" if type(message_id) is int and message_id > 0 else "ambiguous",
+                message_id=message_id if type(message_id) is int and message_id > 0 else None,
+            )
+        except Exception as exc:
+            log(f"Başarısız görev bildirimi kaydedilemedi ({task_id}): {type(exc).__name__}")
+
+
 def _token():
     return os.environ["TELEGRAM_BOT_TOKEN"]
 
@@ -688,6 +721,7 @@ def isci():
         STATE["running"] = False
         try:
             task = scheduler.claim_next(worker_id)
+            _notify_exhausted_tasks()
             if task is None:
                 SCHEDULER_WAKE.wait(timeout=1)
                 SCHEDULER_WAKE.clear()
@@ -803,6 +837,7 @@ def main():
     api("deleteWebhook", {"drop_pending_updates": True})
     _scheduler_components()
     _recover_durable_payloads()
+    _notify_exhausted_tasks()
     threading.Thread(target=isci, name="isci", daemon=True).start()
     log("VDS botu başladı (long polling).")
     offset = None
