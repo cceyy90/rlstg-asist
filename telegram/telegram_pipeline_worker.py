@@ -1288,6 +1288,13 @@ def _telegram_report_parts(text, limit=TELEGRAM_TEXT_LIMIT):
         reserve = needed
 
 
+def _send_video_final_report(message_id, text, on_page_sent=None):
+    # Keep the legacy AUTO/test call signature unchanged when durable scheduling is off.
+    if _delivery_context():
+        return _send_final_report(message_id, text, on_page_sent=on_page_sent)
+    return _send_final_report(message_id, text)
+
+
 def _send_final_report(message_id, text, on_page_sent=None, delivery_key="final_report"):
     """Edit the progress message into report page one, then send later pages.
 
@@ -1966,7 +1973,7 @@ def process(path):
     result["telegram_delivery_status"] = dict(delivery_status)
     report_message_ids = []
     try:
-        sent_report_ids = _timed_action(log, "Telegram final rapor mesajı", lambda: _send_final_report(
+        sent_report_ids = _timed_action(log, "Telegram final rapor mesajı", lambda: _send_video_final_report(
             loading_id,
             _final_report(step_status, warnings, errors, result, tone_key,
                           kullanici_notu=user_video_note, timing=_worker_timing(log)),
