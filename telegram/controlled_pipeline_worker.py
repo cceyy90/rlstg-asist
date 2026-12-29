@@ -131,15 +131,38 @@ def _send_long_text(chat_id, text, keyboard=None, *, delivery_key="controlled_st
         )
 
 
+def _redact_error(value):
+    text = str(value or "")
+    patterns = (
+        (r"(?i)(https?://api\\.telegram\\.org/bot)\\d+:[A-Za-z0-9_-]+", r"\\1[REDACTED]"),
+        (r"(?i)(authorization\\s*[:=]\\s*bearer\\s+)[^\\s,;]+", r"\\1[REDACTED]"),
+        (r"(?i)([?&](?:key|api_key|token|access_token)=)[^&\\s]+", r"\\1[REDACTED]"),
+        (r"(?i)(api[_-]?key|token|password|secret)(\\s*[:=]\\s*)[^\\s,;]+", r"\\1\\2[REDACTED]"),
+        (r"\\b\\d{6,}:[A-Za-z0-9_-]{20,}\\b", "[REDACTED_BOT_TOKEN]"),
+    )
+    for pattern, replacement in patterns:
+        text = re.sub(pattern, replacement, text)
+    return text
+
+
 def _existing_render_package(flow, session_id, manifest, log):
     """Return the already validated render on a delivery-only Stage E retry."""
     if manifest.get("status") != "E_CALISIYOR":
         return None
     try:
+        # Reuse only while the original cover approval, QA binding and story context remain valid.
+        flow._require_artifact_approval(manifest, "cover", "cover")
+        flow._verify_cover_binding(manifest)
+        story = flow._load_json(session_id, "story")
+        flow._verify_story_context(manifest, story)
+        qa_state = flow._load_json(session_id, "qa_state")
+        if not flow._qa_state_passed(qa_state):
+            raise RuntimeError("Önceki render paketi güncel QA PASS doğrulamasını geçemedi.")
         final_video = flow._artifact_path(manifest, "final_video")
         payload = flow._load_json(session_id, "payload")
         if final_video.is_file() and isinstance(payload, dict):
-            log("♻️ Önceki final video doğrulandı; teslimat yeniden deneniyor, render tekrarlanmıyor.")
+            flow.store.transition(session_id, manifest["revision"], "TESLIM_HAZIR")
+            log("♻️ Önceki final video ve onay paketi doğrulandı; render tekrarlanmıyor.")
             return final_video, payload
     except Exception as exc:
         log(f"Önceki final paket doğrulanamadı; render yeniden çalıştırılacak: {type(exc).__name__}")
@@ -412,12 +435,26 @@ def _main():
         except Exception as exc:
             current = store.read(session_id)
             if current.get("status") == "GONDERILIYOR":
-                ambiguous = bool(getattr(exc, "ambiguous", False))
-                store.transition(
-                    session_id, current["revision"],
-                    "TESLIM_BELIRSIZ" if ambiguous else "HATA_KURTARILABILIR",
-                    error=f"Telegram teslimatı: {type(exc).__name__}",
+                summary = delivery_context[0].summary() if delivery_context else {"overall": "not_started"}
+                assets = summary.get("assets") or {}
+                ambiguous = bool(getattr(exc, "ambiguous", False)) or summary.get("overall") == "ambiguous" or any(
+                    (asset or {}).get("status") in {"ambiguous", "sending"}
+                    for asset in assets.values()
                 )
+                definite_rejection = any(
+                    (asset or {}).get("status") == "failed_definitive"
+                    for asset in assets.values()
+                )
+                if ambiguous:
+                    new_status = "TESLIM_BELIRSIZ"
+                    error = f"Telegram teslimatı belirsiz: {type(exc).__name__}"
+                elif definite_rejection:
+                    new_status = "HATA_KURTARILABILIR"
+                    error = f"Telegram teslimatı: {type(exc).__name__}"
+                else:
+                    new_status = "HATA_KURTARILABILIR"
+                    error = f"Kontrollü Stage E: {type(exc).__name__}"
+                store.transition(session_id, current["revision"], new_status, error=error)
             raise
         current = store.read(session_id)
         store.transition(session_id, current["revision"], "TESLIM_EDILDI")
@@ -439,10 +476,7 @@ def main():
             session_id = os.environ.get("CONTROLLED_SESSION_ID", "").strip()
             manifest = store.read(session_id) if session_id else store.active_session(os.environ.get("TELEGRAM_CHAT_ID", ""))
             if manifest:
-                message = re.sub(
-                    r"(?i)(api[_-]?key|token|password|secret)(\s*[:=]\s*)[^\s,;]+",
-                    r"\1\2[REDACTED]", str(exc),
-                ).replace("\n", " ").replace("\r", " ")
+                message = _redact_error(exc).replace("\\n", " ").replace("\\r", " ")
                 summary = f"{type(exc).__name__}: {message}"[:280]
                 store._write_update(
                     manifest["session_id"], manifest["revision"],
