@@ -1119,6 +1119,42 @@ def _controlled_store():
     return SessionManifestStore()
 
 
+def _controlled_cancel(chat_id):
+    """Cancel a waiting MANUEL session, or request explicit resolution if delivery is ambiguous."""
+    store = _controlled_store()
+    manifest = store.active_session(chat_id)
+    if not manifest or (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
+        send(chat_id, "Açık bir kontrollü MANUEL oturum bulunamadı.")
+        return
+    session_id = manifest["session_id"]
+    if manifest.get("status") == "TESLIM_BELIRSIZ":
+        keyboard = {"inline_keyboard": [[
+            {"text": "Teslim edildiğini doğruladım", "callback_data": f"ctl:resolve_delivered:{session_id}"},
+        ], [
+            {"text": "Teslim edilmediğini doğruladım", "callback_data": f"ctl:resolve_not_delivered:{session_id}"},
+        ]]}
+        send(
+            chat_id,
+            "⚠️ Telegram teslimatının sonucu belirsiz. Önce sohbeti kontrol et. "
+            "Yalnız gerçekten doğruladığın sonucu seç; seçim oturumu kapatacak.",
+            reply_markup=keyboard,
+        )
+        return
+    try:
+        store.transition(
+            session_id, manifest["revision"], "IPTAL",
+            error="Kullanıcı kontrollü MANUEL oturumu iptal etti.",
+        )
+    except Exception as exc:
+        send(
+            chat_id,
+            "⚠️ Oturum şu anda güvenle iptal edilemiyor. "
+            f"Aşama tamamlandıktan sonra tekrar dene. ({str(exc)[:160]})",
+        )
+        return
+    send(chat_id, "🛑 Kontrollü MANUEL oturum iptal edildi. Yeni bir iş başlatabilirsin.")
+
+
 def _controlled_callback(callback):
     from core.controlled_pipeline import ControlledPipeline
 
@@ -1200,6 +1236,16 @@ def _controlled_callback(callback):
                     store.transition(session_id, current["revision"], "KAPAK_BEKLIYOR")
                 raise
             edit(chat_id, message_id, "✅ Kapak onaylandı. Render ve teslimat kuyruğa alındı...")
+        elif action == "resolve_delivered":
+            resolved = store.resolve_ambiguous_delivery(
+                session_id, manifest["revision"], delivered=True,
+            )
+            edit(chat_id, message_id, "✅ Teslimatın gerçekleştiği operatör tarafından doğrulandı; oturum kapatıldı.")
+        elif action == "resolve_not_delivered":
+            resolved = store.resolve_ambiguous_delivery(
+                session_id, manifest["revision"], delivered=False,
+            )
+            edit(chat_id, message_id, "🛑 Teslimatın gerçekleşmediği operatör tarafından doğrulandı; oturum kapatıldı. Yeni video gönderebilirsin.")
         elif action == "resume":
             if manifest.get("status") == "HATA_KURTARILABILIR":
                 resumed = flow.resume(session_id, manifest["revision"])
@@ -1289,6 +1335,10 @@ def mesaj_isle(update):
         return
     if not chat_allowed(chat_id):
         send(chat_id, "⛔ Bu bot yalnızca yetkili sohbetlerde çalışır.")
+        return
+    command = str(message.get("text") or "").strip().split(maxsplit=1)[0].split("@", 1)[0].lower()
+    if command == "/kontrollu_iptal":
+        _controlled_cancel(chat_id)
         return
     if _controlled_text_input(chat_id, message):
         return
