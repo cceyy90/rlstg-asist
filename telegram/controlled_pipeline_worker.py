@@ -63,8 +63,19 @@ def _stage_output_already_delivered(context, key):
     return False
 
 
-def _button(text, action, session_id):
-    return {"text": text, "callback_data": f"ctl:{action}:{session_id}"}
+def _approval_token(manifest, artifact_name):
+    record = (manifest.get("artifacts") or {}).get(artifact_name) or {}
+    digest = str(record.get("sha256") or "")
+    if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest.lower()):
+        raise RuntimeError(f"Güncel {artifact_name} onay özeti bulunamadı.")
+    return digest[:16]
+
+
+def _button(text, action, session_id, approval_token=None):
+    callback = f"ctl:{action}:{session_id}"
+    if approval_token:
+        callback += f":{approval_token}"
+    return {"text": text, "callback_data": callback}
 
 
 def _story_text(story):
@@ -187,14 +198,16 @@ def _send_cover(chat_id, result, session_id, store=None):
             else:
                 lines.append(f"{index}. {item}")
     text = "\n".join(lines)
+    approval_manifest = store.read(session_id)
     keyboard = {"inline_keyboard": [[
-        _button("✅ Kapağı onayla", "cover_ok", session_id),
+        _button("✅ Kapağı onayla", "cover_ok", session_id,
+                _approval_token(approval_manifest, "cover")),
         _button("🤖 Notla yeniden hazırla", "cover_ai", session_id),
     ]]}
     preview = cover.get("visual_preview") or {}
     image_record = result.get("manifest", {}).get("artifacts", {}).get("cover_preview_jpg") or {}
     if store is None:
-        from core.session_manifest import SessionManifestStore
+        from core.session_manifest import SessionManifestStore, sha256_file
         store = SessionManifestStore()
     image_path = store._session_dir(session_id) / str(image_record.get("path") or "")
     context = _delivery_context()
@@ -245,6 +258,14 @@ def _main():
         if existing and (existing.get("metadata") or {}).get("controlled_pipeline") is True:
             session_id = existing["session_id"]
             status = existing.get("status")
+            existing_input_hash = str(existing.get("input_hash") or "")
+            incoming_input_hash = sha256_file(source)
+            if not existing_input_hash or incoming_input_hash != existing_input_hash:
+                raise RuntimeError(
+                    "Bu sohbette başka bir MANUEL videonun oturumu açık. "
+                    "Yeni video mevcut oturuma eklenmedi; önce açık oturumu tamamla, "
+                    "ardından yeni videoyu tekrar gönder."
+                )
             if status == "HATA_KURTARILABILIR":
                 if existing.get("resume_state") not in {"A_KUYRUKTA", "A_CALISIYOR"}:
                     raise RuntimeError("Bu sohbette başka aşamada bekleyen MANUEL oturum var; önce onu tamamla.")
@@ -282,8 +303,10 @@ def _main():
         else:
             result = flow.run_story(session_id, router, log=log)
         text = _story_text(result.get("story") or {})
+        approval_manifest = store.read(session_id)
         keyboard = {"inline_keyboard": [
-            [_button("✅ Hikâyeyi onayla", "story_ok", session_id)],
+            [_button("✅ Hikâyeyi onayla", "story_ok", session_id,
+                     _approval_token(approval_manifest, "story"))],
             [_button("🤖 Notla yeniden değerlendir", "story_ai", session_id),
              _button("✍️ Konuyu kendim yazacağım", "story_manual", session_id)],
         ]}
@@ -305,8 +328,10 @@ def _main():
             }
         else:
             result = flow.run_script(session_id, router, log)
+        approval_manifest = store.read(session_id)
         keyboard = {"inline_keyboard": [
-            [_button("✅ Seslendirme metnini onayla", "script_ok", session_id)],
+            [_button("✅ Seslendirme metnini onayla", "script_ok", session_id,
+                     _approval_token(approval_manifest, "text"))],
             [_button("🤖 Notla yeniden hazırla", "script_ai", session_id),
              _button("✍️ Metni kendim düzenleyeceğim", "script_manual", session_id)],
         ]}
