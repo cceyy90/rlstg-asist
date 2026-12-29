@@ -25,7 +25,11 @@ def parse_manual_script(text: str, mode: str, *, legacy_voice: str = "Autonoe") 
         raise ManualScriptError("Seslendirme metni boş olamaz.")
     mode = str(mode or "").strip().upper()
     if mode in {"SOLO", "SOLO_FEMALE", "SOLO_MALE"}:
-        speaker = "male" if mode == "SOLO_MALE" or str(legacy_voice).lower() == "charon" else "female"
+        # An explicit SOLO mode always wins over the legacy voice fallback.
+        speaker = "male" if mode == "SOLO_MALE" else (
+            "female" if mode == "SOLO_FEMALE" else
+            ("male" if str(legacy_voice).lower() == "charon" else "female")
+        )
         spoken_lines: list[str] = []
         question_lines: list[str] = []
         question_seen = False
