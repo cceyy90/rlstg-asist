@@ -140,9 +140,37 @@ def _script_text(result):
     return "\n".join(lines)
 
 
+def _controlled_text_chunks(text, limit=3500):
+    """Split Telegram text without exceeding its UTF-16 code-unit limit."""
+    if limit < 2:
+        raise ValueError("Telegram parça sınırı en az 2 olmalı.")
+    remaining = str(text or "")
+    chunks = []
+    while remaining:
+        units = 0
+        end = 0
+        for char in remaining:
+            size = 2 if ord(char) > 0xFFFF else 1
+            if units + size > limit:
+                break
+            units += size
+            end += 1
+        if end == 0:
+            raise ValueError("Telegram metni güvenli biçimde parçalanamadı.")
+        if end < len(remaining):
+            split_at = remaining.rfind("\n", 0, end + 1)
+            if split_at < end // 2:
+                split_at = remaining.rfind(" ", 0, end + 1)
+            if split_at > 0:
+                end = split_at
+        chunks.append(remaining[:end])
+        remaining = remaining[end:]
+    return chunks
+
+
 def _send_long_text(chat_id, text, keyboard=None, *, delivery_key="controlled_stage_B"):
     text = str(text or "")
-    chunks = [text[i:i + 3500] for i in range(0, len(text), 3500)] or ["Metin boş."]
+    chunks = _controlled_text_chunks(text) or ["Metin boş."]
     from telegram.telegram_pipeline_worker import _delivery_context, _delivery_initialize_assets
     context = _delivery_context()
     if context:
@@ -315,7 +343,7 @@ def _main():
             [_button("🤖 Notla yeniden değerlendir", "story_ai", session_id),
              _button("✍️ Konuyu kendim yazacağım", "story_manual", session_id)],
         ]}
-        _tracked_send(chat_id, text, keyboard, stage_key)
+        _send_long_text(chat_id, text, keyboard, delivery_key=stage_key)
         return
 
     if stage == "B":
@@ -425,7 +453,7 @@ def _main():
         )
         caption_fits_video = len(caption.encode("utf-16-le")) // 2 <= 1024
         video_caption = caption if caption_fits_video else ""
-        caption_parts = [] if caption_fits_video else [caption[i:i + 3500] for i in range(0, len(caption), 3500)]
+        caption_parts = [] if caption_fits_video else _controlled_text_chunks(caption)
         if delivery_context:
             _delivery_initialize_assets({
                 "controlled_final_video": "pending",
