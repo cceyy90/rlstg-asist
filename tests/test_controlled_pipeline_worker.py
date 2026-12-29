@@ -217,3 +217,26 @@ def test_controlled_text_chunks_preserve_content_with_utf16_safe_boundaries():
     assert "".join(chunks) == text
     assert len(chunks) > 1
     assert all(len(chunk.encode("utf-16-le")) // 2 <= 3500 for chunk in chunks)
+
+
+def test_long_story_text_uses_utf16_safe_chunks_and_keeps_keyboard_on_last_part(monkeypatch):
+    calls = []
+    monkeypatch.setitem(sys.modules, "telegram.telegram_pipeline_worker", SimpleNamespace(
+        _delivery_context=lambda: None,
+        _delivery_initialize_assets=lambda *_a, **_k: None,
+    ))
+    monkeypatch.setattr(
+        worker, "_tracked_send",
+        lambda chat, text, keyboard, key, **kwargs: calls.append((chat, text, keyboard, key, kwargs)),
+    )
+    text = "Hikâye 🙂 " * 500
+    keyboard = {"inline_keyboard": [[{"text": "Onayla"}]]}
+
+    worker._send_long_text(42, text, keyboard, delivery_key="controlled_stage_A")
+
+    assert "".join(item[1] for item in calls) == text
+    assert len(calls) > 1
+    assert all(len(item[1].encode("utf-16-le")) // 2 <= 3500 for item in calls)
+    assert all(item[2] is None for item in calls[:-1])
+    assert calls[-1][2] == keyboard
+    assert all(item[3] == "controlled_stage_A" for item in calls)
