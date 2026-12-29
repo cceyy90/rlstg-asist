@@ -255,3 +255,28 @@ def test_parent_heartbeat_renews_lease_during_child_execution(monkeypatch, tmp_p
     )
     assert result == 0
     assert renewals, "heartbeat should renew the lease while child work is active"
+
+
+def test_startup_recovers_payload_saved_before_scheduler_enqueue(monkeypatch, tmp_path):
+    store = TaskPayloadStore(tmp_path)
+    payload = {"chat_id": 42, "update_id": "18", "type": "text",
+               "text": "accepted text", "tone": "bilgi"}
+    store.put("tg_auto_42_18", payload)
+
+    class Scheduler:
+        def __init__(self):
+            self.enqueued = []
+
+        def get(self, _task_id):
+            raise vds_bot.TaskNotFound(_task_id)
+
+        def enqueue(self, **kwargs):
+            self.enqueued.append(kwargs)
+
+    scheduler = Scheduler()
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (scheduler, store, "worker"))
+    monkeypatch.setattr(vds_bot, "log", lambda *_a, **_k: None)
+    vds_bot._recover_durable_payloads()
+    assert len(scheduler.enqueued) == 1
+    assert scheduler.enqueued[0]["task_id"] == "tg_auto_42_18"
+    assert scheduler.enqueued[0]["mode"] == "AUTO"
