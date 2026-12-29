@@ -107,6 +107,15 @@ def _recover_durable_payloads():
                 payload_store.delete(task_id)
         except TaskNotFound:
             try:
+                payload_path = payload_store._path(task_id)
+                if time.time() - payload_path.stat().st_mtime >= DURABLE_TASK_RETENTION_SECONDS:
+                    payload_store.delete(task_id)
+                    try:
+                        DeliveryLedger(TASK_QUEUE_ROOT, task_id).delete()
+                    except Exception:
+                        pass
+                    log(f"Saklama süresi dolmuş sahipsiz payload temizlendi: {task_id}")
+                    continue
                 scheduler.enqueue(
                     task_id=task_id,
                     session_id=f"tg_{payload['update_id']}",
@@ -133,7 +142,7 @@ def _notify_exhausted_tasks():
             ledger = DeliveryLedger(TASK_QUEUE_ROOT, task_id)
             summary = ledger.recover()
             notice = summary.get("assets", {}).get("scheduler_failure_notice", {})
-            if notice.get("status") in {"delivered", "ambiguous", "sending"}:
+            if notice.get("status") in {"delivered", "ambiguous", "sending", "failed_definitive"}:
                 continue
             ledger.initialize_assets({"scheduler_failure_notice": "pending"})
             ledger.begin("scheduler_failure_notice", 0, 1, lease_valid=lambda: True)
@@ -444,6 +453,23 @@ def _eski_kalici_gorevleri_temizle(log_ekle=None):
         except Exception as exc:
             if callable(log_ekle):
                 log_ekle(f"Eski teslimat kaydı temizlenemedi ({task_id}): {type(exc).__name__}")
+    # A crash between queue pruning and artifact deletion must not leave
+    # orphan ledgers accumulating indefinitely.
+    delivery_root = TASK_QUEUE_ROOT / "delivery"
+    if delivery_root.exists() and not delivery_root.is_symlink():
+        for path in delivery_root.glob("*.json"):
+            if path.is_symlink() or time.time() - path.stat().st_mtime < DURABLE_TASK_RETENTION_SECONDS:
+                continue
+            try:
+                scheduler.get(path.stem)
+            except TaskNotFound:
+                try:
+                    DeliveryLedger(TASK_QUEUE_ROOT, path.stem).delete()
+                except Exception as exc:
+                    if callable(log_ekle):
+                        log_ekle(f"Sahipsiz teslimat kaydı temizlenemedi ({path.stem}): {type(exc).__name__}")
+            except Exception:
+                continue
     if task_ids and callable(log_ekle):
         log_ekle(f"🧹 {len(task_ids)} eski tamamlanmış/başarısız kuyruk kaydı temizlendi.")
     return len(task_ids)
@@ -839,7 +865,9 @@ def buton_isle(callback):
         )
     except Exception as exc:
         log(f"Kalıcı kuyruğa alma başarısız: {type(exc).__name__}: {exc}")
-        send(chat_id, "❌ İş kalıcı kuyruğa alınamadı. Seçimin kaybolmadı; lütfen aynı tonu tekrar seç.")
+        # Payload is intentionally retained: enqueue may have committed before
+        # a later fsync/error surfaced, and startup recovery is idempotent.
+        send(chat_id, "⚠️ Girdin güvenli biçimde kaydedildi ancak kuyruk onayı alınamadı. Servis kurtarma sırasında tekrar kuyruğa alacak; lütfen aynı videoyu/metni yeniden gönderme.")
         return
     with PENDING_LOCK:
         PENDING.pop(veri[2], None)
