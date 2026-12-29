@@ -195,3 +195,63 @@ def test_child_watchdog_kills_orphaned_process_group(monkeypatch, tmp_path):
     watchdog[1].join(timeout=1)
     watchdog[0].set()
     assert killed and killed[0][1] == __import__("signal").SIGKILL
+
+
+def test_worker_long_text_tracks_each_telegram_message(monkeypatch, tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_15")
+    ledger.initialize_assets({"caption": "pending"})
+    monkeypatch.setattr(pipeline_worker, "_DELIVERY_CONTEXT", (ledger, lambda: True))
+    ids = iter([401, 402])
+
+    def response(*_args, **_kwargs):
+        return _Response(payload={"ok": True, "result": {"message_id": next(ids)}})
+
+    monkeypatch.setattr(pipeline_worker.requests, "post", response)
+    sent = pipeline_worker._send_telegram_text("x" * 5000, "caption")
+    assert len(sent) == 2
+    summary = ledger.summary()
+    assert summary["overall"] == "delivered"
+    assert len(summary["assets"]["caption"]["parts"]) == 2
+
+
+def test_worker_http_5xx_is_ambiguous_not_retryable(monkeypatch, tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_16")
+    ledger.initialize_assets({"video": "pending"})
+    monkeypatch.setattr(pipeline_worker, "_DELIVERY_CONTEXT", (ledger, lambda: True))
+    monkeypatch.setattr(
+        pipeline_worker.requests, "post",
+        lambda *_a, **_k: _Response(ok=False, status_code=502, payload={"ok": False}),
+    )
+    with pytest.raises(pipeline_worker.TelegramDeliveryError):
+        pipeline_worker.send_message("video", delivery_key="video")
+    assert ledger.summary()["overall"] == "ambiguous"
+
+
+def test_parent_heartbeat_renews_lease_during_child_execution(monkeypatch, tmp_path):
+    job_dir = tmp_path / "heartbeat-job"
+    renewals = []
+    class Scheduler:
+        def renew(self, *args):
+            renewals.append(args)
+
+    def fake_mkdtemp(**_kwargs):
+        job_dir.mkdir()
+        return str(job_dir)
+
+    def fake_worker(_env, cancel_event=None):
+        assert cancel_event is not None
+        time.sleep(0.06)
+        return 0
+
+    monkeypatch.setattr(vds_bot.tempfile, "mkdtemp", fake_mkdtemp)
+    monkeypatch.setattr(vds_bot, "SCHEDULER_HEARTBEAT_SECONDS", 0.01)
+    monkeypatch.setattr(vds_bot, "_worker_calistir", fake_worker)
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
+    monkeypatch.setattr(vds_bot, "delete_message", lambda *_a, **_k: None)
+    result = vds_bot.job_calistir(
+        {"chat_id": 42, "update_id": "17", "type": "text", "text": "test", "tone": "dengeli"},
+        lease_context={"scheduler": Scheduler(), "task_id": "tg_auto_42_17",
+                       "worker_id": "worker", "lease_token": "lease"},
+    )
+    assert result == 0
+    assert renewals, "heartbeat should renew the lease while child work is active"
