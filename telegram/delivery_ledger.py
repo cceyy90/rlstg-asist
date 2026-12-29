@@ -114,7 +114,12 @@ class TaskPayloadStore:
     """Immutable, atomic task payloads stored separately from queue.json."""
 
     def __init__(self, queue_root: str | Path):
-        self.root = Path(queue_root) / "payloads"
+        queue_root = Path(queue_root)
+        if queue_root.is_symlink():
+            raise DeliveryLedgerError("Production queue root cannot be a symlink.")
+        self.root = queue_root / "payloads"
+        if self.root.is_symlink():
+            raise DeliveryLedgerError("Task payload directory cannot be a symlink.")
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def _path(self, task_id: str) -> Path:
@@ -183,7 +188,12 @@ class DeliveryLedger:
         if not isinstance(task_id, str) or not _TASK_RE.fullmatch(task_id):
             raise ValueError("Invalid task_id.")
         self.task_id = task_id
-        root = Path(queue_root) / "delivery"
+        queue_root = Path(queue_root)
+        if queue_root.is_symlink():
+            raise DeliveryLedgerError("Production queue root cannot be a symlink.")
+        root = queue_root / "delivery"
+        if root.is_symlink():
+            raise DeliveryLedgerError("Delivery directory cannot be a symlink.")
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._store = _LockedJson(root / f"{task_id}.json", root / f".{task_id}.lock")
 
