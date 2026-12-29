@@ -579,3 +579,36 @@ def test_durable_parent_failure_keeps_specific_reason_in_ledger(monkeypatch, tmp
     status = DeliveryLedger(tmp_path, "tg_auto_42_37").summary()["production_status"]
     assert status["status"] == "failed"
     assert "No space left on device" in status["error"]
+
+
+def test_terminal_retention_cleanup_removes_payload_and_ledger_only_for_expired_ids(monkeypatch, tmp_path):
+    task_id = "tg_auto_42_38"
+    store = TaskPayloadStore(tmp_path)
+    store.put(task_id, {"chat_id": 42, "update_id": "38", "type": "text",
+                        "text": "old task", "tone": "bilgi"})
+    ledger = DeliveryLedger(tmp_path, task_id)
+    ledger.initialize_assets({"final_report": "not_available"})
+    ledger.set_production_status("failed", error_type="RuntimeError")
+    ledger_path = ledger._store.path
+    assert store._path(task_id).exists()
+    assert ledger_path.exists()
+
+    class Scheduler:
+        def cleanup_terminal_tasks(self, *, retention_seconds):
+            assert retention_seconds == vds_bot.DURABLE_TASK_RETENTION_SECONDS
+            return [task_id]
+
+    monkeypatch.setattr(vds_bot, "_scheduler_components",
+                        lambda: (Scheduler(), store, "worker"))
+    assert vds_bot._eski_kalici_gorevleri_temizle() == 1
+    assert not store._path(task_id).exists()
+    assert not ledger_path.exists()
+
+
+def test_ledger_delete_preserves_lock_file_for_safe_future_locking(tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_39")
+    ledger.initialize_assets({"final_report": "not_available"})
+    path, lock_path = ledger._store.path, ledger._store.lock_path
+    ledger.delete()
+    assert not path.exists()
+    assert lock_path.exists()
