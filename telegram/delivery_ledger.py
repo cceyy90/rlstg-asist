@@ -423,6 +423,8 @@ class DeliveryLedger:
         lock_path = self._store.lock_path
         if path.is_symlink() or lock_path.is_symlink():
             raise DeliveryLedgerError("Delivery state paths cannot be symlinks.")
+        if not path.exists():
+            return
         with lock_path.open("a+b") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
