@@ -397,7 +397,7 @@ class DeliveryLedger:
             if error_type:
                 record["error_type"] = str(error_type)[:100]
             if error:
-                record["error"] = str(error).replace("\\n", " ")[:300]
+                record["error"] = str(error).replace("\r", " ").replace("\n", " ")[:300]
             state["production_status"] = record
             state["updated_at"] = time.time()
 
