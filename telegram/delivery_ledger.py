@@ -218,7 +218,8 @@ class DeliveryLedger:
         self._store = _LockedJson(root / f"{task_id}.json", root / f".{task_id}.lock")
 
     def _initial(self):
-        return {"schema_version": 1, "task_id": self.task_id, "assets": {}, "updated_at": time.time()}
+        return {"schema_version": 1, "task_id": self.task_id, "assets": {},
+                "report_update_status": {"status": "not_attempted"}, "updated_at": time.time()}
 
     def _validate(self, state):
         if (type(state.get("schema_version")) is not int or state.get("schema_version") != 1
@@ -364,6 +365,20 @@ class DeliveryLedger:
             state["updated_at"] = time.time()
         self._store.mutate(self._initial(), update)
 
+    def set_report_update_status(self, status: str, error_type: str | None = None) -> None:
+        if status not in {"not_attempted", "pending", "delivered", "failed", "ambiguous"}:
+            raise ValueError("Invalid report update status.")
+
+        def update(state):
+            self._validate(state)
+            record = {"status": status, "updated_at": time.time()}
+            if error_type:
+                record["error_type"] = str(error_type)[:100]
+            state["report_update_status"] = record
+            state["updated_at"] = time.time()
+
+        self._store.mutate(self._initial(), update)
+
     def recover(self) -> dict[str, Any]:
         """A crash after 'sending' is always ambiguous; never silently retry it."""
         def update(state):
@@ -382,7 +397,11 @@ class DeliveryLedger:
     def summary(self) -> dict[str, Any]:
         state = self._store.read(self._initial())
         self._validate(state)
-        return {"overall": self._overall(state["assets"]), "assets": state["assets"]}
+        return {
+            "overall": self._overall(state["assets"]),
+            "assets": state["assets"],
+            "report_update_status": state.get("report_update_status", {"status": "not_attempted"}),
+        }
 
 
 def delivery_context_from_env():
