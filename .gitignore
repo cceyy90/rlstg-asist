@@ -3,6 +3,7 @@ data/*.mp4
 data/*.mov
 data/*.webm
 data/pending/*.json
+data/production_queue/
 data/sessions/
 *.telegram.mp3
 pipeline_result.json
