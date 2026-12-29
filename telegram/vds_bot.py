@@ -30,6 +30,7 @@ DATA_DIR = ROOT / "data"
 TASK_QUEUE_ROOT = DATA_DIR / "production_queue"
 SCHEDULER_LEASE_SECONDS = 180.0
 SCHEDULER_HEARTBEAT_SECONDS = SCHEDULER_LEASE_SECONDS / 3
+SCHEDULER_HEARTBEAT_RETRY_SECONDS = 1.0
 JOB_TIMEOUT_SECONDS = 30 * 60
 # İş klasörü adı sahibinin PID'ini taşır: rlstg_is_<pid>_<update_id>_<rastgele>.
 # Başlangıç temizliği yalnızca sahibi ÖLMÜŞ klasörlere dokunur; yaşayan bir bot
@@ -551,7 +552,7 @@ def job_calistir(job, lease_context=None):
                         if attempt == 2:
                             cancel_event.set()
                             return
-                        if heartbeat_stop.wait(1):
+                        if heartbeat_stop.wait(SCHEDULER_HEARTBEAT_RETRY_SECONDS):
                             return
         heartbeat_thread = threading.Thread(target=_heartbeat, name="production-lease-heartbeat", daemon=True)
 
