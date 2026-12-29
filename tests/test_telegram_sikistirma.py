@@ -157,7 +157,9 @@ class FallbackHedefTests(unittest.TestCase):
             def sahte_send(yol, caption):
                 gonderimler.append(str(yol))
                 if len(gonderimler) == 1:
-                    raise RuntimeError("sendVideo: 413 Request Entity Too Large")
+                    raise w.TelegramDeliveryError(
+                        "sendVideo: 413 Request Entity Too Large", status_code=413,
+                    )
                 return {"ok": True}
 
             ortam = {k: v for k, v in os.environ.items() if k != "TELEGRAM_VIDEO_MAX_MB"}
