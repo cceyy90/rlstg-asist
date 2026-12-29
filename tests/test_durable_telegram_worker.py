@@ -288,7 +288,10 @@ def test_completed_payload_can_be_removed_without_touching_delivery_ledger(tmp_p
     store.put("tg_auto_42_19", payload)
     ledger = DeliveryLedger(tmp_path, "tg_auto_42_19")
     ledger.initialize_assets({"final_report": "not_available"})
+    ledger.set_report_update_status("failed", error_type="OSError")
     store.delete("tg_auto_42_19")
     with pytest.raises(FileNotFoundError):
         store.get("tg_auto_42_19")
-    assert ledger.summary()["overall"] == "delivered"
+    summary = ledger.summary()
+    assert summary["overall"] == "delivered"
+    assert summary["report_update_status"]["status"] == "failed"
