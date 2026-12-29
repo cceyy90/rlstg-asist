@@ -1311,10 +1311,12 @@ def _send_final_report(message_id, text, on_page_sent=None, delivery_key="final_
             )
         else:
             response = send_message(header + body)
-        page_id = response["result"]["message_id"]
-        sent_ids.append(page_id)
-        if callable(on_page_sent):
-            on_page_sent(page_id)
+        message = (response or {}).get("result") or {}
+        page_id = message.get("message_id")
+        if page_id:
+            sent_ids.append(page_id)
+            if callable(on_page_sent):
+                on_page_sent(page_id)
     return sent_ids
 
 
