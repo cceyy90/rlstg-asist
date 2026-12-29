@@ -476,7 +476,7 @@ def main():
             session_id = os.environ.get("CONTROLLED_SESSION_ID", "").strip()
             manifest = store.read(session_id) if session_id else store.active_session(os.environ.get("TELEGRAM_CHAT_ID", ""))
             if manifest:
-                message = _redact_error(exc).replace("\\n", " ").replace("\\r", " ")
+                message = _redact_error(exc).replace("\n", " ").replace("\r", " ")
                 summary = f"{type(exc).__name__}: {message}"[:280]
                 store._write_update(
                     manifest["session_id"], manifest["revision"],
