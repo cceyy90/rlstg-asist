@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -130,7 +131,7 @@ def _send_long_text(chat_id, text, keyboard=None, *, delivery_key="controlled_st
         )
 
 
-def _send_cover(chat_id, result, session_id):
+def _send_cover(chat_id, result, session_id, store=None):
     from telegram.telegram_pipeline_worker import _delivery_context, _delivery_initialize_assets, _tracked_telegram_request
 
     cover = result.get("cover") or {}
@@ -154,8 +155,10 @@ def _send_cover(chat_id, result, session_id):
     ]]}
     preview = cover.get("visual_preview") or {}
     image_record = result.get("manifest", {}).get("artifacts", {}).get("cover_preview_jpg") or {}
-    from core.session_manifest import SessionManifestStore
-    image_path = SessionManifestStore()._session_dir(session_id) / str(image_record.get("path") or "")
+    if store is None:
+        from core.session_manifest import SessionManifestStore
+        store = SessionManifestStore()
+    image_path = store._session_dir(session_id) / str(image_record.get("path") or "")
     context = _delivery_context()
     if context:
         _delivery_initialize_assets({"controlled_stage_C": "pending"})
@@ -177,7 +180,7 @@ def _send_cover(chat_id, result, session_id):
         _tracked_send(chat_id, text, keyboard, "controlled_stage_C")
 
 
-def main():
+def _main():
     from core.controlled_pipeline import ControlledPipeline
     from core.media import video_suresini_al
     from core.router import SmartRouter
@@ -294,7 +297,7 @@ def main():
                                   _button("✍️ Senaryoyu elle düzenle", "script_manual", session_id),
                               ]]}, stage_key)
             return
-        _send_cover(chat_id, result, session_id)
+        _send_cover(chat_id, result, session_id, store=store)
         return
 
     if stage == "E":
@@ -403,6 +406,32 @@ def main():
         return
 
     raise ValueError(f"Bilinmeyen kontrollü aşama: {stage}")
+
+
+def main():
+    try:
+        _main()
+    except Exception as exc:
+        # Child failures must leave a concise, redacted reason for the durable
+        # parent worker to show with the stage-specific recovery controls.
+        try:
+            from core.session_manifest import SessionManifestStore
+            store = SessionManifestStore()
+            session_id = os.environ.get("CONTROLLED_SESSION_ID", "").strip()
+            manifest = store.read(session_id) if session_id else store.active_session(os.environ.get("TELEGRAM_CHAT_ID", ""))
+            if manifest:
+                message = re.sub(
+                    r"(?i)(api[_-]?key|token|password|secret)(\s*[:=]\s*)[^\s,;]+",
+                    r"\1\2[REDACTED]", str(exc),
+                ).replace("\n", " ").replace("\r", " ")
+                summary = f"{type(exc).__name__}: {message}"[:280]
+                store._write_update(
+                    manifest["session_id"], manifest["revision"],
+                    lambda current: current.update(last_error=summary),
+                )
+        except Exception:
+            pass
+        raise
 
 
 if __name__ == "__main__":
