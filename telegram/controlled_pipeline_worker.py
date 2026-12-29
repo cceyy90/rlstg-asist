@@ -95,12 +95,24 @@ def _script_text(result):
         speaker = str(item.get("speaker") or "").lower()
         label = "KADIN" if speaker == "female" else "ERKEK" if speaker == "male" else "SOLO"
         tag = str(item.get("tts_tag") or "").strip()
+        style = str(item.get("style") or "").strip()
         body = str(item.get("text") or "").strip()
         if body:
             lines.append(f"{label}{' [' + tag + ']' if tag else ''}: {body}")
+            if style:
+                lines.append(f"TTS_STYLE: {style}")
     question = str(duo.get("yorum_tetikleyici_soru") or "").strip()
     if question:
-        lines.extend(["", f"SORU: {question}"])
+        question_speaker = str(duo.get("yorum_tetikleyici_soru_speaker") or "").lower()
+        if question_speaker not in {"female", "male"}:
+            last_speaker = str((segments[-1] if segments else {}).get("speaker") or "female").lower()
+            question_speaker = "male" if last_speaker == "female" else "female"
+        if mode == "SOLO_FEMALE":
+            question_speaker = "female"
+        elif mode == "SOLO_MALE":
+            question_speaker = "male"
+        reader = "KADIN" if question_speaker == "female" else "ERKEK"
+        lines.extend(["", f"SORU: {question}", f"SORU_OKUYUCU: {reader}"])
     return "\n".join(lines)
 
 
@@ -142,7 +154,8 @@ def _send_cover(chat_id, result, session_id):
     ]]}
     preview = cover.get("visual_preview") or {}
     image_record = result.get("manifest", {}).get("artifacts", {}).get("cover_preview_jpg") or {}
-    image_path = ROOT / "data" / "sessions" / session_id / str(image_record.get("path") or "")
+    from core.session_manifest import SessionManifestStore
+    image_path = SessionManifestStore()._session_dir(session_id) / str(image_record.get("path") or "")
     context = _delivery_context()
     if context:
         _delivery_initialize_assets({"controlled_stage_C": "pending"})
@@ -299,18 +312,25 @@ def main():
                 current = store.read(session_id)
                 store.transition(session_id, current["revision"], "TESLIM_EDILDI")
                 return
-            if delivery_state.get("overall") in {"ambiguous", "partial"}:
+            delivery_assets = delivery_state.get("assets") or {}
+            uncertain = delivery_state.get("overall") == "ambiguous" or any(
+                (asset or {}).get("status") in {"ambiguous", "sending"}
+                for asset in delivery_assets.values()
+            )
+            if uncertain:
                 current = store.read(session_id)
                 store.transition(
                     session_id, current["revision"], "TESLIM_BELIRSIZ",
                     error="Önceki Telegram teslimatının sonucu belirsiz; tekrar gönderim engellendi.",
                 )
                 raise RuntimeError("Önceki Telegram teslimatı belirsiz; çift gönderimi önlemek için durduruldu.")
-            if delivery_state.get("overall") == "failed":
+            if delivery_state.get("overall") in {"partial", "failed"}:
                 current = store.read(session_id)
-                store.transition(session_id, current["revision"], "HATA_KALICI",
-                                 error="Telegram teslimatı kesin olarak reddedildi.")
-                raise RuntimeError("Telegram teslimatı kesin olarak reddedildi.")
+                store.transition(
+                    session_id, current["revision"], "HATA_KURTARILABILIR",
+                    error="Telegram teslimatı: önceki kesin ret; yalnız eksik parçalar yeniden denenebilir.",
+                )
+                raise RuntimeError("Telegram bazı parçaları kesin olarak reddetti; güvenli yeniden deneme gerekli.")
             final_video = flow._artifact_path(manifest, "final_video")
             payload = flow._load_json(session_id, "payload")
         elif manifest.get("status") == "TESLIM_EDILDI":
@@ -340,11 +360,32 @@ def main():
         if current.get("status") != "GONDERILIYOR":
             current = store.transition(session_id, current["revision"], "GONDERILIYOR")
         try:
-            send_video(str(final_video), video_caption, delivery_key="controlled_final_video")
+            delivery_assets = (delivery_context[0].summary().get("assets") or {}) if delivery_context else {}
+            video_asset = delivery_assets.get("controlled_final_video") or {}
+            video_status = video_asset.get("status")
+            if video_status in {"ambiguous", "sending"}:
+                raise RuntimeError("Final video Telegram teslimatının sonucu belirsiz; tekrar gönderilmeyecek.")
+            if video_status != "delivered":
+                send_video(
+                    str(final_video), video_caption,
+                    delivery_key="controlled_final_video",
+                    allow_retry=video_status == "failed_definitive",
+                )
+            caption_asset = delivery_assets.get("controlled_caption") or {}
+            caption_status = caption_asset.get("status")
+            caption_parts_state = caption_asset.get("parts") or {}
+            if caption_parts and caption_status in {"ambiguous", "sending"}:
+                raise RuntimeError("Açıklama parçalarının Telegram teslimat sonucu belirsiz; tekrar gönderilmeyecek.")
             for index, part in enumerate(caption_parts):
+                part_status = (caption_parts_state.get(str(index)) or {}).get("status")
+                if part_status == "delivered":
+                    continue
+                if part_status in {"ambiguous", "sending"}:
+                    raise RuntimeError(f"Açıklamanın {index + 1}. parçasının teslim sonucu belirsiz.")
                 send_message(
                     part, delivery_key="controlled_caption", part_index=index,
                     part_count=len(caption_parts),
+                    allow_retry=part_status == "failed_definitive",
                 )
         except Exception as exc:
             current = store.read(session_id)
@@ -352,7 +393,7 @@ def main():
                 ambiguous = bool(getattr(exc, "ambiguous", False))
                 store.transition(
                     session_id, current["revision"],
-                    "TESLIM_BELIRSIZ" if ambiguous else "HATA_KALICI",
+                    "TESLIM_BELIRSIZ" if ambiguous else "HATA_KURTARILABILIR",
                     error=f"Telegram teslimatı: {type(exc).__name__}",
                 )
             raise
