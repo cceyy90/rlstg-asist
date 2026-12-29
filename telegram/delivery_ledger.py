@@ -425,7 +425,7 @@ def delivery_context_from_env():
     return ledger, lambda: scheduler.lease_is_valid(task_id, worker_id, lease_token)
 
 
-def start_lease_watchdog(context=None, *, interval: float = 1.0):
+def start_lease_watchdog(context=None, *, interval: float = 5.0):
     """Kill the child process group if its parent disappears or its lease expires."""
     if context is None:
         return None
@@ -440,11 +440,17 @@ def start_lease_watchdog(context=None, *, interval: float = 1.0):
     def watch():
         while not stop.wait(interval):
             parent_gone = expected_parent_pid is not None and os.getppid() != expected_parent_pid
+            if parent_gone:
+                try:
+                    os.killpg(os.getpgrp(), signal.SIGKILL)
+                except OSError:
+                    pass
+                return
             try:
                 lease_valid = bool(validator())
             except Exception:
                 lease_valid = False
-            if parent_gone or not lease_valid:
+            if not lease_valid:
                 try:
                     os.killpg(os.getpgrp(), signal.SIGKILL)
                 except OSError:
