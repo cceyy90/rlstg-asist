@@ -247,7 +247,7 @@ def _main():
     from core.controlled_pipeline import ControlledPipeline
     from core.media import video_suresini_al
     from core.router import SmartRouter
-    from core.session_manifest import SessionManifestStore, sha256_file
+    from core.session_manifest import SessionManifestStore
     from telegram.telegram_pipeline_worker import _delivery_context
     from telegram.delivery_ledger import start_lease_watchdog
 
