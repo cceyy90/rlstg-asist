@@ -229,7 +229,8 @@ class DeliveryLedger:
 
     def _initial(self):
         return {"schema_version": 1, "task_id": self.task_id, "assets": {},
-                "report_update_status": {"status": "not_attempted"}, "updated_at": time.time()}
+                "report_update_status": {"status": "not_attempted"},
+                "production_status": {"status": "not_started"}, "updated_at": time.time()}
 
     def _validate(self, state):
         if (type(state.get("schema_version")) is not int or state.get("schema_version") != 1
@@ -241,6 +242,10 @@ class DeliveryLedger:
         if (not isinstance(report_status, dict)
                 or report_status.get("status") not in {"not_attempted", "pending", "delivered", "failed", "ambiguous"}):
             raise DeliveryLedgerError("Delivery report-update status is invalid.")
+        production_status = state.get("production_status", {"status": "not_started"})
+        if (not isinstance(production_status, dict)
+                or production_status.get("status") not in {"not_started", "running", "succeeded", "failed"}):
+            raise DeliveryLedgerError("Delivery production status is invalid.")
         for key, asset in state["assets"].items():
             if (not isinstance(key, str) or not isinstance(asset, dict)
                     or asset.get("status") not in allowed
@@ -377,6 +382,25 @@ class DeliveryLedger:
             }
             self._refresh_asset(asset)
             state["updated_at"] = time.time()
+        self._store.mutate(self._initial(), update)
+
+    def set_production_status(
+        self, status: str, *, error_type: str | None = None, error: str | None = None,
+    ) -> None:
+        """Persist production outcome independently from Telegram report delivery."""
+        if status not in {"running", "succeeded", "failed"}:
+            raise ValueError("Invalid production status.")
+
+        def update(state):
+            self._validate(state)
+            record = {"status": status, "updated_at": time.time()}
+            if error_type:
+                record["error_type"] = str(error_type)[:100]
+            if error:
+                record["error"] = str(error).replace("\\n", " ")[:300]
+            state["production_status"] = record
+            state["updated_at"] = time.time()
+
         self._store.mutate(self._initial(), update)
 
     def set_report_update_status(self, status: str, error_type: str | None = None) -> None:
