@@ -169,6 +169,26 @@ class TaskPayloadStore:
         self._validate_payload(state)
         return state
 
+    def delete(self, task_id: str) -> None:
+        """Remove payload content after the scheduler confirms terminal success."""
+        path = self._path(task_id)
+        lock = self.root / f".{task_id}.lock"
+        if path.is_symlink() or lock.is_symlink():
+            raise DeliveryLedgerError("Task payload paths cannot be symlinks.")
+        with lock.open("a+b") as stream:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            try:
+                if path.is_symlink():
+                    raise DeliveryLedgerError("Task payload cannot be a symlink.")
+                path.unlink(missing_ok=True)
+                directory_fd = os.open(self.root, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
     def list(self) -> list[tuple[str, dict[str, Any]]]:
         """List durable callback-accepted payloads for enqueue crash recovery."""
         result = []
