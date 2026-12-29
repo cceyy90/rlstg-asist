@@ -60,7 +60,7 @@ def _tracked_telegram_request(endpoint, *, data, files=None, timeout=60,
     ledger = validator = None
     started = False
     finished = False
-    if context:
+    if context and delivery_key:
         ledger, validator = context
         ledger.begin(delivery_key, part_index, part_count, lease_valid=validator, allow_retry=allow_retry)
         started = True
