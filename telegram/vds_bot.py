@@ -477,6 +477,15 @@ def job_calistir(job, lease_context=None):
         # contradictory retry advice before the delivery ledger is inspected.
         if not lease_context:
             send(chat_id, message)
+
+    def _record_parent_failure(exc):
+        if lease_context:
+            try:
+                DeliveryLedger(TASK_QUEUE_ROOT, lease_context["task_id"]).set_production_status(
+                    "failed", error_type=type(exc).__name__, error=_scrub(str(exc)),
+                )
+            except Exception as ledger_exc:
+                log(f"Üretim hatası ledger'a yazılamadı: {type(ledger_exc).__name__}")
     # Bu işin tüm geçici dosyaları (final video, sıkıştırılmış kopya, wav'lar,
     # Gemini analiz kopyası) bu klasöre yazılır; iş bitince klasör silinir.
     # Klasör adı sahibinin PID'ini taşır (güvenli başlangıç temizliği için).
@@ -484,7 +493,8 @@ def job_calistir(job, lease_context=None):
         is_klasoru = Path(tempfile.mkdtemp(prefix=f"{IS_KLASORU_ONEKI}{os.getpid()}_{job['update_id']}_"))
     except OSError as exc:
         log(f"Geçici klasör oluşturulamadı: {type(exc).__name__}: {exc}")
-        _notify_user("❌ Geçici çalışma klasörü oluşturulamadı (VDS diski dolu olabilir).")
+        _record_parent_failure(exc)
+        _notify_user(f"❌ Geçici çalışma klasörü oluşturulamadı: {_scrub(str(exc))[:180]}")
         delete_message(chat_id, job.get("progress_message_id"))
         return
     heartbeat_stop = threading.Event()
@@ -493,14 +503,23 @@ def job_calistir(job, lease_context=None):
     if lease_context:
         def _heartbeat():
             while not heartbeat_stop.wait(SCHEDULER_HEARTBEAT_SECONDS):
-                try:
-                    lease_context["scheduler"].renew(
-                        lease_context["task_id"], lease_context["worker_id"], lease_context["lease_token"],
-                    )
-                except Exception as exc:
-                    log(f"Lease yenilenemedi; worker durdurulacak: {type(exc).__name__}: {exc}")
-                    cancel_event.set()
-                    return
+                for attempt in range(3):
+                    try:
+                        lease_context["scheduler"].renew(
+                            lease_context["task_id"], lease_context["worker_id"], lease_context["lease_token"],
+                        )
+                        break
+                    except LeaseError as exc:
+                        log(f"Lease kesin olarak kaybedildi; worker durdurulacak: {exc}")
+                        cancel_event.set()
+                        return
+                    except Exception as exc:
+                        log(f"Lease yenileme geçici hatası ({attempt + 1}/3): {type(exc).__name__}: {exc}")
+                        if attempt == 2:
+                            cancel_event.set()
+                            return
+                        if heartbeat_stop.wait(1):
+                            return
         heartbeat_thread = threading.Thread(target=_heartbeat, name="production-lease-heartbeat", daemon=True)
 
     env = dict(os.environ)
@@ -551,17 +570,21 @@ def job_calistir(job, lease_context=None):
         return kod
     except LeaseLostError as exc:
         log(f"Lease kaybı: {exc}")
+        _record_parent_failure(exc)
         _notify_user("⚠️ Üretim güvenliği için worker durduruldu.")
         return 2
-    except subprocess.TimeoutExpired:
-        _notify_user("❌ Pipeline 30 dakikada bitmedi, durduruldu.")
+    except subprocess.TimeoutExpired as exc:
+        _record_parent_failure(exc)
+        _notify_user(f"❌ Pipeline 30 dakikada bitmedi, durduruldu: {_scrub(str(exc))[:160]}")
         return 1
     except TelegramDosyaLimiti as exc:
         log(f"İndirme limiti: {exc}")
+        _record_parent_failure(exc)
         _notify_user(str(exc))
         return 1
     except Exception as exc:
         log(f"İş hatası: {type(exc).__name__}: {exc}")
+        _record_parent_failure(exc)
         # Her hatayı 20 MB sınırına bağlamıyoruz; gerçek hata metni kullanıcıya gider.
         _notify_user(_indirme_hatasi_mesaji(exc) if job["type"] == "video"
                      else f"❌ İş başlatılamadı: {_scrub(str(exc))[:300]}")
@@ -606,7 +629,9 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
         return
     job["chat_id"] = task["chat_id"]
     previous = ledger.recover()
-    if previous["overall"] == "delivered":
+    previous_production = (previous.get("production_status") or {}).get("status", "not_started")
+    # A delivered report is not proof that a Reels/video was produced.
+    if previous_production == "succeeded" and previous["overall"] == "delivered":
         scheduler.complete(task_id, worker_id, task["lease_token"])
         try:
             payload_store.delete(task_id)
@@ -614,31 +639,43 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
             log(f"Tamamlanan payload temizlenemedi ({task_id}): {type(exc).__name__}")
         delete_message(job.get("chat_id"), job.get("progress_message_id"))
         return
-    if previous["overall"] != "not_started":
+    if previous_production in {"running", "failed"} or previous["overall"] != "not_started":
         scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
-                          error=f"telegram_delivery_{previous['overall']}")
-        send(job["chat_id"], _delivery_recovery_message(previous["overall"]))
+                          error=f"production_{previous_production}_delivery_{previous['overall']}")
+        if (previous.get("report_update_status") or {}).get("status") != "delivered":
+            if previous_production in {"running", "failed"}:
+                send(job["chat_id"], "❌ Önceki üretim tamamlanmadan kesildi. İş verisi korundu; otomatik tekrar yapılmadı.")
+            else:
+                send(job["chat_id"], _delivery_recovery_message(previous["overall"]))
         delete_message(job.get("chat_id"), job.get("progress_message_id"))
         return
 
     code = job_calistir(job, lease_context=lease)
     current = ledger.recover()
-    if current["overall"] == "delivered":
+    production_status = (current.get("production_status") or {}).get("status", "not_started")
+    if code == 0 and production_status == "succeeded" and current["overall"] == "delivered":
         scheduler.complete(task_id, worker_id, task["lease_token"])
         try:
             payload_store.delete(task_id)
         except Exception as exc:
             log(f"Tamamlanan payload temizlenemedi ({task_id}): {type(exc).__name__}")
-    elif current["overall"] != "not_started":
-        scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
-                          error=f"telegram_delivery_{current['overall']}")
-        send(job["chat_id"], _delivery_recovery_message(current["overall"]))
     else:
-        # No Telegram side effect started, so a fresh user request is safe.
         scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
-                          error=f"worker_exit_{code}")
-        if code != 0:
-            send(job["chat_id"], "❌ Üretim tamamlanamadı ve Telegram teslimatı başlamadı. Yeni bir istek gönderebilirsin.")
+                          error=f"worker_exit_{code}_production_{production_status}_delivery_{current['overall']}")
+        # The worker's final report is already the terminal user notification.
+        # Never send a second, potentially contradictory message after it.
+        if (current.get("report_update_status") or {}).get("status") != "delivered":
+            detail = (current.get("production_status") or {}).get("error")
+            if production_status in {"failed", "running"}:
+                message = "❌ Üretim tamamlanamadı."
+                if detail:
+                    message += f" Neden: {_scrub(detail)[:180]}"
+                message += " İş verisi korundu; yeni istek gönderebilirsin."
+            elif current["overall"] != "not_started":
+                message = _delivery_recovery_message(current["overall"])
+            else:
+                message = "❌ Üretim doğrulanamadı. İş verisi korundu; yeni istek gönderebilirsin."
+            send(job["chat_id"], message)
 
 
 def isci():
