@@ -94,7 +94,7 @@ def test_manual_checkpoint_bypasses_writer_critic_and_selector_but_keeps_fact_ga
         "mode": "DUO",
         "manual_user_supplied": True,
         "manual_script_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-        "rhythm_check": {"passed": True, "reason": "manual_prechecked"},
+        # Missing rhythm metadata must trigger the deterministic DUO rhythm gate.
         "detective_state": {"summary": "existing"},
         "hook_state": {"kapak_basliklari": [{"ust": "Başlık", "alt": "Alt başlık"}]},
     }
@@ -231,3 +231,29 @@ def test_explicit_solo_female_mode_overrides_legacy_charon_voice():
         legacy_voice="Charon",
     )
     assert result["script_state"]["segments"][0]["speaker"] == "female"
+
+
+def test_empty_manual_checkpoint_fails_closed_without_writer_fallback():
+    import hashlib
+    from unittest.mock import patch
+    from core import agentic
+
+    state = {"segments": [], "yorum_tetikleyici_soru": ""}
+    text = agentic._senaryo_metni(state)
+    checkpoint = {
+        "script_state": state,
+        "critic": {"status": "manual_user_supplied", "approved": True},
+        "selection": None, "mode": "DUO", "manual_user_supplied": True,
+        "manual_script_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "rhythm_check": {"passed": True, "reason": "manual_prechecked"},
+        "detective_state": {"summary": "existing"},
+        "hook_state": {"kapak_basliklari": [{"ust": "Başlık", "alt": "Alt başlık"}]},
+    }
+    with patch.object(agentic, "_script_writer_calistir", side_effect=AssertionError("Writer çağrılmamalı")), \
+         patch.object(agentic, "_critic_kontrolu", side_effect=AssertionError("Critic çağrılmamalı")):
+        result = agentic.agentic_icerik_uretimi(
+            object(), {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
+            approved_checkpoint=checkpoint, defer_tts=True,
+        )
+    assert result[3]["status"] == "quality_failed"
+    assert result[3]["quality_failure"]["reason"] == "manual_script_empty"
