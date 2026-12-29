@@ -1127,7 +1127,8 @@ def _controlled_cancel(chat_id):
         send(chat_id, "Açık bir kontrollü MANUEL oturum bulunamadı.")
         return
     session_id = manifest["session_id"]
-    if manifest.get("status") == "TESLIM_BELIRSIZ":
+    status = manifest.get("status")
+    if status == "TESLIM_BELIRSIZ":
         keyboard = {"inline_keyboard": [[
             {"text": "Teslim edildiğini doğruladım", "callback_data": f"ctl:resolve_delivered:{session_id}"},
         ], [
@@ -1138,6 +1139,13 @@ def _controlled_cancel(chat_id):
             "⚠️ Telegram teslimatının sonucu belirsiz. Önce sohbeti kontrol et. "
             "Yalnız gerçekten doğruladığın sonucu seç; seçim oturumu kapatacak.",
             reply_markup=keyboard,
+        )
+        return
+    if status not in {"HIKAYE_BEKLIYOR", "METIN_ONAYI_BEKLIYOR", "KAPAK_BEKLIYOR", "QA_KALDI", "HATA_KURTARILABILIR"}:
+        send(
+            chat_id,
+            "⚠️ Bu aşama kuyrukta veya çalışıyor. Çift işlem/yarım dosya riskini önlemek için "
+            "şu anda iptal etmedim; aşama tamamlanınca /kontrollu_iptal komutunu tekrar kullan.",
         )
         return
     try:
