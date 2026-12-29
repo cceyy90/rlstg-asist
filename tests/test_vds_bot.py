@@ -937,3 +937,28 @@ def test_video_without_text_caption_still_reaches_normal_intake(monkeypatch):
 
     assert pending["321"]["type"] == "video"
     assert sent and "Videonu aldım" in sent[0]
+
+
+
+def test_controlled_cancel_does_not_interrupt_a_running_stage(monkeypatch):
+    manifest = {
+        "session_id": "1" * 32, "revision": 10, "chat_id": "42",
+        "status": "A_CALISIYOR",
+        "metadata": {"controlled_pipeline": True},
+    }
+    messages = []
+
+    class Store:
+        def active_session(self, _chat_id):
+            return manifest
+
+        def transition(self, *_args, **_kwargs):
+            pytest.fail("Çalışan aşama iptal edilmemeli")
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: messages.append(text))
+
+    vds_bot._controlled_cancel(42)
+
+    assert manifest["status"] == "A_CALISIYOR"
+    assert messages and "şu anda iptal etmedim" in messages[0]
