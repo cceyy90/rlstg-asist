@@ -1,0 +1,183 @@
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+os.environ.setdefault("TELEGRAM_BOT_TOKEN", "123456789:test-only-token-value")
+os.environ.setdefault("TELEGRAM_CHAT_ID", "42")
+
+from telegram.delivery_ledger import (
+    DeliveryConflict,
+    DeliveryLedger,
+    PayloadConflict,
+    TaskPayloadStore,
+)
+from telegram import telegram_pipeline_worker as pipeline_worker
+from telegram import vds_bot
+
+
+def test_payload_store_is_durable_and_rejects_task_id_reuse(tmp_path):
+    store = TaskPayloadStore(tmp_path)
+    payload = {"chat_id": 42, "update_id": "7", "type": "text", "text": "örnek", "tone": "dengeli"}
+    store.put("tg_auto_42_7", payload)
+    assert store.get("tg_auto_42_7") == payload
+    with pytest.raises(PayloadConflict):
+        store.put("tg_auto_42_7", {**payload, "tone": "teknik"})
+
+
+def test_delivery_ledger_tracks_every_part_and_recovery_is_fail_closed(tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_7")
+    ledger.initialize_assets({"caption": "pending", "threads": "pending"})
+    ledger.begin("caption", 0, 2, lease_valid=lambda: True)
+    ledger.finish("caption", 0, "delivered", message_id=101)
+    assert ledger.summary()["overall"] == "partial"
+
+    ledger.begin("caption", 1, 2, lease_valid=lambda: True)
+    recovered = ledger.recover()
+    assert recovered["overall"] == "ambiguous"
+    assert recovered["assets"]["caption"]["parts"]["1"]["status"] == "ambiguous"
+    with pytest.raises(DeliveryConflict):
+        ledger.begin("caption", 1, 2, lease_valid=lambda: True)
+
+
+def test_delivery_ledger_allows_only_explicit_definitive_fallback(tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_8")
+    ledger.initialize_assets({"video": "pending"})
+    ledger.begin("video", 0, 1, lease_valid=lambda: True)
+    ledger.finish("video", 0, "failed_definitive", http_status=413)
+    with pytest.raises(DeliveryConflict):
+        ledger.begin("video", 0, 1, lease_valid=lambda: True)
+    ledger.begin("video", 0, 1, lease_valid=lambda: True, allow_retry=True)
+    ledger.finish("video", 0, "delivered", message_id=202)
+    assert ledger.summary()["overall"] == "delivered"
+
+
+def test_delivery_ledger_rejects_send_when_lease_is_invalid(tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_9")
+    ledger.initialize_assets({"video": "pending"})
+    with pytest.raises(RuntimeError, match="lease"):
+        ledger.begin("video", 0, 1, lease_valid=lambda: False)
+    assert ledger.summary()["overall"] == "not_started"
+
+
+class _Response:
+    def __init__(self, *, ok=True, status_code=200, payload=None):
+        self.ok = ok
+        self.status_code = status_code
+        self._payload = payload if payload is not None else {
+            "ok": True, "result": {"message_id": 321},
+        }
+
+    def json(self):
+        return self._payload
+
+
+def test_worker_send_message_records_success(monkeypatch, tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_10")
+    ledger.initialize_assets({"caption": "pending"})
+    monkeypatch.setattr(pipeline_worker, "_DELIVERY_CONTEXT", (ledger, lambda: True))
+    monkeypatch.setattr(pipeline_worker.requests, "post", lambda *_a, **_k: _Response())
+    response = pipeline_worker.send_message("caption", delivery_key="caption")
+    assert response["result"]["message_id"] == 321
+    assert ledger.summary()["overall"] == "delivered"
+
+
+def test_worker_does_not_retry_ambiguous_telegram_response(monkeypatch, tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_11")
+    ledger.initialize_assets({"caption": "pending"})
+    monkeypatch.setattr(pipeline_worker, "_DELIVERY_CONTEXT", (ledger, lambda: True))
+    calls = []
+    monkeypatch.setattr(
+        pipeline_worker.requests, "post",
+        lambda *_a, **_k: calls.append(True) or _Response(payload={"ok": False, "description": "unknown"}),
+    )
+    with pytest.raises(pipeline_worker.TelegramDeliveryError):
+        pipeline_worker.send_message("caption", delivery_key="caption")
+    assert ledger.summary()["overall"] == "ambiguous"
+    with pytest.raises(DeliveryConflict):
+        pipeline_worker.send_message("caption", delivery_key="caption")
+    assert len(calls) == 1
+
+
+def test_worker_http_413_is_definitive_and_explicit_retry_is_possible(monkeypatch, tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_12")
+    ledger.initialize_assets({"video": "pending"})
+    monkeypatch.setattr(pipeline_worker, "_DELIVERY_CONTEXT", (ledger, lambda: True))
+    responses = iter([
+        _Response(ok=False, status_code=413, payload={"ok": False, "description": "too large"}),
+        _Response(),
+    ])
+    monkeypatch.setattr(pipeline_worker.requests, "post", lambda *_a, **_k: next(responses))
+    with pytest.raises(pipeline_worker.TelegramDeliveryError) as error:
+        pipeline_worker.send_message("video", delivery_key="video")
+    assert error.value.status_code == 413
+    pipeline_worker.send_message("video", delivery_key="video", allow_retry=True)
+    assert ledger.summary()["overall"] == "delivered"
+
+
+def test_worker_calistir_cancellation_kills_child_process_group(tmp_path):
+    pid_file = tmp_path / "grandchild.pid"
+    child_script = tmp_path / "child.py"
+    child_script.write_text(
+        "import os, subprocess, sys, time\n"
+        "p = subprocess.Popen([sys.executable, '-c', "
+        "'import time; time.sleep(600)'])\n"
+        "open(os.environ['GRANDCHILD_PID'], 'w').write(str(p.pid))\n"
+        "time.sleep(600)\n",
+        encoding="utf-8",
+    )
+    cancel = threading.Event()
+    timer = threading.Timer(0.5, cancel.set)
+    timer.start()
+    try:
+        with pytest.raises(vds_bot.LeaseLostError):
+            vds_bot._worker_calistir(
+                {**os.environ, "GRANDCHILD_PID": str(pid_file)},
+                timeout=10, komut=[sys.executable, str(child_script)],
+                cancel_event=cancel, poll_interval=0.05,
+            )
+    finally:
+        timer.cancel()
+    assert pid_file.exists()
+    pid = int(pid_file.read_text())
+    assert not vds_bot._pid_yasiyor(pid)
+
+
+def test_scheduler_recovery_never_restarts_an_ambiguous_delivery(monkeypatch, tmp_path):
+    task_id = "tg_auto_42_13"
+    ledger = DeliveryLedger(tmp_path, task_id)
+    ledger.initialize_assets({"video": "pending"})
+    ledger.begin("video", 0, 1, lease_valid=lambda: True)
+
+    class Scheduler:
+        def __init__(self):
+            self.released = []
+            self.completed = []
+
+        def release(self, *args, **kwargs):
+            self.released.append((args, kwargs))
+
+        def complete(self, *args, **kwargs):
+            self.completed.append(args)
+
+    class Payloads:
+        def get(self, _task_id):
+            return {"chat_id": 42, "progress_message_id": 9}
+
+    scheduler = Scheduler()
+    monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", tmp_path)
+    monkeypatch.setattr(vds_bot, "job_calistir", lambda *_a, **_k: pytest.fail("ambiguous task must not rerun"))
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
+    monkeypatch.setattr(vds_bot, "delete_message", lambda *_a, **_k: None)
+    vds_bot._scheduled_task_run(
+        {"task_id": task_id, "chat_id": "42", "lease_token": "token"},
+        scheduler, Payloads(), "worker",
+    )
+    assert scheduler.released
+    assert scheduler.released[0][1]["retry"] is False
+    assert not scheduler.completed
