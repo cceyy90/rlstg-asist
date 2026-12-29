@@ -40,6 +40,12 @@ def _delivery_initialize_assets(statuses):
         context[0].initialize_assets(statuses)
 
 
+def _delivery_set_report_update_status(status, error_type=None):
+    context = _delivery_context()
+    if context:
+        context[0].set_report_update_status(status, error_type=error_type)
+
+
 class TelegramDeliveryError(RuntimeError):
     def __init__(self, message, status_code=None, ambiguous=False):
         super().__init__(message)
@@ -2008,8 +2014,10 @@ def process(path):
     result["telegram_delivery_status"] = dict(delivery_status)
     _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=False, qa_pass=result.get("qa_pass"))
     result["telegram_report_update_status"] = "not_attempted"
+    _delivery_set_report_update_status("not_attempted")
     if report_message_ids:
         result["telegram_report_update_status"] = "pending"
+        _delivery_set_report_update_status("pending")
         try:
             _update_final_report(
                 report_message_ids,
@@ -2018,8 +2026,10 @@ def process(path):
                 log=log,
             )
             result["telegram_report_update_status"] = "delivered"
+            _delivery_set_report_update_status("delivered")
         except Exception as exc:
             result["telegram_report_update_status"] = "failed"
+            _delivery_set_report_update_status("failed", type(exc).__name__)
             errors.append(f"Final rapor güncellemesi: {type(exc).__name__}: {str(exc)[:180]}")
             log(f"⚠️ Final rapor teslimat sonuçlarıyla güncellenemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
@@ -2177,8 +2187,10 @@ def process_text(text):
     result["telegram_delivery_status"] = dict(delivery_status)
     _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=True, qa_pass=result.get("qa_pass"))
     result["telegram_report_update_status"] = "not_attempted"
+    _delivery_set_report_update_status("not_attempted")
     if report_message_ids:
         result["telegram_report_update_status"] = "pending"
+        _delivery_set_report_update_status("pending")
         try:
             final_report = _text_final_report(
                 step_status, warnings, [*errors, *delivery_errors], result, tone_key,
@@ -2186,8 +2198,10 @@ def process_text(text):
             )
             _update_final_report(report_message_ids, final_report, log=log)
             result["telegram_report_update_status"] = "delivered"
+            _delivery_set_report_update_status("delivered")
         except Exception as exc:
             result["telegram_report_update_status"] = "failed"
+            _delivery_set_report_update_status("failed", type(exc).__name__)
             detail = f"Final rapor güncellemesi: {type(exc).__name__}: {str(exc)[:180]}"
             delivery_errors.append(detail)
             log(f"⚠️ Text-mode final rapor güncellenemedi: {type(exc).__name__}: {str(exc)[:180]}")
@@ -2227,10 +2241,13 @@ def process_text(text):
                     delivery_status, timing=_worker_timing(log),
                 )
                 result["telegram_report_update_status"] = "pending"
+                _delivery_set_report_update_status("pending")
                 _update_final_report(report_message_ids, failed_report, log=log)
                 result["telegram_report_update_status"] = "delivered"
+                _delivery_set_report_update_status("delivered")
             except Exception as refresh_exc:
                 result["telegram_report_update_status"] = "failed"
+                _delivery_set_report_update_status("failed", type(refresh_exc).__name__)
                 detail = f"Yedek rapor güncellemesi: {type(refresh_exc).__name__}: {str(refresh_exc)[:180]}"
                 delivery_errors.append(detail)
                 log(f"⚠️ Yedek rapor güncellenemedi: {type(refresh_exc).__name__}: {str(refresh_exc)[:180]}")
