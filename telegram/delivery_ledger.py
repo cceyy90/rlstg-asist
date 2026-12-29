@@ -227,6 +227,10 @@ class DeliveryLedger:
             raise DeliveryLedgerError("Delivery ledger identity/schema mismatch.")
         allowed = {"pending", "sending", "delivered", "failed_definitive", "ambiguous",
                    "partial", "not_available", "quarantined"}
+        report_status = state.get("report_update_status", {"status": "not_attempted"})
+        if (not isinstance(report_status, dict)
+                or report_status.get("status") not in {"not_attempted", "pending", "delivered", "failed", "ambiguous"}):
+            raise DeliveryLedgerError("Delivery report-update status is invalid.")
         for key, asset in state["assets"].items():
             if (not isinstance(key, str) or not isinstance(asset, dict)
                     or asset.get("status") not in allowed
