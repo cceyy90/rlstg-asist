@@ -65,6 +65,7 @@ PENDING = {}
 PENDING_LOCK = threading.Lock()
 JOBS = queue.Queue()
 STATE = {"running": False}
+SCHEDULER_WAKE = threading.Event()
 _SCHEDULER = None
 _PAYLOAD_STORE = None
 _WORKER_ID = None
@@ -633,7 +634,8 @@ def isci():
         try:
             task = scheduler.claim_next(worker_id)
             if task is None:
-                time.sleep(1)
+                SCHEDULER_WAKE.wait(timeout=1)
+                SCHEDULER_WAKE.clear()
                 continue
             STATE["running"] = True
             _scheduled_task_run(task, scheduler, payload_store, worker_id)
@@ -723,6 +725,7 @@ def buton_isle(callback):
         return
     with PENDING_LOCK:
         PENDING.pop(veri[2], None)
+    SCHEDULER_WAKE.set()
     snapshot = scheduler.snapshot()
     sira = max(0, snapshot["queued_auto"] + snapshot["running_auto"] - 1)
     durum = "⏳ Reels pipeline başlatılıyor..." if sira == 0 else f"⏳ Kuyrukta, önünde {sira} iş var."
