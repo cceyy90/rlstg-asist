@@ -2106,7 +2106,7 @@ def process_text(text):
     if caption_message and not caption_quarantined:
         _deliver_text_asset(
             "caption", "caption + hashtag",
-            lambda: _timed_action(log, "Telegram caption + hashtag", lambda: _send_telegram_text(caption_message)),
+            lambda: _timed_action(log, "Telegram caption + hashtag", lambda: _send_telegram_text(caption_message, "caption")),
             delivery_status, delivery_errors, log,
         )
 
