@@ -612,3 +612,48 @@ def test_ledger_delete_preserves_lock_file_for_safe_future_locking(tmp_path):
     ledger.delete()
     assert not path.exists()
     assert lock_path.exists()
+
+
+def test_startup_recovery_does_not_resurrect_expired_orphan_payload(monkeypatch, tmp_path):
+    store = TaskPayloadStore(tmp_path)
+    task_id = "tg_auto_42_40"
+    store.put(task_id, {"chat_id": 42, "update_id": "40", "type": "text",
+                        "text": "expired", "tone": "bilgi"})
+    old = time.time() - vds_bot.DURABLE_TASK_RETENTION_SECONDS - 10
+    os.utime(store._path(task_id), (old, old))
+
+    class Scheduler:
+        def get(self, _task_id):
+            raise vds_bot.TaskNotFound(_task_id)
+        def enqueue(self, **_kwargs):
+            pytest.fail("expired orphan payload must not be re-enqueued")
+
+    monkeypatch.setattr(vds_bot, "_scheduler_components",
+                        lambda: (Scheduler(), store, "worker"))
+    monkeypatch.setattr(vds_bot, "log", lambda *_a, **_k: None)
+    vds_bot._recover_durable_payloads()
+    assert not store._path(task_id).exists()
+
+
+def test_exhausted_lease_notice_does_not_retry_definitively_rejected_message(monkeypatch, tmp_path):
+    task_id = "tg_auto_42_41"
+    payload = {"chat_id": 42, "update_id": "41", "type": "text",
+               "text": "input", "tone": "bilgi"}
+    store = TaskPayloadStore(tmp_path)
+    store.put(task_id, payload)
+    ledger = DeliveryLedger(tmp_path, task_id)
+    ledger.initialize_assets({"scheduler_failure_notice": "pending"})
+    ledger.begin("scheduler_failure_notice", 0, 1, lease_valid=lambda: True)
+    ledger.finish("scheduler_failure_notice", 0, "failed_definitive", http_status=400)
+
+    class Scheduler:
+        def get(self, _task_id):
+            return {"state": "failed", "last_error": "worker_lease_expired"}
+
+    sent = []
+    monkeypatch.setattr(vds_bot, "_scheduler_components",
+                        lambda: (Scheduler(), store, "worker"))
+    monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", tmp_path)
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: sent.append(True))
+    vds_bot._notify_exhausted_tasks()
+    assert not sent
