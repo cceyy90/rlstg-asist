@@ -859,6 +859,11 @@ def buton_isle(callback):
     try:
         # Payload is durable before enqueue; PENDING is removed only after both succeed.
         payload_store.put(task_id, bekleyen)
+    except Exception as exc:
+        log(f"Kalıcı payload kaydı başarısız: {type(exc).__name__}: {exc}")
+        send(chat_id, "❌ Girdi güvenli biçimde kaydedilemedi. Aynı tonu tekrar seçebilirsin.")
+        return
+    try:
         scheduler.enqueue(
             task_id=task_id, session_id=f"tg_{bekleyen['update_id']}",
             chat_id=chat_id, mode="AUTO", stage="PIPELINE",
