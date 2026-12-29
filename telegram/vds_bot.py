@@ -1126,7 +1126,7 @@ def _controlled_callback(callback):
     message_id = (callback.get("message") or {}).get("message_id")
     cb_id = callback.get("id")
     parts = str(callback.get("data") or "").split(":")
-    if not chat_id or len(parts) != 3 or parts[0] != "ctl" or not chat_allowed(chat_id):
+    if not chat_id or len(parts) not in {3, 4} or parts[0] != "ctl" or not chat_allowed(chat_id):
         api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Geçersiz seçim."})
         return
     action, session_id = parts[1], parts[2]
@@ -1136,6 +1136,16 @@ def _controlled_callback(callback):
         if manifest.get("chat_id") != str(chat_id) or (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
             raise ValueError("Oturum doğrulanamadı.")
         flow = ControlledPipeline(store)
+        approval_artifacts = {"story_ok": "story", "script_ok": "text", "cover_ok": "cover"}
+        expected_artifact = approval_artifacts.get(action)
+        if expected_artifact:
+            record = (manifest.get("artifacts") or {}).get(expected_artifact) or {}
+            expected_token = str(record.get("sha256") or "")[:16]
+            supplied_token = parts[3] if len(parts) == 4 else ""
+            if len(expected_token) != 16 or supplied_token != expected_token:
+                raise ValueError("Bu onay düğmesi eski veya içeriği değişmiş. Güncel mesajdaki onay düğmesini kullan.")
+        elif len(parts) != 3:
+            raise ValueError("Geçersiz kontrollü işlem düğmesi.")
         if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai"}:
             waiting = {
                 "story_ai": "story_feedback", "story_manual": "story_manual",
@@ -1232,10 +1242,9 @@ def _controlled_text_input(chat_id, message):
     metadata = manifest.get("metadata") or {}
     action = metadata.get("awaiting_input")
     if not action:
-        if text.startswith("/"):
-            return False
-        send(chat_id, "ℹ️ Kontrollü MANUEL oturumun açık. Yeni bir not göndermek için ilgili aşamadaki 'Notla yeniden değerlendir' veya 'Metni kendim düzenle' düğmesini kullan.")
-        return True
+        # No MANUEL prompt is awaiting a reply: leave ordinary text/link input
+        # to the existing AUTO intake path instead of consuming it here.
+        return False
     stage_action = {
         "story_feedback": ("A", "story_ai", {"HIKAYE_BEKLIYOR"}),
         "story_manual": ("A", "story_manual", {"HIKAYE_BEKLIYOR"}),
