@@ -1040,12 +1040,17 @@ def _video_delivery_lines(delivery):
     if not isinstance(delivery, dict):
         return []
     labels = {"video": "Video", "caption": "Caption", "threads": "Threads metni (Telegram)"}
-    states = {"pending": "📤 Raporun ardından gönderilecek", "delivered": "✅ Gönderildi", "failed": "❌ Gönderilemedi",
+    states = {"pending": "📤 Raporun ardından gönderilecek", "delivered": "✅ Gönderildi",
+              "failed": "❌ Kesin olarak gönderilemedi",
+              "ambiguous": "⚠️ Sonuç belirsiz; otomatik tekrar yapılmadı",
               "not_available": "⏭️ Üretilmedi", "quarantined": "⛔ Karantinada; gönderilmedi"}
     lines = [f"• {label}: {states.get(delivery.get(key), 'Bilinmiyor')}" for key, label in labels.items()]
     failed = [label for key, label in labels.items() if delivery.get(key) == "failed"]
+    ambiguous = [label for key, label in labels.items() if delivery.get(key) == "ambiguous"]
     if failed:
-        lines.append("❌ Telegram teslimatında başarısız: " + ", ".join(failed))
+        lines.append("❌ Telegram teslimatında kesin ret: " + ", ".join(failed))
+    if ambiguous:
+        lines.append("⚠️ Telegram teslimat sonucu belirsiz: " + ", ".join(ambiguous))
     return lines
 
 
