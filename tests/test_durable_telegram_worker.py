@@ -370,3 +370,127 @@ def test_payload_list_skips_corrupt_file_and_recovers_other_valid_payloads(tmp_p
 
     assert recovered == [("tg_auto_42_22", payload)]
     assert "Skipping invalid durable task payload broken.json" in caplog.text
+
+
+def test_production_outcome_is_separate_from_telegram_delivery(tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_30")
+    ledger.initialize_assets({"final_report": "pending", "video": "not_available"})
+    ledger.begin("final_report", 0, 1, lease_valid=lambda: True)
+    ledger.finish("final_report", 0, "delivered", message_id=700)
+    ledger.set_production_status("failed", error_type="RuntimeError", error="render failed")
+    summary = ledger.summary()
+    assert summary["overall"] == "delivered"
+    assert summary["production_status"]["status"] == "failed"
+    assert summary["production_status"]["error"] == "render failed"
+
+
+def test_report_retry_is_allowed_only_after_definitive_rejection(monkeypatch, tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_31")
+    ledger.initialize_assets({"final_report": "pending"})
+    monkeypatch.setattr(pipeline_worker, "_DELIVERY_CONTEXT", (ledger, lambda: True))
+
+    def reject(*_args, **_kwargs):
+        raise pipeline_worker.TelegramDeliveryError("bad request", status_code=400)
+
+    monkeypatch.setattr(pipeline_worker, "edit_message", reject)
+    with pytest.raises(pipeline_worker.TelegramDeliveryError):
+        pipeline_worker._send_final_report(701, "report")
+    assert pipeline_worker._final_report_retry_allowed() is True
+
+    monkeypatch.setattr(pipeline_worker, "edit_message", lambda *_a, **_k: {"ok": True})
+    sent = pipeline_worker._send_final_report(
+        701, "report", allow_retry=pipeline_worker._final_report_retry_allowed(),
+    )
+    assert sent == [701]
+    assert ledger.summary()["assets"]["final_report"]["status"] == "delivered"
+
+
+def test_ambiguous_report_edit_is_never_retried(monkeypatch, tmp_path):
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_32")
+    ledger.initialize_assets({"final_report": "pending"})
+    monkeypatch.setattr(pipeline_worker, "_DELIVERY_CONTEXT", (ledger, lambda: True))
+    monkeypatch.setattr(
+        pipeline_worker, "edit_message",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            pipeline_worker.TelegramDeliveryError("timeout", status_code=502, ambiguous=True)
+        ),
+    )
+    with pytest.raises(pipeline_worker.TelegramDeliveryError):
+        pipeline_worker._send_final_report(702, "report")
+    assert pipeline_worker._final_report_retry_allowed() is False
+    with pytest.raises(DeliveryConflict):
+        pipeline_worker._send_final_report(702, "report")
+
+
+def test_report_delivery_does_not_complete_failed_production(monkeypatch, tmp_path):
+    task_id = "tg_auto_42_33"
+    ledger = DeliveryLedger(tmp_path, task_id)
+    ledger.initialize_assets({"final_report": "pending", "video": "not_available"})
+    ledger.begin("final_report", 0, 1, lease_valid=lambda: True)
+    ledger.finish("final_report", 0, "delivered", message_id=703)
+    ledger.set_production_status("failed", error_type="RuntimeError", error="no final video")
+
+    class Scheduler:
+        def __init__(self):
+            self.completed = []
+            self.released = []
+        def complete(self, *args):
+            self.completed.append(args)
+        def release(self, *args, **kwargs):
+            self.released.append((args, kwargs))
+
+    class Payloads:
+        deleted = False
+        def get(self, _task_id):
+            return {"chat_id": 42, "update_id": "33", "type": "text",
+                    "text": "input", "tone": "dengeli"}
+        def delete(self, _task_id):
+            self.deleted = True
+
+    scheduler, payloads, sent = Scheduler(), Payloads(), []
+    monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", tmp_path)
+    monkeypatch.setattr(vds_bot, "job_calistir", lambda *_a, **_k: pytest.fail("failed task must not rerun"))
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: sent.append(_a))
+    monkeypatch.setattr(vds_bot, "delete_message", lambda *_a, **_k: None)
+
+    vds_bot._scheduled_task_run(
+        {"task_id": task_id, "chat_id": "42", "lease_token": "lease"},
+        scheduler, payloads, "worker",
+    )
+
+    assert not scheduler.completed
+    assert scheduler.released
+    assert not payloads.deleted
+    assert not sent, "already-delivered final report must not trigger a second message"
+
+
+def test_parent_heartbeat_retries_one_transient_renew_failure(monkeypatch, tmp_path):
+    job_dir = tmp_path / "heartbeat-retry-job"
+    renewals = []
+    class Scheduler:
+        def renew(self, *args):
+            renewals.append(args)
+            if len(renewals) == 1:
+                raise OSError("temporary local I/O failure")
+
+    def fake_mkdtemp(**_kwargs):
+        job_dir.mkdir()
+        return str(job_dir)
+
+    def fake_worker(_env, cancel_event=None):
+        assert cancel_event is not None
+        time.sleep(0.08)
+        return 0
+
+    monkeypatch.setattr(vds_bot.tempfile, "mkdtemp", fake_mkdtemp)
+    monkeypatch.setattr(vds_bot, "SCHEDULER_HEARTBEAT_SECONDS", 0.01)
+    monkeypatch.setattr(vds_bot, "_worker_calistir", fake_worker)
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
+    monkeypatch.setattr(vds_bot, "delete_message", lambda *_a, **_k: None)
+    result = vds_bot.job_calistir(
+        {"chat_id": 42, "update_id": "34", "type": "text", "text": "test", "tone": "dengeli"},
+        lease_context={"scheduler": Scheduler(), "task_id": "tg_auto_42_34",
+                       "worker_id": "worker", "lease_token": "lease"},
+    )
+    assert result == 0
+    assert len(renewals) >= 2
