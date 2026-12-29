@@ -336,7 +336,7 @@ def _main():
         approval_manifest = store.read(session_id)
         keyboard = {"inline_keyboard": [
             [_button("✅ Seslendirme metnini onayla", "script_ok", session_id,
-                     _approval_token(approval_manifest, "text"))],
+                     _approval_token(approval_manifest, "script_checkpoint"))],
             [_button("🤖 Notla yeniden hazırla", "script_ai", session_id),
              _button("✍️ Metni kendim düzenleyeceğim", "script_manual", session_id)],
         ]}
