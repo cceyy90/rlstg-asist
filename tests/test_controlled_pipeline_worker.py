@@ -41,6 +41,10 @@ def test_send_cover_uses_the_active_session_store_root(tmp_path, monkeypatch):
             assert _session_id == session_id
             return session_dir
 
+        def read(self, _session_id):
+            assert _session_id == session_id
+            return {"artifacts": {"cover": {"sha256": "c" * 64}}}
+
     sent = []
     monkeypatch.setitem(sys.modules, "telegram.telegram_pipeline_worker", SimpleNamespace(
         _delivery_context=lambda: None,
