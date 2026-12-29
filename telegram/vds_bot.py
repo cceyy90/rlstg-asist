@@ -494,7 +494,6 @@ def job_calistir(job, lease_context=None):
                     cancel_event.set()
                     return
         heartbeat_thread = threading.Thread(target=_heartbeat, name="production-lease-heartbeat", daemon=True)
-        heartbeat_thread.start()
 
     env = dict(os.environ)
     env.update({
@@ -516,6 +515,8 @@ def job_calistir(job, lease_context=None):
     env.pop("VIDEO_FILES", None)
     env.pop("TEXT_INPUT", None)
     video_yolu = None
+    if heartbeat_thread is not None:
+        heartbeat_thread.start()
     try:
         if job["type"] == "video":
             ad = f"{job['update_id']}_{_safe_filename(job['filename'])}"
