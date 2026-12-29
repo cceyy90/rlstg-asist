@@ -47,9 +47,16 @@ class TelegramDeliveryError(RuntimeError):
         self.ambiguous = ambiguous
 
 
+def _require_current_lease():
+    context = _delivery_context()
+    if context and not context[1]():
+        raise TelegramDeliveryError("Production lease is no longer valid; Telegram action blocked.", ambiguous=True)
+    return context
+
+
 def _tracked_telegram_request(endpoint, *, data, files=None, timeout=60,
                               delivery_key=None, part_index=0, part_count=1, allow_retry=False):
-    context = _delivery_context() if delivery_key else None
+    context = _require_current_lease()
     ledger = validator = None
     started = False
     finished = False
@@ -381,6 +388,7 @@ def send_message(text, *, delivery_key=None, part_index=0, part_count=1, allow_r
 
 
 def edit_message(message_id, text):
+    _require_current_lease()
     if len(text.encode("utf-16-le")) // 2 > TELEGRAM_TEXT_LIMIT:
         raise ValueError("Telegram mesajı çok uzun; parçalanmalı.")
     r = requests.post(f"{_base()}/editMessageText", data={"chat_id": _chat_id(), "message_id": message_id, "text": text}, timeout=60)
@@ -394,6 +402,7 @@ def edit_message(message_id, text):
 
 def delete_message(message_id):
     """Delete one known message id created by this pipeline in the configured chat."""
+    _require_current_lease()
     if not message_id:
         return False
     response = requests.post(
