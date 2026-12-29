@@ -1305,9 +1305,12 @@ def _send_final_report(message_id, text, on_page_sent=None, delivery_key="final_
     if callable(on_page_sent):
         on_page_sent(message_id)
     for index, (header, body) in enumerate(pages[1:], start=1):
-        response = send_message(
-            header + body, delivery_key=delivery_key, part_index=index, part_count=len(pages),
-        )
+        if context:
+            response = send_message(
+                header + body, delivery_key=delivery_key, part_index=index, part_count=len(pages),
+            )
+        else:
+            response = send_message(header + body)
         page_id = response["result"]["message_id"]
         sent_ids.append(page_id)
         if callable(on_page_sent):
@@ -1335,10 +1338,14 @@ def _send_telegram_text(text, delivery_key=None):
     """Send every part with an independent durable delivery record."""
     responses = []
     parts = _telegram_text_chunks(text)
+    context = _delivery_context() if delivery_key else None
     for index, part in enumerate(parts):
-        responses.append(send_message(
-            part, delivery_key=delivery_key, part_index=index, part_count=len(parts),
-        ))
+        if context:
+            responses.append(send_message(
+                part, delivery_key=delivery_key, part_index=index, part_count=len(parts),
+            ))
+        else:
+            responses.append(send_message(part))
     return responses
 
 
@@ -1748,8 +1755,11 @@ def _telegram_video_boyutunu_dogrula_ve_sikistir(final_path: str, log, warnings:
 
 
 def _send_video_with_fallback(final_path: str, caption: str, log, warnings: list):
+    context = _delivery_context()
     try:
-        return send_video(final_path, caption, delivery_key="video")
+        if context:
+            return send_video(final_path, caption, delivery_key="video")
+        return send_video(final_path, caption)
     except TelegramDeliveryError as exc:
         msg = str(exc)
         if exc.status_code == 413:
@@ -1761,7 +1771,9 @@ def _send_video_with_fallback(final_path: str, caption: str, log, warnings: list
                 fallback_path = telegram_limitine_sigdir(final_path, log, limit_mb=_telegram_video_limit_mb())
                 if fallback_path and Path(fallback_path).exists() and fallback_path != final_path:
                     log(f"🔁 Fallback sıkıştırma sonrası yeniden gönderiliyor: {dosya_boyutu_mb(fallback_path):.1f} MB")
-                    return send_video(fallback_path, caption, delivery_key="video", allow_retry=True)
+                    if context:
+                        return send_video(fallback_path, caption, delivery_key="video", allow_retry=True)
+                    return send_video(fallback_path, caption)
             except Exception as exc2:
                 log(f"⚠️ Fallback sıkıştırma gönderimi de başarısız: {exc2}")
         raise
@@ -2113,10 +2125,15 @@ def process_text(text):
             lambda: _timed_action(
                 log,
                 "Telegram TTS WAV belge yükleme",
-                lambda: send_document(
-                    tts_path,
-                    "Text-mode TTS WAV; dosya belge olarak eklendi, audio formatına dönüştürülmedi.",
-                    delivery_key="tts_wave",
+                lambda: (
+                    send_document(
+                        tts_path,
+                        "Text-mode TTS WAV; dosya belge olarak eklendi, audio formatına dönüştürülmedi.",
+                        delivery_key="tts_wave",
+                    ) if _delivery_context() else send_document(
+                        tts_path,
+                        "Text-mode TTS WAV; dosya belge olarak eklendi, audio formatına dönüştürülmedi.",
+                    )
                 ),
             ),
             delivery_status, delivery_errors, log,
