@@ -2051,9 +2051,14 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
             rhythm_failed = False
         elif manual_user_supplied:
             # The user explicitly approved this exact text. It bypasses AI Critic,
-            # but still passes the deterministic rhythm, Fact Lock and QA gates.
+            # but still passes deterministic rhythm, Fact Lock and QA gates.
             critic_durumu = dict(onceki_critic_durumu)
-            rhythm_check = approved_checkpoint.get("rhythm_check") or {"passed": True, "reason": "not_duo"}
+            rhythm_check = approved_checkpoint.get("rhythm_check")
+            if not isinstance(rhythm_check, dict):
+                rhythm_check = (
+                    _duo_ritim_kontrolu(script_state)
+                    if mod == "DUO" else {"passed": True, "reason": "not_duo"}
+                )
             rhythm_failed = not bool(rhythm_check.get("passed", False))
         elif mod == "DUO" and strateji == "tts_tekrar":
             # Aynı onaylı metin için TTS tekrarı: yeni aday YOK, Writer YOK.
