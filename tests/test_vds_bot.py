@@ -897,6 +897,68 @@ def test_controlled_cancel_closes_a_waiting_manual_session(monkeypatch):
     assert messages and "iptal edildi" in messages[0].lower()
 
 
+def test_controlled_cancel_closes_threads_waiting_session(monkeypatch):
+    """PR #48 P1 regresyonu: Threads onay aşamasında /kontrollu_iptal çalışmalı."""
+    manifest = {
+        "session_id": "d" * 32, "revision": 8, "chat_id": "42",
+        "status": "THREADS_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+    }
+    messages = []
+
+    class Store:
+        def active_session(self, _chat_id):
+            return manifest
+
+        def transition(self, _session_id, _revision, status, error=None):
+            manifest["status"] = status
+            manifest["last_error"] = error
+            return manifest
+
+    class Scheduler:
+        def has_active_manual_session_tasks(self, _session_id):
+            return False
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (Scheduler(), None, "worker"))
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: messages.append(text))
+
+    vds_bot._controlled_cancel(42)
+
+    assert manifest["status"] == "IPTAL"
+    assert messages and "iptal edildi" in messages[0].lower()
+
+
+def test_controlled_cancel_defers_threads_waiting_session_when_task_active(monkeypatch):
+    """Scheduler aktif iş kontrolü Threads beklemesinde de aynen korunmalı."""
+    manifest = {
+        "session_id": "d" * 32, "revision": 8, "chat_id": "42",
+        "status": "THREADS_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+    }
+    messages = []
+
+    class Store:
+        def active_session(self, _chat_id):
+            return manifest
+
+        def transition(self, *_args, **_kwargs):
+            pytest.fail("Aktif MANUEL işi varken Threads oturumu iptal edilmemeli")
+
+    class Scheduler:
+        def has_active_manual_session_tasks(self, _session_id):
+            return True
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (Scheduler(), None, "worker"))
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: messages.append(text))
+
+    vds_bot._controlled_cancel(42)
+
+    assert manifest["status"] == "THREADS_BEKLIYOR"
+    assert messages and "kuyrukta veya çalışan" in messages[0]
+
+
 def test_controlled_cancel_offers_explicit_resolution_for_ambiguous_delivery(monkeypatch):
     manifest = {
         "session_id": "e" * 32, "revision": 9, "chat_id": "42",

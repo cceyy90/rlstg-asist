@@ -1176,7 +1176,7 @@ def _controlled_cancel(chat_id):
             reply_markup=keyboard,
         )
         return
-    if status not in {"HIKAYE_BEKLIYOR", "METIN_ONAYI_BEKLIYOR", "KAPAK_BEKLIYOR", "QA_KALDI", "HATA_KURTARILABILIR"}:
+    if status not in {"HIKAYE_BEKLIYOR", "METIN_ONAYI_BEKLIYOR", "THREADS_BEKLIYOR", "KAPAK_BEKLIYOR", "QA_KALDI", "HATA_KURTARILABILIR"}:
         send(
             chat_id,
             "⚠️ Bu aşama kuyrukta veya çalışıyor. Çift işlem/yarım dosya riskini önlemek için "
