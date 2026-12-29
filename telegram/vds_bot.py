@@ -920,7 +920,7 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                         else:
                             message_text = "❌ Render/teslimat aşaması tamamlanamadı. Üretilmiş video ve onaylar korundu; güvenli aşamadan devam edebilirsin."
                         send(job["chat_id"], message_text, reply_markup=keyboard)
-                elif status == "TESLIM_BELIRSIZ" or current.get("overall") in {"ambiguous", "partial"}:
+                elif (status == "TESLIM_BELIRSIZ" or current.get("overall") in {"ambiguous", "partial"}) and not parent_error_reported:
                     send(job["chat_id"], "⚠️ Aşama mesajının teslim sonucu belirsiz. Çift gönderim yapmamak için otomatik tekrar durduruldu; sohbeti kontrol et.")
                 elif current.get("overall") == "not_started" and not parent_error_reported:
                     keyboard = None
@@ -966,7 +966,7 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                             _button("✅ Kapağı onayla", "cover_ok", session_id),
                         ]]}
                     send(job["chat_id"], "❌ Kontrollü aşama tamamlanamadı. Oturum ve önceki onayların korundu; aşağıdaki düğmelerle güvenli biçimde devam edebilirsin." + suffix, reply_markup=keyboard)
-                else:
+                elif current.get("overall") in {"ambiguous", "partial"} and not parent_error_reported:
                     send(job["chat_id"], "⚠️ Aşama mesajının bazı parçalarının teslim sonucu belirsiz. Çift gönderim yapmamak için otomatik tekrar durduruldu; sohbeti kontrol et.")
         delete_message(job.get("chat_id"), job.get("progress_message_id"))
         return
