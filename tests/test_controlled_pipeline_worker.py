@@ -164,3 +164,37 @@ def test_worker_redaction_masks_telegram_urls_bearer_and_query_keys():
     for secret in ("telegram-secret-token", "bearer-secret", "query-secret", "plain-secret"):
         assert secret not in redacted
     assert "[REDACTED]" in redacted
+
+
+
+def test_manual_retry_rejects_a_different_incoming_video(tmp_path):
+    from core.session_manifest import sha256_file
+
+    original = tmp_path / "original.mp4"
+    replacement = tmp_path / "replacement.mp4"
+    original.write_bytes(b"video-A")
+    replacement.write_bytes(b"video-B")
+    existing = {"input_hash": sha256_file(original)}
+
+    with pytest.raises(RuntimeError, match="başka bir MANUEL videonun oturumu açık"):
+        worker._verify_existing_source(existing, replacement)
+
+
+def test_manual_retry_accepts_the_same_incoming_video(tmp_path):
+    from core.session_manifest import sha256_file
+
+    original = tmp_path / "original.mp4"
+    retry = tmp_path / "retry.mp4"
+    original.write_bytes(b"same-video")
+    retry.write_bytes(b"same-video")
+    worker._verify_existing_source({"input_hash": sha256_file(original)}, retry)
+
+
+def test_approval_callback_token_is_bound_to_artifact_hash():
+    digest = "a" * 64
+    token = worker._approval_token({"artifacts": {"text": {"sha256": digest}}}, "text")
+    button = worker._button("Onayla", "script_ok", "b" * 32, token)
+
+    assert token == "a" * 16
+    assert button["callback_data"] == f"ctl:script_ok:{'b' * 32}:{'a' * 16}"
+    assert len(button["callback_data"].encode("utf-8")) <= 64
