@@ -576,18 +576,22 @@ def test_controlled_text_reply_becomes_stage_note_not_a_new_auto_job(monkeypatch
     queued = []
     manifest = {
         "session_id": "c" * 32, "revision": 7, "chat_id": "42", "status": "METIN_ONAYI_BEKLIYOR",
-        "metadata": {"controlled_pipeline": True, "awaiting_input": "script_feedback"},
+        "metadata": {"controlled_pipeline": True, "awaiting_input": "script_feedback",
+                     "awaiting_input_message_id": 900},
     }
 
     class Store:
         def active_session(self, _chat_id):
             return dict(manifest)
 
-        def set_interaction_state(self, _session_id, _revision, value):
+        def set_interaction_state(self, _session_id, _revision, value, *, prompt_message_id=None):
             if value is None:
                 manifest["metadata"].pop("awaiting_input", None)
+                manifest["metadata"].pop("awaiting_input_message_id", None)
             else:
                 manifest["metadata"]["awaiting_input"] = value
+                if prompt_message_id is not None:
+                    manifest["metadata"]["awaiting_input_message_id"] = prompt_message_id
             return dict(manifest)
 
         def read(self, _session_id):
@@ -596,12 +600,38 @@ def test_controlled_text_reply_becomes_stage_note_not_a_new_auto_job(monkeypatch
     monkeypatch.setattr(vds_bot, "_controlled_store", Store)
     monkeypatch.setattr(vds_bot, "_enqueue_manual_task", lambda *a, **k: queued.append((a, k, manifest["metadata"].get("awaiting_input"))))
     monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
-    consumed = vds_bot._controlled_text_input(42, {"message_id": 123, "text": "Fiyatı güncelle, DUO doğallığını koru."})
+    consumed = vds_bot._controlled_text_input(42, {
+        "message_id": 123, "text": "Fiyatı güncelle, DUO doğallığını koru.",
+        "reply_to_message": {"message_id": 900, "from": {"is_bot": True}},
+    })
     assert consumed is True
     assert queued[0][0][2:4] == ("B", "script_ai")
     assert queued[0][1]["note"] == "Fiyatı güncelle, DUO doğallığını koru."
     assert queued[0][2] is None
     assert "awaiting_input" not in manifest["metadata"]
+    assert "awaiting_input_message_id" not in manifest["metadata"]
+
+
+def test_controlled_unrelated_text_does_not_consume_waiting_manual_input(monkeypatch):
+    manifest = {
+        "session_id": "d" * 32, "revision": 3, "chat_id": "42",
+        "status": "METIN_ONAYI_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True, "awaiting_input": "script_feedback",
+                     "awaiting_input_message_id": 901},
+    }
+
+    class Store:
+        def active_session(self, _chat_id):
+            return dict(manifest)
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    assert vds_bot._controlled_text_input(42, {
+        "message_id": 124, "text": "https://example.com/yeni-video",
+    }) is False
+    assert vds_bot._controlled_text_input(42, {
+        "message_id": 125, "text": "Bu da başka bir bot mesajına yanıt.",
+        "reply_to_message": {"message_id": 902, "from": {"is_bot": True}},
+    }) is False
 
 
 def test_controlled_session_unprompted_text_falls_through_to_auto_intake(monkeypatch):
@@ -626,7 +656,8 @@ def test_controlled_text_input_keeps_awaiting_state_when_enqueue_fails(monkeypat
     manifest = {
         "session_id": "e" * 32, "revision": 4, "chat_id": "42",
         "status": "METIN_ONAYI_BEKLIYOR",
-        "metadata": {"controlled_pipeline": True, "awaiting_input": "script_feedback"},
+        "metadata": {"controlled_pipeline": True, "awaiting_input": "script_feedback",
+                     "awaiting_input_message_id": 903},
     }
     calls = []
 
@@ -637,28 +668,36 @@ def test_controlled_text_input_keeps_awaiting_state_when_enqueue_fails(monkeypat
         def read(self, _session_id):
             return dict(manifest)
 
-        def set_interaction_state(self, _session_id, _revision, value):
-            calls.append(value)
+        def set_interaction_state(self, _session_id, _revision, value, *, prompt_message_id=None):
+            calls.append((value, prompt_message_id))
             if value is None:
                 manifest["metadata"].pop("awaiting_input", None)
+                manifest["metadata"].pop("awaiting_input_message_id", None)
             else:
                 manifest["metadata"]["awaiting_input"] = value
+                if prompt_message_id is not None:
+                    manifest["metadata"]["awaiting_input_message_id"] = prompt_message_id
             return dict(manifest)
 
     monkeypatch.setattr(vds_bot, "_controlled_store", Store)
     monkeypatch.setattr(vds_bot, "_enqueue_manual_task",
                         lambda *_a, **_k: (_ for _ in ()).throw(OSError("queue unavailable")))
     monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
-    assert vds_bot._controlled_text_input(42, {"message_id": 456, "text": "Daha kısa yaz."}) is True
+    assert vds_bot._controlled_text_input(42, {
+        "message_id": 456, "text": "Daha kısa yaz.",
+        "reply_to_message": {"message_id": 903, "from": {"is_bot": True}},
+    }) is True
     assert manifest["metadata"].get("awaiting_input") == "script_feedback"
-    assert calls == [None, "script_feedback"]
+    assert manifest["metadata"].get("awaiting_input_message_id") == 903
+    assert calls == [(None, None), ("script_feedback", 903)]
 
 
 def test_controlled_text_input_rejects_stale_waiting_state(monkeypatch):
     manifest = {
         "session_id": "f" * 32, "revision": 5, "chat_id": "42",
         "status": "KAPAK_BEKLIYOR",
-        "metadata": {"controlled_pipeline": True, "awaiting_input": "script_manual"},
+        "metadata": {"controlled_pipeline": True, "awaiting_input": "script_manual",
+                     "awaiting_input_message_id": 904},
     }
     messages = []
 
@@ -668,7 +707,10 @@ def test_controlled_text_input_rejects_stale_waiting_state(monkeypatch):
 
     monkeypatch.setattr(vds_bot, "_controlled_store", Store)
     monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_k: messages.append(text))
-    assert vds_bot._controlled_text_input(42, {"text": "Yanlış aşama girdisi."}) is True
+    assert vds_bot._controlled_text_input(42, {
+        "text": "Yanlış aşama girdisi.",
+        "reply_to_message": {"message_id": 904, "from": {"is_bot": True}},
+    }) is True
     assert messages and "geçerli aşamada" in messages[0]
 
 
@@ -1051,3 +1093,45 @@ def test_script_approval_rejects_old_text_only_token_when_checkpoint_changes(mon
 
     assert responses
     assert "eski" in responses[-1][1]["text"].lower()
+
+
+def test_controlled_prompt_persists_exact_bot_message_id(monkeypatch):
+    sid = "8" * 32
+    manifest = {
+        "session_id": sid,
+        "revision": 2,
+        "chat_id": "42",
+        "status": "METIN_ONAYI_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+        "artifacts": {},
+    }
+
+    class Store:
+        def read(self, _session_id):
+            return dict(manifest)
+
+        def set_interaction_state(self, _session_id, expected_revision, value, *, prompt_message_id=None):
+            assert expected_revision == manifest["revision"]
+            if value is None:
+                manifest["metadata"].pop("awaiting_input", None)
+                manifest["metadata"].pop("awaiting_input_message_id", None)
+            else:
+                manifest["metadata"]["awaiting_input"] = value
+                if prompt_message_id is not None:
+                    manifest["metadata"]["awaiting_input_message_id"] = prompt_message_id
+            manifest["revision"] += 1
+            return dict(manifest)
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
+    monkeypatch.setattr(vds_bot, "api", lambda *_a, **_k: None)
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: {"message_id": 777})
+
+    vds_bot._controlled_callback({
+        "id": "prompt-callback",
+        "data": f"ctl:script_ai:{sid}",
+        "message": {"message_id": 55, "chat": {"id": 42}},
+    })
+
+    assert manifest["metadata"]["awaiting_input"] == "script_feedback"
+    assert manifest["metadata"]["awaiting_input_message_id"] == 777
