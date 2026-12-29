@@ -57,3 +57,37 @@ def test_send_cover_uses_the_active_session_store_root(tmp_path, monkeypatch):
         store=Store(),
     )
     assert sent and sent[0][0] == "sendPhoto"
+
+
+def test_stage_e_delivery_retry_reuses_existing_final_video_without_rendering(tmp_path):
+    final_video = tmp_path / "final.mp4"
+    final_video.write_bytes(b"valid-render")
+
+    class Flow:
+        def _artifact_path(self, _manifest, name):
+            assert name == "final_video"
+            return final_video
+
+        def _load_json(self, _session_id, name):
+            assert name == "payload"
+            return {"caption_state": {"reels_aciklamasi": "approved"}}
+
+        def run_render(self, *_args, **_kwargs):
+            raise AssertionError("A delivery-only retry must not render again")
+
+    logs = []
+    reused = worker._existing_render_package(
+        Flow(), "c" * 32, {"status": "E_CALISIYOR"}, logs.append,
+    )
+    assert reused == (final_video, {"caption_state": {"reels_aciklamasi": "approved"}})
+    assert any("render tekrarlanmıyor" in line for line in logs)
+
+
+def test_stage_e_first_attempt_does_not_reuse_previous_render(tmp_path):
+    class Flow:
+        def _artifact_path(self, *_args):
+            raise AssertionError("No artifact lookup for a fresh queue stage")
+
+    assert worker._existing_render_package(
+        Flow(), "d" * 32, {"status": "E_KUYRUKTA"}, lambda *_: None,
+    ) is None
