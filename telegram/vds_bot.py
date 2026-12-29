@@ -1220,13 +1220,24 @@ def _controlled_callback(callback):
             }[action]
             store.set_interaction_state(session_id, manifest["revision"], waiting)
             prompts = {
-                "story_ai": "Hikâyeyi nasıl yeniden değerlendireyim? Notunu gönder.",
-                "story_manual": "Kullanmak istediğin hikâye konusunu/açısını gönder.",
-                "script_ai": "Senaryoda neyi değiştireyim? Notunu gönder. Örn. fiyatı düzelt, daha vurucu yap, teknik bilgileri ve DUO doğallığını koru.",
-                "script_manual": "Tam seslendirme metnini gönder. DUO için KADIN/ERKEK etiketlerini açıkça kullan.",
-                "cover_ai": "Kapak için istediğin değişiklikleri not olarak gönder.",
+                "story_ai": "Hikâyeyi nasıl yeniden değerlendireyim? Bu mesaja yanıt vererek notunu gönder.",
+                "story_manual": "Kullanmak istediğin hikâye konusunu/açısını bu mesaja yanıt vererek gönder.",
+                "script_ai": "Senaryoda neyi değiştireyim? Bu mesaja yanıt ver. Örn. fiyatı düzelt, daha vurucu yap, teknik bilgileri ve DUO doğallığını koru.",
+                "script_manual": "Tam seslendirme metnini bu mesaja yanıt vererek gönder. DUO için KADIN/ERKEK etiketlerini açıkça kullan.",
+                "cover_ai": "Kapak için istediğin değişiklikleri bu mesaja yanıt vererek not olarak gönder.",
             }
-            send(chat_id, prompts[action])
+            prompt = send(chat_id, prompts[action])
+            prompt_message_id = prompt.get("message_id") if isinstance(prompt, dict) else None
+            current = store.read(session_id)
+            if prompt_message_id:
+                store.set_interaction_state(
+                    session_id, current["revision"], waiting,
+                    prompt_message_id=prompt_message_id,
+                )
+            elif (current.get("metadata") or {}).get("awaiting_input") == waiting:
+                # Do not leave a live input slot when Telegram did not confirm
+                # that the user actually received the prompt.
+                store.set_interaction_state(session_id, current["revision"], None)
         elif action == "story_ok":
             if (manifest.get("metadata") or {}).get("awaiting_input"):
                 manifest = store.set_interaction_state(session_id, manifest["revision"], None)
@@ -1321,6 +1332,15 @@ def _controlled_text_input(chat_id, message):
         # No MANUEL prompt is awaiting a reply: leave ordinary text/link input
         # to the existing AUTO intake path instead of consuming it here.
         return False
+    reply = message.get("reply_to_message") or {}
+    expected_prompt_id = metadata.get("awaiting_input_message_id")
+    if (
+        not expected_prompt_id
+        or str(reply.get("message_id") or "") != str(expected_prompt_id)
+        or (reply.get("from") or {}).get("is_bot") is not True
+    ):
+        # A live MANUEL input slot must never swallow unrelated user messages.
+        return False
     stage_action = {
         "story_feedback": ("A", "story_ai", {"HIKAYE_BEKLIYOR"}),
         "story_manual": ("A", "story_manual", {"HIKAYE_BEKLIYOR"}),
@@ -1350,7 +1370,10 @@ def _controlled_text_input(chat_id, message):
             try:
                 current = store.read(manifest["session_id"])
                 if current.get("status") in stage_action[2] and not (current.get("metadata") or {}).get("awaiting_input"):
-                    store.set_interaction_state(current["session_id"], current["revision"], action)
+                    store.set_interaction_state(
+                        current["session_id"], current["revision"], action,
+                        prompt_message_id=expected_prompt_id,
+                    )
             except Exception as restore_exc:
                 log(f"Kontrollü giriş bekleme durumu geri yüklenemedi: {type(restore_exc).__name__}: {restore_exc}")
         log(f"Kontrollü kullanıcı girdisi kuyruğa alınamadı: {type(exc).__name__}: {exc}")

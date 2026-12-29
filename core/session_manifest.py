@@ -374,20 +374,34 @@ class SessionManifestStore:
         return self._write_update(session_id, expected_revision, mutate)
 
     def set_interaction_state(self, session_id: str, expected_revision: int,
-                              awaiting_input: str | None) -> dict[str, Any]:
-        """Persist Telegram's next expected user input without invalidating approvals."""
+                              awaiting_input: str | None, *,
+                              prompt_message_id: int | str | None = None) -> dict[str, Any]:
+        """Persist the exact Telegram prompt a controlled reply must reference."""
         value = str(awaiting_input or "").strip() or None
         allowed = {None, "story_feedback", "story_manual", "script_feedback",
                    "script_manual", "cover_feedback"}
         if value not in allowed:
             raise ValueError("Unknown controlled interaction state.")
+        prompt_id = None
+        if prompt_message_id is not None:
+            try:
+                prompt_id = int(prompt_message_id)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Invalid controlled prompt message ID.") from exc
+            if prompt_id <= 0:
+                raise ValueError("Invalid controlled prompt message ID.")
 
         def mutate(manifest):
             metadata = dict(manifest.get("metadata") or {})
             if value is None:
                 metadata.pop("awaiting_input", None)
+                metadata.pop("awaiting_input_message_id", None)
             else:
                 metadata["awaiting_input"] = value
+                if prompt_id is None:
+                    metadata.pop("awaiting_input_message_id", None)
+                else:
+                    metadata["awaiting_input_message_id"] = prompt_id
             manifest["metadata"] = metadata
             manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
