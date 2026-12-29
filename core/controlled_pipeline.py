@@ -1055,18 +1055,18 @@ class ControlledPipeline:
         reels_state = dict(updated_reels)
         reels_state.pop("kapak_secim", None)
         reels_state.pop("secilen_kapak", None)
+        qa_notes = "\n\n".join(filter(None, [
+            str(metadata.get("production_notes") or ""),
+            "KULLANICININ KAPAK YENİDEN DEĞERLENDİRME NOTU:\n" + note,
+        ]))
         # Regenerated candidates must receive the same specialist selection used
         # by the normal cover QA path; otherwise _kapak_qa_adayi is unverified.
         reels_state = pipeline_core._kapak_qa_icin_sec(
             router, reels_state, video_state, fact_state, editorial_state,
             metadata.get("content_tone") or "dengeli",
-            str(metadata.get("production_notes") or "") + "\n\n" + note,
+            qa_notes,
             log, qa_context,
         )
-        qa_notes = "\n\n".join(filter(None, [
-            str(metadata.get("production_notes") or ""),
-            "KULLANICININ KAPAK YENİDEN DEĞERLENDİRME NOTU:\n" + note,
-        ]))
         social_provenance = context.get("social_asset_provenance") or {}
         audio_path = self._artifact_path(manifest, "tts_audio")
         qa_state, _qa_model = pipeline_core._qa_calistir(
