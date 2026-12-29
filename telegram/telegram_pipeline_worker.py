@@ -23,6 +23,88 @@ from core.production_metrics import diagnostic, editorial_trace, production_metr
 from core.dikey import analiz_kopyasi_olustur
 from core.social_fallbacks import looks_like_artifact, text as _text
 
+_DELIVERY_CONTEXT = None
+
+
+def _delivery_context():
+    global _DELIVERY_CONTEXT
+    if _DELIVERY_CONTEXT is None:
+        from telegram.delivery_ledger import delivery_context_from_env
+        _DELIVERY_CONTEXT = delivery_context_from_env() or False
+    return None if _DELIVERY_CONTEXT is False else _DELIVERY_CONTEXT
+
+
+def _delivery_initialize_assets(statuses):
+    context = _delivery_context()
+    if context:
+        context[0].initialize_assets(statuses)
+
+
+def _delivery_set_report_update_status(status, error_type=None):
+    context = _delivery_context()
+    if context:
+        context[0].set_report_update_status(status, error_type=error_type)
+
+
+class TelegramDeliveryError(RuntimeError):
+    def __init__(self, message, status_code=None, ambiguous=False):
+        super().__init__(message)
+        self.status_code = status_code
+        self.ambiguous = ambiguous
+
+
+def _require_current_lease():
+    context = _delivery_context()
+    if context and not context[1]():
+        raise TelegramDeliveryError("Production lease is no longer valid; Telegram action blocked.", ambiguous=True)
+    return context
+
+
+def _tracked_telegram_request(endpoint, *, data, files=None, timeout=60,
+                              delivery_key=None, part_index=0, part_count=1, allow_retry=False):
+    context = _require_current_lease()
+    ledger = validator = None
+    started = False
+    finished = False
+    if context and delivery_key:
+        ledger, validator = context
+        ledger.begin(delivery_key, part_index, part_count, lease_valid=validator, allow_retry=allow_retry)
+        started = True
+    try:
+        response = requests.post(f"{_base()}/{endpoint}", data=data, files=files, timeout=timeout)
+        if not response.ok:
+            error = _telegram_api_hatasi(response, endpoint)
+            status = getattr(error, "status_code", None)
+            result_status = "failed_definitive" if status in {400, 401, 403, 404, 413, 429} else "ambiguous"
+            if ledger:
+                ledger.finish(delivery_key, part_index, result_status, http_status=status,
+                              error_type=type(error).__name__)
+                finished = True
+            raise error
+        try:
+            payload = response.json()
+        except Exception as exc:
+            raise TelegramDeliveryError(f"Telegram {endpoint}: invalid JSON response", ambiguous=True) from exc
+        result = payload.get("result") if isinstance(payload, dict) else None
+        message_id = result.get("message_id") if isinstance(result, dict) else None
+        if (not isinstance(payload, dict) or payload.get("ok") is not True
+                or type(message_id) is not int or message_id <= 0):
+            raise TelegramDeliveryError(f"Telegram {endpoint}: success response could not be verified", ambiguous=True)
+        if ledger:
+            ledger.finish(delivery_key, part_index, "delivered", message_id=message_id,
+                          http_status=response.status_code)
+            finished = True
+        return payload
+    except Exception as exc:
+        if ledger and started and not finished:
+            try:
+                ledger.finish(delivery_key, part_index, "ambiguous",
+                              http_status=getattr(exc, "status_code", None),
+                              error_type=type(exc).__name__)
+            except Exception:
+                pass
+        raise
+
 
 def _token():
     return os.environ["TELEGRAM_BOT_TOKEN"]
@@ -49,12 +131,16 @@ def _scrub(metin) -> str:
 
 
 def _telegram_api_hatasi(r, eylem: str) -> RuntimeError:
-    """URL/token içermeyen güvenli bir API hata mesajı üretir."""
+    """URL/token içermeyen, HTTP durum kodunu koruyan güvenli hata."""
     try:
         aciklama = str((r.json() or {}).get("description") or "")
     except Exception:
         aciklama = ""
-    return RuntimeError(f"Telegram {eylem} başarısız: HTTP {r.status_code} {aciklama[:200]}".strip())
+    return TelegramDeliveryError(
+        f"Telegram {eylem} başarısız: HTTP {r.status_code} {aciklama[:200]}".strip(),
+        status_code=r.status_code,
+        ambiguous=int(r.status_code) >= 500 or int(r.status_code) in {408, 425},
+    )
 
 
 def _chat_id():
@@ -297,26 +383,32 @@ def _write_pipeline_result(document, log=None, path="pipeline_result.json"):
         return False
 
 
-def send_message(text):
+def send_message(text, *, delivery_key=None, part_index=0, part_count=1, allow_retry=False):
     if len(text.encode("utf-16-le")) // 2 > TELEGRAM_TEXT_LIMIT:
         raise ValueError("Telegram mesajı çok uzun; parçalanmalı.")
-    r = requests.post(f"{_base()}/sendMessage", data={"chat_id": _chat_id(), "text": text}, timeout=60)
-    if not r.ok:
-        raise _telegram_api_hatasi(r, "sendMessage")
-    return r.json()
+    return _tracked_telegram_request(
+        "sendMessage", data={"chat_id": _chat_id(), "text": text}, timeout=60,
+        delivery_key=delivery_key, part_index=part_index, part_count=part_count,
+        allow_retry=allow_retry,
+    )
 
 
 def edit_message(message_id, text):
+    _require_current_lease()
     if len(text.encode("utf-16-le")) // 2 > TELEGRAM_TEXT_LIMIT:
         raise ValueError("Telegram mesajı çok uzun; parçalanmalı.")
     r = requests.post(f"{_base()}/editMessageText", data={"chat_id": _chat_id(), "message_id": message_id, "text": text}, timeout=60)
     if not r.ok:
         raise _telegram_api_hatasi(r, "editMessageText")
-    return r.json()
+    payload = r.json()
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        raise TelegramDeliveryError("Telegram editMessageText response could not be verified", ambiguous=True)
+    return payload
 
 
 def delete_message(message_id):
     """Delete one known message id created by this pipeline in the configured chat."""
+    _require_current_lease()
     if not message_id:
         return False
     response = requests.post(
@@ -332,30 +424,31 @@ def delete_message(message_id):
     return True
 
 
-def send_video(path, caption):
+def send_video(path, caption, *, delivery_key=None, part_index=0, part_count=1, allow_retry=False):
     caption = str(caption or "")
     if len(caption) > TELEGRAM_VIDEO_CAPTION_LIMIT:
         raise ValueError("Video caption exceeds Telegram's limit; refusing to truncate QA-approved text.")
     with open(path, "rb") as fh:
-        r = requests.post(f"{_base()}/sendVideo", data={"chat_id": _chat_id(), "caption": caption}, files={"video": (Path(path).name, fh, "video/mp4")}, timeout=300)
-    if not r.ok:
-        raise _telegram_api_hatasi(r, "sendVideo")
+        return _tracked_telegram_request(
+            "sendVideo", data={"chat_id": _chat_id(), "caption": caption},
+            files={"video": (Path(path).name, fh, "video/mp4")}, timeout=300,
+            delivery_key=delivery_key, part_index=part_index, part_count=part_count,
+            allow_retry=allow_retry,
+        )
 
 
-def send_document(path, caption=""):
+def send_document(path, caption="", *, delivery_key=None, part_index=0, part_count=1, allow_retry=False):
     """Upload an arbitrary file as a document (not as assumed audio media)."""
     path = Path(path)
     mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     with path.open("rb") as handle:
-        response = requests.post(
-            f"{_base()}/sendDocument",
+        return _tracked_telegram_request(
+            "sendDocument",
             data={"chat_id": _chat_id(), "caption": str(caption or "")[:TELEGRAM_VIDEO_CAPTION_LIMIT]},
-            files={"document": (path.name, handle, mime_type)},
-            timeout=300,
+            files={"document": (path.name, handle, mime_type)}, timeout=300,
+            delivery_key=delivery_key, part_index=part_index, part_count=part_count,
+            allow_retry=allow_retry,
         )
-    if not response.ok:
-        raise _telegram_api_hatasi(response, "sendDocument")
-    return response.json()
 
 
 def video_duration(path):
@@ -953,12 +1046,17 @@ def _video_delivery_lines(delivery):
     if not isinstance(delivery, dict):
         return []
     labels = {"video": "Video", "caption": "Caption", "threads": "Threads metni (Telegram)"}
-    states = {"pending": "📤 Raporun ardından gönderilecek", "delivered": "✅ Gönderildi", "failed": "❌ Gönderilemedi",
+    states = {"pending": "📤 Raporun ardından gönderilecek", "delivered": "✅ Gönderildi",
+              "failed": "❌ Kesin olarak gönderilemedi",
+              "ambiguous": "⚠️ Sonuç belirsiz; otomatik tekrar yapılmadı",
               "not_available": "⏭️ Üretilmedi", "quarantined": "⛔ Karantinada; gönderilmedi"}
     lines = [f"• {label}: {states.get(delivery.get(key), 'Bilinmiyor')}" for key, label in labels.items()]
     failed = [label for key, label in labels.items() if delivery.get(key) == "failed"]
+    ambiguous = [label for key, label in labels.items() if delivery.get(key) == "ambiguous"]
     if failed:
-        lines.append("❌ Telegram teslimatında başarısız: " + ", ".join(failed))
+        lines.append("❌ Telegram teslimatında kesin ret: " + ", ".join(failed))
+    if ambiguous:
+        lines.append("⚠️ Telegram teslimat sonucu belirsiz: " + ", ".join(ambiguous))
     return lines
 
 
@@ -1196,7 +1294,24 @@ def _telegram_report_parts(text, limit=TELEGRAM_TEXT_LIMIT):
         reserve = needed
 
 
-def _send_final_report(message_id, text, on_page_sent=None):
+def _final_report_retry_allowed():
+    """Retry a report only when Telegram definitively rejected its first page."""
+    context = _delivery_context()
+    if not context:
+        return False
+    asset = context[0].summary().get("assets", {}).get("final_report", {})
+    part = asset.get("parts", {}).get("0", {})
+    return part.get("status") == "failed_definitive"
+
+
+def _send_video_final_report(message_id, text, on_page_sent=None):
+    # Keep the legacy AUTO/test call signature unchanged when durable scheduling is off.
+    if _delivery_context():
+        return _send_final_report(message_id, text, on_page_sent=on_page_sent)
+    return _send_final_report(message_id, text)
+
+
+def _send_final_report(message_id, text, on_page_sent=None, delivery_key="final_report", allow_retry=False):
     """Edit the progress message into report page one, then send later pages.
 
     on_page_sent lets text-only delivery retain IDs if a later page fails.
@@ -1207,15 +1322,39 @@ def _send_final_report(message_id, text, on_page_sent=None):
     pages = _telegram_report_parts(text, limit=TELEGRAM_TEXT_LIMIT - 420)
     if not pages:
         return []
-    edit_message(message_id, pages[0][0] + pages[0][1])
+    context = _delivery_context() if delivery_key else None
+    if context:
+        ledger, validator = context
+        ledger.initialize_assets({delivery_key: "pending"})
+        ledger.begin(delivery_key, 0, len(pages), lease_valid=validator, allow_retry=allow_retry)
+    try:
+        edit_message(message_id, pages[0][0] + pages[0][1])
+    except Exception as exc:
+        if context:
+            try:
+                status_code = getattr(exc, "status_code", None)
+                outcome = "failed_definitive" if status_code in {400, 401, 403, 404, 413, 429} else "ambiguous"
+                ledger.finish(delivery_key, 0, outcome, http_status=status_code,
+                              error_type=type(exc).__name__)
+            except Exception:
+                pass
+        raise
+    if context:
+        ledger.finish(delivery_key, 0, "delivered", message_id=int(message_id))
     sent_ids = [message_id]
     if callable(on_page_sent):
         on_page_sent(message_id)
-    for header, body in pages[1:]:
-        response = send_message(header + body)
+    for index, (header, body) in enumerate(pages[1:], start=1):
+        if context:
+            response = send_message(
+                header + body, delivery_key=delivery_key, part_index=index, part_count=len(pages),
+                allow_retry=allow_retry,
+            )
+        else:
+            response = send_message(header + body)
         message = (response or {}).get("result") or {}
-        if message.get("message_id"):
-            page_id = message["message_id"]
+        page_id = message.get("message_id")
+        if page_id:
             sent_ids.append(page_id)
             if callable(on_page_sent):
                 on_page_sent(page_id)
@@ -1238,11 +1377,18 @@ def _update_final_report(message_ids, text, log=None):
                 log(f"⚠️ Fazla rapor sayfası silinemedi (id={message_id}): {type(exc).__name__}")
     return ids
 
-def _send_telegram_text(text):
-    """Send all parts of a long result; `send_message` must never truncate it."""
+def _send_telegram_text(text, delivery_key=None):
+    """Send every part with an independent durable delivery record."""
     responses = []
-    for part in _telegram_text_chunks(text):
-        responses.append(send_message(part))
+    parts = _telegram_text_chunks(text)
+    context = _delivery_context() if delivery_key else None
+    for index, part in enumerate(parts):
+        if context:
+            responses.append(send_message(
+                part, delivery_key=delivery_key, part_index=index, part_count=len(parts),
+            ))
+        else:
+            responses.append(send_message(part))
     return responses
 
 
@@ -1311,7 +1457,8 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
     }
     display_status = {
         "delivered": "✅ Gönderildi",
-        "failed": "❌ Gönderilemedi",
+        "failed": "❌ Kesin olarak gönderilemedi",
+        "ambiguous": "⚠️ Sonuç belirsiz; otomatik tekrar yapılmadı",
         "not_available": "— Üretilmedi / yok",
         "quarantined": "⛔ Karantinada; gönderilmedi",
         "pending": "⏳ Bekliyor",
@@ -1340,7 +1487,9 @@ def _deliver_text_asset(key, label, callback, delivery_status, delivery_errors, 
         delivery_status[key] = "delivered"
         log(f"📨 Telegram teslim edildi: {label}")
     except Exception as exc:
-        delivery_status[key] = "failed"
+        ambiguous = bool(getattr(exc, "ambiguous", False) or isinstance(exc, requests.RequestException)
+                         or type(exc).__name__ == "DeliveryConflict")
+        delivery_status[key] = "ambiguous" if ambiguous else "failed"
         detail = f"{label}: {type(exc).__name__}: {str(exc)[:180]}"
         delivery_errors.append(detail)
         log(f"⚠️ Telegram teslimat başarısız ({label}): {type(exc).__name__}: {str(exc)[:180]}")
@@ -1652,22 +1801,32 @@ def _telegram_video_boyutunu_dogrula_ve_sikistir(final_path: str, log, warnings:
 
 
 def _send_video_with_fallback(final_path: str, caption: str, log, warnings: list):
+    context = _delivery_context()
     try:
+        if context:
+            return send_video(final_path, caption, delivery_key="video")
         return send_video(final_path, caption)
-    except RuntimeError as exc:
+    except TelegramDeliveryError as exc:
         msg = str(exc)
-        if "413" in msg or "Too Large" in msg or "Entity Too Large" in msg:
+        if exc.status_code == 413:
             log(f"⚠️ Telegram 413 (dosya çok büyük) alındı; ek sıkıştırma deneniyor: {msg[:180]}")
             warnings.append("⚠️ Telegram 413: gönderilen video limiti aştı; ek sıkıştırma deneniyor.")
+            # Compression preparation failure preserves the original 413. Once the
+            # fallback upload starts, its outcome must not be masked by that 413.
             try:
-                # Hedef, yapılandırılmış limitin kendisidir (varsayılan 45 MB; resmî
-                # sendVideo sınırı 50 MB ve multipart başlık payı bu tamponun içinde).
                 fallback_path = telegram_limitine_sigdir(final_path, log, limit_mb=_telegram_video_limit_mb())
-                if fallback_path and Path(fallback_path).exists() and fallback_path != final_path:
-                    log(f"🔁 Fallback sıkıştırma sonrası yeniden gönderiliyor: {dosya_boyutu_mb(fallback_path):.1f} MB")
+            except Exception as compression_exc:
+                log(f"⚠️ Fallback sıkıştırma hazırlanamadı: {compression_exc}")
+                raise exc
+            if fallback_path and Path(fallback_path).exists() and fallback_path != final_path:
+                log(f"🔁 Fallback sıkıştırma sonrası yeniden gönderiliyor: {dosya_boyutu_mb(fallback_path):.1f} MB")
+                try:
+                    if context:
+                        return send_video(fallback_path, caption, delivery_key="video", allow_retry=True)
                     return send_video(fallback_path, caption)
-            except Exception as exc2:
-                log(f"⚠️ Fallback sıkıştırma gönderimi de başarısız: {exc2}")
+                except Exception as fallback_exc:
+                    log(f"⚠️ Fallback video gönderimi başarısız: {fallback_exc}")
+                    raise
         raise
 
 
@@ -1820,6 +1979,15 @@ def process(path):
     caption, hashtags, threads = _ensure_social_outputs(result, warnings)
     caption_mesaji = _caption_mesaji(caption, hashtags)
     delivery_status = {"video": "pending", "caption": "pending", "threads": "pending", "final_report": "pending"}
+    if not caption_mesaji:
+        delivery_status["caption"] = "not_available"
+    elif _social_quarantined(result, "caption"):
+        delivery_status["caption"] = "quarantined"
+    if not threads:
+        delivery_status["threads"] = "not_available"
+    elif _social_quarantined(result, "threads"):
+        delivery_status["threads"] = "quarantined"
+    _delivery_initialize_assets(delivery_status)
     delivery_errors = []
 
     # Final report is deliberately delivered first. At this point media delivery
@@ -1830,11 +1998,14 @@ def process(path):
     result["telegram_delivery_status"] = dict(delivery_status)
     report_message_ids = []
     try:
-        report_message_ids = _timed_action(log, "Telegram final rapor mesajı", lambda: _send_final_report(
+        sent_report_ids = _timed_action(log, "Telegram final rapor mesajı", lambda: _send_video_final_report(
             loading_id,
             _final_report(step_status, warnings, errors, result, tone_key,
                           kullanici_notu=user_video_note, timing=_worker_timing(log)),
+            on_page_sent=lambda message_id: report_message_ids.append(message_id) if message_id not in report_message_ids else None,
         ))
+        if sent_report_ids:
+            report_message_ids = list(dict.fromkeys([*report_message_ids, *sent_report_ids]))
         delivery_status["final_report"] = "delivered"
     except Exception as exc:
         delivery_status["final_report"] = "failed"
@@ -1847,13 +2018,13 @@ def process(path):
                         delivery_status, delivery_errors, log)
     if caption_mesaji and not _social_quarantined(result, "caption"):
         _deliver_text_asset("caption", "Telegram Caption",
-                            lambda: _timed_action(log, "Telegram açıklama mesajı", lambda: _send_telegram_text(caption_mesaji)),
+                            lambda: _timed_action(log, "Telegram açıklama mesajı", lambda: _send_telegram_text(caption_mesaji, "caption")),
                             delivery_status, delivery_errors, log)
     else:
         delivery_status["caption"] = "quarantined" if _social_quarantined(result, "caption") else "not_available"
     if threads and not _social_quarantined(result, "threads"):
         _deliver_text_asset("threads", "Telegram Threads metni",
-                            lambda: _timed_action(log, "Telegram Threads mesajı", lambda: _send_telegram_text(_threads_message(threads))),
+                            lambda: _timed_action(log, "Telegram Threads mesajı", lambda: _send_telegram_text(_threads_message(threads), "threads")),
                             delivery_status, delivery_errors, log)
     else:
         delivery_status["threads"] = "quarantined" if _social_quarantined(result, "threads") else "not_available"
@@ -1861,7 +2032,11 @@ def process(path):
     result["stage_results"] = _worker_detail_snapshot(log)
     result["telegram_delivery_status"] = dict(delivery_status)
     _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=False, qa_pass=result.get("qa_pass"))
+    result["telegram_report_update_status"] = "not_attempted"
+    _delivery_set_report_update_status("not_attempted")
     if report_message_ids:
+        result["telegram_report_update_status"] = "pending"
+        _delivery_set_report_update_status("pending")
         try:
             _update_final_report(
                 report_message_ids,
@@ -1869,8 +2044,12 @@ def process(path):
                               kullanici_notu=user_video_note, timing=_worker_timing(log)),
                 log=log,
             )
+            result["telegram_report_update_status"] = "delivered"
+            _delivery_set_report_update_status("delivered")
         except Exception as exc:
-            delivery_status["final_report"] = "failed"
+            result["telegram_report_update_status"] = "failed"
+            _delivery_set_report_update_status("failed", type(exc).__name__)
+            errors.append(f"Final rapor güncellemesi: {type(exc).__name__}: {str(exc)[:180]}")
             log(f"⚠️ Final rapor teslimat sonuçlarıyla güncellenemedi: {type(exc).__name__}: {str(exc)[:180]}")
 
     errors.extend(delivery_errors)
@@ -1884,7 +2063,7 @@ def process(path):
         ),
         log,
     )
-    log.finish_timing("SUCCESS_WITH_DELIVERY_ERRORS" if delivery_errors or delivery_status["final_report"] == "failed" else "SUCCESS")
+    log.finish_timing("SUCCESS_WITH_DELIVERY_ERRORS" if delivery_errors or delivery_status["final_report"] == "failed" or result.get("telegram_report_update_status") == "failed" else "SUCCESS")
 
 
 def process_text(text):
@@ -1948,6 +2127,7 @@ def process_text(text):
         "tts_wave": "pending" if tts_available else "not_available",
         "final_report": "pending",
     }
+    _delivery_initialize_assets(delivery_status)
     delivery_errors = []
 
     # Text mode follows the same report-first contract as video mode. Publish
@@ -1977,27 +2157,27 @@ def process_text(text):
     if caption_message and not caption_quarantined:
         _deliver_text_asset(
             "caption", "caption + hashtag",
-            lambda: _timed_action(log, "Telegram caption + hashtag", lambda: _send_telegram_text(caption_message)),
+            lambda: _timed_action(log, "Telegram caption + hashtag", lambda: _send_telegram_text(caption_message, "caption")),
             delivery_status, delivery_errors, log,
         )
 
     _deliver_text_asset(
         "title_options", "kapak başlığı alternatifleri",
-        lambda: _timed_action(log, "Telegram kapak başlığı alternatifleri", lambda: _send_telegram_text(title_message)),
+        lambda: _timed_action(log, "Telegram kapak başlığı alternatifleri", lambda: _send_telegram_text(title_message, "title_options")),
         delivery_status, delivery_errors, log,
     )
 
     if thread_message and not threads_quarantined:
         _deliver_text_asset(
             "threads", "Threads metni",
-            lambda: _timed_action(log, "Telegram Threads metni", lambda: _send_telegram_text(thread_message)),
+            lambda: _timed_action(log, "Telegram Threads metni", lambda: _send_telegram_text(thread_message, "threads")),
             delivery_status, delivery_errors, log,
         )
 
     if voiceover_message:
         _deliver_text_asset(
             "voiceover", "seslendirme metni",
-            lambda: _timed_action(log, "Telegram seslendirme metni", lambda: _send_telegram_text(voiceover_message)),
+            lambda: _timed_action(log, "Telegram seslendirme metni", lambda: _send_telegram_text(voiceover_message, "voiceover")),
             delivery_status, delivery_errors, log,
         )
 
@@ -2007,9 +2187,15 @@ def process_text(text):
             lambda: _timed_action(
                 log,
                 "Telegram TTS WAV belge yükleme",
-                lambda: send_document(
-                    tts_path,
-                    "Text-mode TTS WAV; dosya belge olarak eklendi, audio formatına dönüştürülmedi.",
+                lambda: (
+                    send_document(
+                        tts_path,
+                        "Text-mode TTS WAV; dosya belge olarak eklendi, audio formatına dönüştürülmedi.",
+                        delivery_key="tts_wave",
+                    ) if _delivery_context() else send_document(
+                        tts_path,
+                        "Text-mode TTS WAV; dosya belge olarak eklendi, audio formatına dönüştürülmedi.",
+                    )
                 ),
             ),
             delivery_status, delivery_errors, log,
@@ -2019,15 +2205,22 @@ def process_text(text):
     result["stage_results"] = _worker_detail_snapshot(log)
     result["telegram_delivery_status"] = dict(delivery_status)
     _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=True, qa_pass=result.get("qa_pass"))
+    result["telegram_report_update_status"] = "not_attempted"
+    _delivery_set_report_update_status("not_attempted")
     if report_message_ids:
+        result["telegram_report_update_status"] = "pending"
+        _delivery_set_report_update_status("pending")
         try:
             final_report = _text_final_report(
                 step_status, warnings, [*errors, *delivery_errors], result, tone_key,
                 delivery_status, timing=_worker_timing(log),
             )
             _update_final_report(report_message_ids, final_report, log=log)
+            result["telegram_report_update_status"] = "delivered"
+            _delivery_set_report_update_status("delivered")
         except Exception as exc:
-            delivery_status["final_report"] = "failed"
+            result["telegram_report_update_status"] = "failed"
+            _delivery_set_report_update_status("failed", type(exc).__name__)
             detail = f"Final rapor güncellemesi: {type(exc).__name__}: {str(exc)[:180]}"
             delivery_errors.append(detail)
             log(f"⚠️ Text-mode final rapor güncellenemedi: {type(exc).__name__}: {str(exc)[:180]}")
@@ -2047,6 +2240,7 @@ def process_text(text):
                     loading_id,
                     final_report,
                     on_page_sent=lambda message_id: report_message_ids.append(message_id) if message_id not in report_message_ids else None,
+                    allow_retry=_final_report_retry_allowed(),
                 ),
             )
             if fallback_ids:
@@ -2066,11 +2260,16 @@ def process_text(text):
                     step_status, warnings, [*errors, *delivery_errors], result, tone_key,
                     delivery_status, timing=_worker_timing(log),
                 )
+                result["telegram_report_update_status"] = "pending"
+                _delivery_set_report_update_status("pending")
                 _update_final_report(report_message_ids, failed_report, log=log)
+                result["telegram_report_update_status"] = "delivered"
+                _delivery_set_report_update_status("delivered")
             except Exception as refresh_exc:
+                result["telegram_report_update_status"] = "failed"
+                _delivery_set_report_update_status("failed", type(refresh_exc).__name__)
                 detail = f"Yedek rapor güncellemesi: {type(refresh_exc).__name__}: {str(refresh_exc)[:180]}"
                 delivery_errors.append(detail)
-                delivery_status["final_report"] = "failed"
                 log(f"⚠️ Yedek rapor güncellenemedi: {type(refresh_exc).__name__}: {str(refresh_exc)[:180]}")
 
     result["telegram_delivery_status"] = dict(delivery_status)
@@ -2088,16 +2287,39 @@ def process_text(text):
 
 
 def main():
-    video_files = [Path(x.strip()) for x in os.environ.get("VIDEO_FILES", "").split(",") if x.strip()]
-    text_input = os.environ.get("TEXT_INPUT", "").strip()
-    if video_files:
-        for path in video_files:
-            print(f"Processing video: {path}", flush=True)
-            process(path)
-    elif text_input:
-        process_text(text_input)
-    else:
-        raise RuntimeError("VIDEO_FILES veya TEXT_INPUT bulunamadı.")
+    global _DELIVERY_CONTEXT
+    from telegram.delivery_ledger import delivery_context_from_env, start_lease_watchdog
+
+    _DELIVERY_CONTEXT = delivery_context_from_env() or False
+    watchdog = start_lease_watchdog(None if _DELIVERY_CONTEXT is False else _DELIVERY_CONTEXT)
+    if _DELIVERY_CONTEXT:
+        _DELIVERY_CONTEXT[0].set_production_status("running")
+    try:
+        video_files = [Path(x.strip()) for x in os.environ.get("VIDEO_FILES", "").split(",") if x.strip()]
+        text_input = os.environ.get("TEXT_INPUT", "").strip()
+        if video_files:
+            for path in video_files:
+                print(f"Processing video: {path}", flush=True)
+                process(path)
+        elif text_input:
+            process_text(text_input)
+        else:
+            raise RuntimeError("VIDEO_FILES veya TEXT_INPUT bulunamadı.")
+        if _DELIVERY_CONTEXT:
+            _DELIVERY_CONTEXT[0].set_production_status("succeeded")
+    except Exception as exc:
+        if _DELIVERY_CONTEXT:
+            try:
+                _DELIVERY_CONTEXT[0].set_production_status(
+                    "failed", error_type=type(exc).__name__, error=_scrub(str(exc)),
+                )
+            except Exception:
+                pass
+        raise
+    finally:
+        if watchdog:
+            watchdog[0].set()
+            watchdog[1].join(timeout=2)
 
 
 if __name__ == "__main__":

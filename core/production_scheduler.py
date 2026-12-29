@@ -1,8 +1,8 @@
 """Durable AUTO-priority queue for production work.
 
-This module is deliberately not wired into Telegram or the live AUTO worker.
-Consumers must renew leases while working and stop when their fencing token
-is no longer valid. AUTO capacity is reserved independently of queue order.
+The Telegram AUTO worker uses this durable queue with a single production
+slot. Consumers must renew leases while working and stop when their fencing
+token is no longer valid. AUTO capacity is reserved independently of queue order.
 """
 from __future__ import annotations
 
@@ -424,6 +424,24 @@ class ProductionScheduler:
             if task is None:
                 raise TaskNotFound(task_id)
             return self._public_task(task)
+
+    def cleanup_terminal_tasks(self, *, retention_seconds: float = 30 * 24 * 60 * 60) -> list[str]:
+        """Remove only old terminal tasks; active and recent records are untouched."""
+        if not math.isfinite(float(retention_seconds)) or retention_seconds < 0:
+            raise ValueError("retention_seconds must be a finite non-negative number.")
+        cutoff = float(self._clock()) - float(retention_seconds)
+
+        def mutate(state):
+            removable = [
+                task_id for task_id, task in state["tasks"].items()
+                if task.get("state") in {"completed", "failed", "cancelled"}
+                and float(task.get("updated_at", float("inf"))) <= cutoff
+            ]
+            for task_id in removable:
+                del state["tasks"][task_id]
+            return removable
+
+        return self._mutate(mutate)
 
     def snapshot(self) -> dict[str, Any]:
         with self._locked():

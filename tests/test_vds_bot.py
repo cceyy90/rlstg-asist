@@ -70,7 +70,7 @@ def test_gecici_klasor_hatasi_kullaniciya_mesaj_gonderir(monkeypatch):
     vds_bot.job_calistir({"chat_id": 42, "update_id": "1", "type": "text", "text": "x", "tone": "dengeli"})
     assert mesajlar, "kullanıcıya mesaj gönderilmeli"
     assert "Geçici çalışma klasörü oluşturulamadı" in mesajlar[0]
-    assert "disk" in mesajlar[0].lower()
+    assert "No space left on device" in mesajlar[0]
 
 
 def _yaslandir(yol, saniye):
@@ -416,21 +416,26 @@ def test_gecici_klasor_olusturma_hatasinda_secim_mesaji_silinir(monkeypatch):
     assert silinenler == [101]
 
 
-def test_buton_secim_mesaj_id_kuyruk_isine_tasinir(monkeypatch):
+def test_buton_secim_mesaj_id_kalici_kuyruga_tasinir(monkeypatch):
     bekleyen = {"77": {"chat_id": 42, "update_id": "77", "type": "text",
                        "text": "örnek", "created": time.time()}}
-    kuyruk = []
+    kayitlar = []
+    enqueued = []
 
-    class SahteKuyruk:
-        def qsize(self):
-            return 0
+    class SahtePayloadStore:
+        def put(self, task_id, payload):
+            kayitlar.append((task_id, dict(payload)))
 
-        def put(self, job):
-            kuyruk.append(job)
+    class SahteScheduler:
+        def enqueue(self, **kwargs):
+            enqueued.append(kwargs)
+
+        def snapshot(self):
+            return {"queued_auto": 1, "running_auto": 0}
 
     monkeypatch.setattr(vds_bot, "PENDING", bekleyen)
-    monkeypatch.setattr(vds_bot, "JOBS", SahteKuyruk())
-    monkeypatch.setattr(vds_bot, "STATE", {"running": False})
+    monkeypatch.setattr(vds_bot, "_scheduler_components",
+                        lambda: (SahteScheduler(), SahtePayloadStore(), "worker"))
     monkeypatch.setattr(vds_bot, "api", lambda *_a, **_k: True)
     monkeypatch.setattr(vds_bot, "edit", lambda *_a, **_k: None)
 
@@ -440,5 +445,35 @@ def test_buton_secim_mesaj_id_kuyruk_isine_tasinir(monkeypatch):
         "message": {"chat": {"id": 42}, "message_id": 501},
     })
 
-    assert len(kuyruk) == 1
-    assert kuyruk[0]["progress_message_id"] == 501
+    assert len(kayitlar) == 1
+    assert kayitlar[0][1]["progress_message_id"] == 501
+    assert enqueued[0]["task_id"] == "tg_auto_42_77"
+    assert enqueued[0]["mode"] == "AUTO"
+    assert "77" not in bekleyen
+
+
+def test_buton_kuyruga_alma_hatasinda_pending_kaybi_yasanmaz(monkeypatch):
+    bekleyen = {"78": {"chat_id": 42, "update_id": "78", "type": "text",
+                       "text": "örnek", "created": time.time()}}
+
+    class SahtePayloadStore:
+        def put(self, *_a, **_k):
+            return None
+
+    class SahteScheduler:
+        def enqueue(self, **_kwargs):
+            raise OSError("queue disk unavailable")
+
+    monkeypatch.setattr(vds_bot, "PENDING", bekleyen)
+    monkeypatch.setattr(vds_bot, "_scheduler_components",
+                        lambda: (SahteScheduler(), SahtePayloadStore(), "worker"))
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
+    monkeypatch.setattr(vds_bot, "api", lambda *_a, **_k: True)
+
+    vds_bot.buton_isle({
+        "id": "callback-2",
+        "data": "mode:teknik:78",
+        "message": {"chat": {"id": 42}, "message_id": 502},
+    })
+
+    assert "78" in bekleyen, "enqueue başarısızsa PENDING silinmemeli"

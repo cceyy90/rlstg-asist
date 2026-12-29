@@ -298,3 +298,49 @@ def test_claim_reaps_expired_task_and_advances_revision(tmp_path):
     assert replacement["task_id"] == "a1"
     assert scheduler.snapshot()["revision"] == before + 1
     assert claim["lease_token"] != replacement["lease_token"]
+
+
+def test_cleanup_terminal_tasks_removes_only_expired_terminal_records(tmp_path):
+    now = [1000.0]
+    scheduler = ProductionScheduler(
+        tmp_path, max_concurrent=2, auto_reserved_slots=0,
+        lease_seconds=10, clock=lambda: now[0],
+    )
+    _task(scheduler, "old-completed", "AUTO")
+    completed = scheduler.claim_next("worker")
+    scheduler.complete("old-completed", "worker", completed["lease_token"])
+
+    _task(scheduler, "old-failed", "AUTO")
+    failed = scheduler.claim_next("worker")
+    scheduler.release("old-failed", "worker", failed["lease_token"], retry=False, error="failed")
+
+    _task(scheduler, "old-cancelled", "AUTO")
+    scheduler.cancel("old-cancelled")
+
+    now[0] = 1990.0
+    _task(scheduler, "active", "AUTO")
+    active = scheduler.claim_next("active-worker")
+
+    _task(scheduler, "recent", "AUTO")
+    recent = scheduler.claim_next("recent-worker")
+    scheduler.complete("recent", "recent-worker", recent["lease_token"])
+
+    now[0] = 1999.0
+    scheduler.renew("active", "active-worker", active["lease_token"])
+    now[0] = 2000.0
+    removed = scheduler.cleanup_terminal_tasks(retention_seconds=500)
+
+    assert set(removed) == {"old-completed", "old-failed", "old-cancelled"}
+    snapshot = scheduler.snapshot()
+    assert snapshot["running_auto"] == 1
+    assert snapshot["queued_auto"] == 0
+    assert scheduler.get("active")["state"] == "running"
+    assert scheduler.get("recent")["state"] == "completed"
+
+
+def test_cleanup_terminal_tasks_rejects_invalid_retention(tmp_path):
+    scheduler = ProductionScheduler(tmp_path, max_concurrent=1, auto_reserved_slots=0)
+    with pytest.raises(ValueError):
+        scheduler.cleanup_terminal_tasks(retention_seconds=-1)
+    with pytest.raises(ValueError):
+        scheduler.cleanup_terminal_tasks(retention_seconds=float("nan"))

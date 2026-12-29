@@ -1,0 +1,519 @@
+"""Durable Telegram task payloads and per-message delivery ledger.
+
+The ledger is intentionally separate from the production scheduler: it records
+external Telegram side effects without changing the scheduler's lease API.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import os
+import re
+import signal
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+
+_TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+_TERMINAL = {"delivered", "not_available", "quarantined"}
+
+
+class PayloadConflict(RuntimeError):
+    """A task id was reused with a different durable payload."""
+
+
+class DeliveryConflict(RuntimeError):
+    """A Telegram asset part was already sent or has an uncertain outcome."""
+
+
+class DeliveryLedgerError(RuntimeError):
+    """The durable delivery record cannot safely be used."""
+
+
+def _atomic_json(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+class _LockedJson:
+    def __init__(self, path: Path, lock_path: Path):
+        self.path = path
+        self.lock_path = lock_path
+
+    def mutate(self, initial: dict[str, Any], callback):
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self.path.is_symlink() or self.lock_path.is_symlink():
+            raise DeliveryLedgerError("Delivery state paths cannot be symlinks.")
+        with self.lock_path.open("a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                if self.path.is_symlink():
+                    raise DeliveryLedgerError("Delivery state cannot be a symlink.")
+                if self.path.exists():
+                    try:
+                        state = json.loads(
+                            self.path.read_text(encoding="utf-8"),
+                            parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)),
+                        )
+                    except (OSError, ValueError, json.JSONDecodeError) as exc:
+                        raise DeliveryLedgerError("Delivery state JSON is corrupt.") from exc
+                    if not isinstance(state, dict):
+                        raise DeliveryLedgerError("Delivery state schema is invalid.")
+                else:
+                    state = json.loads(json.dumps(initial))
+                result = callback(state)
+                _atomic_json(self.path, state)
+                return result
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def read(self, initial: dict[str, Any]) -> dict[str, Any]:
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self.path.is_symlink() or self.lock_path.is_symlink():
+            raise DeliveryLedgerError("Delivery state paths cannot be symlinks.")
+        with self.lock_path.open("a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_SH)
+            try:
+                if self.path.is_symlink():
+                    raise DeliveryLedgerError("Delivery state cannot be a symlink.")
+                if not self.path.exists():
+                    return json.loads(json.dumps(initial))
+                try:
+                    state = json.loads(
+                        self.path.read_text(encoding="utf-8"),
+                        parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)),
+                    )
+                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                    raise DeliveryLedgerError("Delivery state JSON is corrupt.") from exc
+                if not isinstance(state, dict):
+                    raise DeliveryLedgerError("Delivery state schema is invalid.")
+                return state
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+class TaskPayloadStore:
+    """Immutable, atomic task payloads stored separately from queue.json."""
+
+    def __init__(self, queue_root: str | Path):
+        queue_root = Path(queue_root)
+        if queue_root.is_symlink():
+            raise DeliveryLedgerError("Production queue root cannot be a symlink.")
+        self.root = queue_root / "payloads"
+        if self.root.is_symlink():
+            raise DeliveryLedgerError("Task payload directory cannot be a symlink.")
+        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    def _path(self, task_id: str) -> Path:
+        if not isinstance(task_id, str) or not _TASK_RE.fullmatch(task_id):
+            raise ValueError("Invalid task_id.")
+        return self.root / f"{task_id}.json"
+
+    @staticmethod
+    def _validate_payload(payload: dict[str, Any]) -> None:
+        if not isinstance(payload, dict):
+            raise DeliveryLedgerError("Task payload must be an object.")
+        if (payload.get("type") not in {"video", "text"}
+                or not str(payload.get("chat_id") or "").strip()
+                or not str(payload.get("update_id") or "").strip().isdigit()
+                or payload.get("tone") not in {"eglence", "dengeli", "bilgi", "teknik"}):
+            raise DeliveryLedgerError("Task payload is missing required fields.")
+        if payload["type"] == "video" and (
+            not str(payload.get("file_id") or "").strip()
+            or not str(payload.get("filename") or "").strip()
+        ):
+            raise DeliveryLedgerError("Video task payload is incomplete.")
+        if payload["type"] == "text" and not str(payload.get("text") or "").strip():
+            raise DeliveryLedgerError("Text task payload is incomplete.")
+
+    def put(self, task_id: str, payload: dict[str, Any]) -> Path:
+        self._validate_payload(payload)
+        path = self._path(task_id)
+        lock = self.root / f".{task_id}.lock"
+        state = json.loads(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+        locked = _LockedJson(path, lock)
+
+        def save(current):
+            if current and current != state:
+                raise PayloadConflict(f"Task payload already exists with different content: {task_id}")
+            current.clear()
+            current.update(state)
+
+        locked.mutate({}, save)
+        return path
+
+    def get(self, task_id: str) -> dict[str, Any]:
+        path = self._path(task_id)
+        lock = self.root / f".{task_id}.lock"
+        state = _LockedJson(path, lock).read({})
+        if not state:
+            raise FileNotFoundError(f"Task payload not found: {task_id}")
+        self._validate_payload(state)
+        return state
+
+    def delete(self, task_id: str) -> None:
+        """Remove payload content after the scheduler confirms terminal success."""
+        path = self._path(task_id)
+        lock = self.root / f".{task_id}.lock"
+        if path.is_symlink() or lock.is_symlink():
+            raise DeliveryLedgerError("Task payload paths cannot be symlinks.")
+        with lock.open("a+b") as stream:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            try:
+                if path.is_symlink():
+                    raise DeliveryLedgerError("Task payload cannot be a symlink.")
+                path.unlink(missing_ok=True)
+                directory_fd = os.open(self.root, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+    def list(self) -> list[tuple[str, dict[str, Any]]]:
+        """List durable callback-accepted payloads for enqueue crash recovery."""
+        result = []
+        for path in sorted(self.root.glob("*.json")):
+            # Symlinks remain a hard security failure; malformed individual
+            # payloads must not block recovery of unrelated valid tasks.
+            if path.is_symlink():
+                raise DeliveryLedgerError("Task payload files cannot be symlinks.")
+            task_id = path.stem
+            try:
+                payload = self.get(task_id)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Skipping invalid durable task payload %s (%s).",
+                    path.name, type(exc).__name__,
+                )
+                continue
+            result.append((task_id, payload))
+        return result
+
+
+class DeliveryLedger:
+    """Atomic per-task, per-asset, per-message delivery journal."""
+
+    def __init__(self, queue_root: str | Path, task_id: str):
+        if not isinstance(task_id, str) or not _TASK_RE.fullmatch(task_id):
+            raise ValueError("Invalid task_id.")
+        self.task_id = task_id
+        queue_root = Path(queue_root)
+        if queue_root.is_symlink():
+            raise DeliveryLedgerError("Production queue root cannot be a symlink.")
+        root = queue_root / "delivery"
+        if root.is_symlink():
+            raise DeliveryLedgerError("Delivery directory cannot be a symlink.")
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._store = _LockedJson(root / f"{task_id}.json", root / f".{task_id}.lock")
+
+    def _initial(self):
+        return {"schema_version": 1, "task_id": self.task_id, "assets": {},
+                "report_update_status": {"status": "not_attempted"},
+                "production_status": {"status": "not_started"}, "updated_at": time.time()}
+
+    def _validate(self, state):
+        if (type(state.get("schema_version")) is not int or state.get("schema_version") != 1
+                or state.get("task_id") != self.task_id or not isinstance(state.get("assets"), dict)):
+            raise DeliveryLedgerError("Delivery ledger identity/schema mismatch.")
+        allowed = {"pending", "sending", "delivered", "failed_definitive", "ambiguous",
+                   "partial", "not_available", "quarantined"}
+        report_status = state.get("report_update_status", {"status": "not_attempted"})
+        if (not isinstance(report_status, dict)
+                or report_status.get("status") not in {"not_attempted", "pending", "delivered", "failed", "ambiguous"}):
+            raise DeliveryLedgerError("Delivery report-update status is invalid.")
+        production_status = state.get("production_status", {"status": "not_started"})
+        if (not isinstance(production_status, dict)
+                or production_status.get("status") not in {"not_started", "running", "succeeded", "failed"}):
+            raise DeliveryLedgerError("Delivery production status is invalid.")
+        for key, asset in state["assets"].items():
+            if (not isinstance(key, str) or not isinstance(asset, dict)
+                    or asset.get("status") not in allowed
+                    or type(asset.get("part_count", 0)) is not int or asset.get("part_count", 0) < 0):
+                raise DeliveryLedgerError("Delivery ledger asset schema is invalid.")
+            if not isinstance(asset.get("parts", {}), dict):
+                raise DeliveryLedgerError("Delivery ledger part schema is invalid.")
+            for part in asset.get("parts", {}).values():
+                if not isinstance(part, dict) or part.get("status") not in {"sending", "delivered", "failed_definitive", "ambiguous"}:
+                    raise DeliveryLedgerError("Delivery ledger part status is invalid.")
+
+    @staticmethod
+    def _refresh_asset(asset: dict[str, Any]) -> None:
+        parts = list(asset.get("parts", {}).values())
+        states = [part.get("status") for part in parts]
+        if "ambiguous" in states:
+            asset["status"] = "ambiguous"
+        elif "sending" in states:
+            asset["status"] = "sending"
+        elif "failed_definitive" in states:
+            asset["status"] = "partial" if "delivered" in states else "failed_definitive"
+        elif asset.get("part_count", 0) and len(parts) >= asset["part_count"] and all(x == "delivered" for x in states):
+            asset["status"] = "delivered"
+        elif "delivered" in states:
+            asset["status"] = "partial"
+        elif asset.get("status") not in _TERMINAL:
+            asset["status"] = "pending"
+
+    @classmethod
+    def _overall(cls, assets: dict[str, Any]) -> str:
+        statuses = [asset.get("status", "pending") for asset in assets.values()]
+        if any(value in {"ambiguous", "sending"} for value in statuses):
+            return "ambiguous"
+        if any(value == "partial" for value in statuses):
+            return "partial"
+        delivered = any(value == "delivered" for value in statuses)
+        if any(value == "failed_definitive" for value in statuses):
+            return "partial" if delivered else "failed"
+        if delivered and any(value not in _TERMINAL for value in statuses):
+            return "partial"
+        if statuses and all(value in _TERMINAL for value in statuses):
+            return "delivered"
+        return "not_started"
+
+    def initialize_assets(self, statuses: dict[str, str]) -> None:
+        allowed = {"pending", "not_available", "quarantined"}
+        if not isinstance(statuses, dict) or any(v not in allowed for v in statuses.values()):
+            raise ValueError("Invalid initial delivery statuses.")
+
+        def update(state):
+            self._validate(state)
+            assets = state["assets"]
+            if not isinstance(assets, dict):
+                raise DeliveryLedgerError("Delivery ledger assets are invalid.")
+            for key, status in statuses.items():
+                if not isinstance(key, str) or not key:
+                    raise ValueError("Invalid delivery asset key.")
+                assets.setdefault(key, {"status": status, "part_count": 0, "parts": {}})
+            state["updated_at"] = time.time()
+
+        self._store.mutate(self._initial(), update)
+
+    def begin(
+        self, key: str, part_index: int, part_count: int, *,
+        lease_valid: Callable[[], bool], allow_retry: bool = False,
+    ) -> None:
+        if not key or type(part_index) is not int or part_index < 0 or type(part_count) is not int or part_count < 1 or part_index >= part_count:
+            raise ValueError("Invalid delivery part.")
+        if not callable(lease_valid) or not lease_valid():
+            raise DeliveryLedgerError("Production lease is no longer valid.")
+
+        def update(state):
+            self._validate(state)
+            assets = state["assets"]
+            asset = assets.setdefault(key, {"status": "pending", "part_count": part_count, "parts": {}})
+            if asset.get("status") in {"not_available", "quarantined"}:
+                raise DeliveryConflict(f"Asset is not eligible for delivery: {key}")
+            asset["part_count"] = max(int(asset.get("part_count") or 0), part_count)
+            parts = asset.setdefault("parts", {})
+            part_key = str(part_index)
+            previous = parts.get(part_key, {})
+            previous_status = previous.get("status", "pending")
+            if previous_status in {"sending", "ambiguous", "delivered"}:
+                raise DeliveryConflict(f"Delivery outcome is already fixed/uncertain: {key}[{part_index}]")
+            if previous_status == "failed_definitive" and not allow_retry:
+                raise DeliveryConflict(f"Definitively rejected part requires explicit fallback: {key}[{part_index}]")
+            parts[part_key] = {
+                "status": "sending",
+                "attempt": int(previous.get("attempt", 0)) + 1,
+                "updated_at": time.time(),
+            }
+            asset["status"] = "sending"
+            state["updated_at"] = time.time()
+
+        self._store.mutate(self._initial(), update)
+
+    def finish(
+        self, key: str, part_index: int, status: str, *,
+        message_id: int | None = None, http_status: int | None = None, error_type: str | None = None,
+    ) -> None:
+        if status not in {"delivered", "failed_definitive", "ambiguous"}:
+            raise ValueError("Invalid delivery result status.")
+
+        def update(state):
+            self._validate(state)
+            asset = state["assets"].get(key)
+            if not isinstance(asset, dict):
+                raise DeliveryLedgerError(f"Unknown delivery asset: {key}")
+            part = asset.setdefault("parts", {}).get(str(part_index))
+            if not isinstance(part, dict) or part.get("status") != "sending":
+                raise DeliveryConflict(f"Delivery part was not in sending state: {key}[{part_index}]")
+            part.update({"status": status, "updated_at": time.time()})
+            if message_id is not None:
+                part["message_id"] = message_id
+            if http_status is not None:
+                part["http_status"] = int(http_status)
+            if error_type:
+                part["error_type"] = str(error_type)[:100]
+            self._refresh_asset(asset)
+            state["updated_at"] = time.time()
+
+        self._store.mutate(self._initial(), update)
+
+    def record_existing(self, key: str, part_index: int, part_count: int, message_id: int) -> None:
+        """Record a successful edit of an already-existing progress message."""
+        def update(state):
+            self._validate(state)
+            asset = state["assets"].setdefault(
+                key, {"status": "pending", "part_count": part_count, "parts": {}},
+            )
+            asset["part_count"] = max(int(asset.get("part_count") or 0), part_count)
+            asset.setdefault("parts", {})[str(part_index)] = {
+                "status": "delivered", "message_id": int(message_id), "updated_at": time.time(),
+            }
+            self._refresh_asset(asset)
+            state["updated_at"] = time.time()
+        self._store.mutate(self._initial(), update)
+
+    def set_production_status(
+        self, status: str, *, error_type: str | None = None, error: str | None = None,
+    ) -> None:
+        """Persist production outcome independently from Telegram report delivery."""
+        if status not in {"running", "succeeded", "failed"}:
+            raise ValueError("Invalid production status.")
+
+        def update(state):
+            self._validate(state)
+            record = {"status": status, "updated_at": time.time()}
+            if error_type:
+                record["error_type"] = str(error_type)[:100]
+            if error:
+                record["error"] = str(error).replace("\r", " ").replace("\n", " ")[:300]
+            state["production_status"] = record
+            state["updated_at"] = time.time()
+
+        self._store.mutate(self._initial(), update)
+
+    def set_report_update_status(self, status: str, error_type: str | None = None) -> None:
+        if status not in {"not_attempted", "pending", "delivered", "failed", "ambiguous"}:
+            raise ValueError("Invalid report update status.")
+
+        def update(state):
+            self._validate(state)
+            record = {"status": status, "updated_at": time.time()}
+            if error_type:
+                record["error_type"] = str(error_type)[:100]
+            state["report_update_status"] = record
+            state["updated_at"] = time.time()
+
+        self._store.mutate(self._initial(), update)
+
+    def delete(self) -> None:
+        """Remove an old terminal ledger while retaining its lock inode."""
+        path = self._store.path
+        lock_path = self._store.lock_path
+        if path.is_symlink() or lock_path.is_symlink():
+            raise DeliveryLedgerError("Delivery state paths cannot be symlinks.")
+        if not path.exists():
+            return
+        with lock_path.open("a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                if path.is_symlink():
+                    raise DeliveryLedgerError("Delivery state cannot be a symlink.")
+                path.unlink(missing_ok=True)
+                directory_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def recover(self) -> dict[str, Any]:
+        """A crash after 'sending' is always ambiguous; never silently retry it."""
+        def update(state):
+            self._validate(state)
+            for asset in state["assets"].values():
+                for part in asset.setdefault("parts", {}).values():
+                    if part.get("status") == "sending":
+                        part["status"] = "ambiguous"
+                        part["error_type"] = "worker_interrupted_during_send"
+                        part["updated_at"] = time.time()
+                self._refresh_asset(asset)
+            state["updated_at"] = time.time()
+        self._store.mutate(self._initial(), update)
+        return self.summary()
+
+    def summary(self) -> dict[str, Any]:
+        state = self._store.read(self._initial())
+        self._validate(state)
+        return {
+            "overall": self._overall(state["assets"]),
+            "assets": state["assets"],
+            "report_update_status": state.get("report_update_status", {"status": "not_attempted"}),
+            "production_status": state.get("production_status", {"status": "not_started"}),
+        }
+
+
+def delivery_context_from_env():
+    """Return (ledger, lease validator), or None outside a scheduled AUTO task."""
+    task_id = os.environ.get("DELIVERY_TASK_ID", "").strip()
+    worker_id = os.environ.get("DELIVERY_WORKER_ID", "").strip()
+    lease_token = os.environ.get("DELIVERY_LEASE_TOKEN", "").strip()
+    queue_root = os.environ.get("DELIVERY_QUEUE_ROOT", "").strip()
+    if not all((task_id, worker_id, lease_token, queue_root)):
+        return None
+    from core.production_scheduler import ProductionScheduler
+
+    scheduler = ProductionScheduler(
+        root=queue_root, max_concurrent=1, auto_reserved_slots=0, lease_seconds=180.0,
+    )
+    ledger = DeliveryLedger(queue_root, task_id)
+    return ledger, lambda: scheduler.lease_is_valid(task_id, worker_id, lease_token)
+
+
+def start_lease_watchdog(context=None, *, interval: float = 5.0):
+    """Kill the child process group if its parent disappears or its lease expires."""
+    if context is None:
+        return None
+    _ledger, validator = context
+    expected_parent = os.environ.get("DELIVERY_PARENT_PID", "").strip()
+    try:
+        expected_parent_pid = int(expected_parent) if expected_parent else None
+    except ValueError:
+        expected_parent_pid = None
+    stop = threading.Event()
+
+    def watch():
+        while not stop.wait(interval):
+            parent_gone = expected_parent_pid is not None and os.getppid() != expected_parent_pid
+            if parent_gone:
+                try:
+                    os.killpg(os.getpgrp(), signal.SIGKILL)
+                except OSError:
+                    pass
+                return
+            try:
+                lease_valid = bool(validator())
+            except Exception:
+                lease_valid = False
+            if not lease_valid:
+                try:
+                    os.killpg(os.getpgrp(), signal.SIGKILL)
+                except OSError:
+                    pass
+                return
+
+    thread = threading.Thread(target=watch, name="telegram-lease-watchdog", daemon=True)
+    thread.start()
+    return stop, thread
