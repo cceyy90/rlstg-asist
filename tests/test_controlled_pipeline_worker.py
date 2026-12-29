@@ -78,8 +78,13 @@ def test_stage_e_delivery_retry_reuses_existing_final_video_without_rendering(tm
             return final_video
 
         def _load_json(self, _session_id, name):
-            assert name == "payload"
-            return {"caption_state": {"reels_aciklamasi": "approved"}}
+            if name == "payload":
+                return {"caption_state": {"reels_aciklamasi": "approved"}}
+            if name == "story":
+                return {"editorial_state": {}}
+            if name == "qa_state":
+                return {"overall": "PASS"}
+            raise AssertionError(f"Unexpected artifact: {name}")
 
         def _require_artifact_approval(self, *_args):
             return None
