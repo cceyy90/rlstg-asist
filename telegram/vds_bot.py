@@ -924,9 +924,17 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                     send(job["chat_id"], "⚠️ Aşama mesajının teslim sonucu belirsiz. Çift gönderim yapmamak için otomatik tekrar durduruldu; sohbeti kontrol et.")
                 elif current.get("overall") == "not_started" and not parent_error_reported:
                     keyboard = None
+                    detail = ""
+                    try:
+                        from core.session_manifest import SessionManifestStore
+                        detail = str(SessionManifestStore().read(session_id).get("last_error") or "").strip()
+                    except Exception:
+                        pass
+                    suffix = f"\nAyrıntı: {_scrub(detail)[:180]}" if detail else ""
                     if status in {"HATA_KURTARILABILIR", "E_CALISIYOR", "E_KUYRUKTA"}:
                         keyboard = {"inline_keyboard": [[{"text": "♻️ Güvenli aşamadan devam et", "callback_data": f"ctl:resume:{session_id}"}]]}
-                    send(job["chat_id"], "❌ Kontrollü render/teslimat aşaması tamamlanamadı. Oturum kayıtları korundu; güvenli devam için düğmeyi kullan." if keyboard else "❌ Kontrollü render/teslimat aşaması tamamlanamadı. Oturum kayıtları korundu; hata incelenmeli.", reply_markup=keyboard)
+                    message_text = "❌ Kontrollü render/teslimat aşaması tamamlanamadı. Oturum kayıtları korundu; güvenli devam için düğmeyi kullan." if keyboard else "❌ Kontrollü render/teslimat aşaması tamamlanamadı. Oturum kayıtları korundu; hata incelenmeli."
+                    send(job["chat_id"], message_text + suffix, reply_markup=keyboard)
             elif stage_output_status != "delivered":
                 if current.get("overall") == "not_started" and not parent_error_reported:
                     detail = ""
