@@ -423,12 +423,16 @@ def test_ambiguous_report_edit_is_never_retried(monkeypatch, tmp_path):
         pipeline_worker._send_final_report(702, "report")
 
 
-def test_report_delivery_does_not_complete_failed_production(monkeypatch, tmp_path):
+@pytest.mark.parametrize("report_outcome", ["delivered", "ambiguous"])
+def test_report_delivery_does_not_complete_failed_production(monkeypatch, tmp_path, report_outcome):
     task_id = "tg_auto_42_33"
     ledger = DeliveryLedger(tmp_path, task_id)
     ledger.initialize_assets({"final_report": "pending", "video": "not_available"})
     ledger.begin("final_report", 0, 1, lease_valid=lambda: True)
-    ledger.finish("final_report", 0, "delivered", message_id=703)
+    if report_outcome == "delivered":
+        ledger.finish("final_report", 0, "delivered", message_id=703)
+    else:
+        ledger.recover()
     ledger.set_production_status("failed", error_type="RuntimeError", error="no final video")
 
     class Scheduler:
