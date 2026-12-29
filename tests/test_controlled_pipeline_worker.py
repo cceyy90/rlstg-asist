@@ -208,3 +208,12 @@ def test_script_approval_callback_token_is_bound_to_structured_checkpoint_hash()
     assert token != text_digest[:16]
     assert button["callback_data"] == f"ctl:script_ok:{'b' * 32}:{checkpoint_digest[:16]}"
     assert len(button["callback_data"].encode("utf-8")) <= 64
+
+
+def test_controlled_text_chunks_preserve_content_with_utf16_safe_boundaries():
+    text = ("Başlık ve içerik 🙂 " * 260) + ("🚀" * 2300) + " son."
+    chunks = worker._controlled_text_chunks(text)
+
+    assert "".join(chunks) == text
+    assert len(chunks) > 1
+    assert all(len(chunk.encode("utf-16-le")) // 2 <= 3500 for chunk in chunks)
