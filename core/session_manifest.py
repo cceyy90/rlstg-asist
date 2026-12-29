@@ -37,15 +37,15 @@ TRANSITIONS = {
     "A_KUYRUKTA": {"A_CALISIYOR"},
     "A_CALISIYOR": {"HIKAYE_BEKLIYOR", "ADAY_YOK", "HIKAYE_YOK"},
     "HIKAYE_BEKLIYOR": {"B_KUYRUKTA"},
-    "B_KUYRUKTA": {"B_CALISIYOR"},
+    "B_KUYRUKTA": {"B_CALISIYOR", "HIKAYE_BEKLIYOR"},
     "B_CALISIYOR": {"SENARYO_BEKLIYOR"},
     "SENARYO_BEKLIYOR": {"METIN_ONAYI_BEKLIYOR"},
     "METIN_ONAYI_BEKLIYOR": {"C_KUYRUKTA"},
-    "C_KUYRUKTA": {"C_CALISIYOR"},
+    "C_KUYRUKTA": {"C_CALISIYOR", "METIN_ONAYI_BEKLIYOR"},
     "C_CALISIYOR": {"KAPAK_BEKLIYOR", "QA_KALDI"},
     "QA_KALDI": {"METIN_ONAYI_BEKLIYOR"},
     "KAPAK_BEKLIYOR": {"E_KUYRUKTA"},
-    "E_KUYRUKTA": {"E_CALISIYOR"},
+    "E_KUYRUKTA": {"E_CALISIYOR", "KAPAK_BEKLIYOR"},
     "E_CALISIYOR": {"TESLIM_HAZIR"},
     "TESLIM_HAZIR": {"GONDERILIYOR"},
     "GONDERILIYOR": {"TESLIM_EDILDI", "TESLIM_BELIRSIZ"},
@@ -413,6 +413,25 @@ class SessionManifestStore:
             manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
 
+    def clear_stage_feedback(self, session_id: str, expected_revision: int,
+                             stage: str) -> dict[str, Any]:
+        """Clear one stale user note without touching approvals or artifacts."""
+        stage = str(stage or "").strip().lower()
+        if stage not in {"story", "script", "cover"}:
+            raise ValueError("Unknown controlled stage feedback key.")
+
+        def mutate(manifest):
+            metadata = dict(manifest.get("metadata") or {})
+            feedback = dict(metadata.get("stage_feedback") or {})
+            feedback.pop(stage, None)
+            if feedback:
+                metadata["stage_feedback"] = feedback
+            else:
+                metadata.pop("stage_feedback", None)
+            manifest["metadata"] = metadata
+            manifest["last_user_activity_at"] = time.time()
+        return self._write_update(session_id, expected_revision, mutate)
+
     def invalidate_artifacts(self, session_id: str, expected_revision: int,
                              names: list[str], *, approvals: list[str] | None = None) -> dict[str, Any]:
         """Forget selected derived artifact registrations without deleting files."""
@@ -441,11 +460,18 @@ class SessionManifestStore:
             if new_status == "HATA_KURTARILABILIR":
                 if current == "HATA_KURTARILABILIR":
                     raise InvalidTransition("Oturum zaten kurtarılabilir hata durumunda.")
-                if current in {"GONDERILIYOR", "TESLIM_BELIRSIZ"}:
+                if current == "TESLIM_BELIRSIZ":
                     raise InvalidTransition("Belirsiz Telegram teslimatı otomatik yeniden denenemez.")
-                if current not in STATES - TERMINAL_STATES:
+                if current == "GONDERILIYOR":
+                    # Only a definite Telegram rejection may be retried. The
+                    # delivery ledger prevents resending assets already delivered.
+                    if not str(error or "").startswith("Telegram teslimatı:"):
+                        raise InvalidTransition("Gönderim aşaması yalnız kesin Telegram reddinde kurtarılabilir.")
+                    manifest["resume_state"] = "E_CALISIYOR"
+                elif current in STATES - TERMINAL_STATES:
+                    manifest["resume_state"] = current
+                else:
                     raise InvalidTransition(current)
-                manifest["resume_state"] = current
             elif new_status == "HATA_KALICI":
                 if current in {"GONDERILIYOR", "TESLIM_BELIRSIZ"}:
                     raise InvalidTransition("Gönderim sonucu belirsizken kalıcı hata verip medyayı silme.")
