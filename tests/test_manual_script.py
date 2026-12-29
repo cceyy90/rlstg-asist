@@ -43,10 +43,10 @@ def test_manual_script_requires_explicit_duo_speaker_labels():
 
 def test_duo_manual_script_supports_multiline_closing_question():
     result = parse_manual_script(
-        "KADIN [meraklı]:\\nİlk replik.\\n"
-        "ERKEK [şaşırarak]:\\nİkinci replik.\\n"
-        "KADIN [duraksayarak]:\\nÜçüncü replik.\\n"
-        "SORU:\\nSizce mantıklı mı?",
+        "KADIN [meraklı]:\nİlk replik.\n"
+        "ERKEK [şaşırarak]:\nİkinci replik.\n"
+        "KADIN [duraksayarak]:\nÜçüncü replik.\n"
+        "SORU:\nSizce mantıklı mı?",
         "DUO",
     )
     assert result["duo_script"]["yorum_tetikleyici_soru"] == "Sizce mantıklı mı?"
@@ -55,16 +55,16 @@ def test_duo_manual_script_supports_multiline_closing_question():
 
 def test_duo_manual_script_rejects_duplicate_empty_question_block():
     with pytest.raises(ManualScriptError, match="yalnız bir kez"):
-        parse_manual_script("KADIN: A\\nERKEK: B\\nSORU:\\nSORU: ikinci", "DUO")
+        parse_manual_script("KADIN: A\nERKEK: B\nSORU:\nSORU: ikinci", "DUO")
 
 
 def test_duo_manual_script_rejects_speaker_after_closing_question():
     with pytest.raises(ManualScriptError, match="sonunda"):
-        parse_manual_script("KADIN: A\\nERKEK: B\\nSORU:\\nSoru\\nKADIN: son", "DUO")
+        parse_manual_script("KADIN: A\nERKEK: B\nSORU:\nSoru\nKADIN: son", "DUO")
 
 
 def test_solo_manual_script_extracts_multiline_question_without_speaker_guessing():
-    result = parse_manual_script("Ana metin.\\nSORU:\\nSizce doğru mu?", "SOLO_FEMALE")
+    result = parse_manual_script("Ana metin.\nSORU:\nSizce doğru mu?", "SOLO_FEMALE")
     assert result["script_state"]["segments"] == [
         {"speaker": "female", "tts_tag": "", "text": "Ana metin."}
     ]
@@ -184,7 +184,7 @@ def test_manual_checkpoint_still_fails_closed_on_fact_lock_contradiction():
 
 def test_duo_manual_script_preserves_explicit_closing_question_reader():
     result = parse_manual_script(
-        "KADIN: İlk replik.\\nERKEK: İkinci replik.\\nSORU: Sizce doğru mu?\\nSORU_OKUYUCU: KADIN",
+        "KADIN: İlk replik.\nERKEK: İkinci replik.\nSORU: Sizce doğru mu?\nSORU_OKUYUCU: KADIN",
         "DUO",
     )
     assert result["script_state"]["yorum_tetikleyici_soru_speaker"] == "female"
@@ -193,21 +193,21 @@ def test_duo_manual_script_preserves_explicit_closing_question_reader():
 
 def test_solo_manual_script_rejects_other_speaker_for_closing_question():
     with pytest.raises(ManualScriptError, match="yalnız mevcut SOLO"):
-        parse_manual_script("Ana metin.\\nSORU: Sizce doğru mu?\\nSORU_OKUYUCU: ERKEK", "SOLO_FEMALE")
+        parse_manual_script("Ana metin.\nSORU: Sizce doğru mu?\nSORU_OKUYUCU: ERKEK", "SOLO_FEMALE")
 
 
 def test_manual_script_rejects_closing_question_duplicated_in_a_spoken_turn():
     with pytest.raises(ManualScriptError, match="yalnız SORU bölümünde"):
         parse_manual_script(
-            "KADIN: Ana metin.\\nERKEK: Sizce doğru mu?\\nSORU: Sizce doğru mu?",
+            "KADIN: Ana metin.\nERKEK: Sizce doğru mu?\nSORU: Sizce doğru mu?",
             "DUO",
         )
 
 
 def test_manual_script_parser_preserves_explicit_tts_style_metadata():
     result = parse_manual_script(
-        "KADIN [meraklı]: İlk replik.\\nTTS_STYLE: continue with a softer reflective emphasis\\n"
-        "ERKEK [şaşırarak]: İkinci replik.\\nSORU: Sizce doğru mu?",
+        "KADIN [meraklı]: İlk replik.\nTTS_STYLE: continue with a softer reflective emphasis\n"
+        "ERKEK [şaşırarak]: İkinci replik.\nSORU: Sizce doğru mu?",
         "DUO",
     )
     assert result["script_state"]["segments"][0]["style"] == "continue with a softer reflective emphasis"
@@ -215,8 +215,8 @@ def test_manual_script_parser_preserves_explicit_tts_style_metadata():
 
 def test_solo_manual_script_accepts_only_its_explicit_matching_preview_speaker():
     result = parse_manual_script(
-        "KADIN [meraklı]: Ana metin.\\nTTS_STYLE: continue with a softer emphasis\\n"
-        "SORU: Sizce doğru mu?\\nSORU_OKUYUCU: KADIN",
+        "KADIN [meraklı]: Ana metin.\nTTS_STYLE: continue with a softer emphasis\n"
+        "SORU: Sizce doğru mu?\nSORU_OKUYUCU: KADIN",
         "SOLO_FEMALE",
     )
     assert result["script_state"]["segments"][0]["speaker"] == "female"
