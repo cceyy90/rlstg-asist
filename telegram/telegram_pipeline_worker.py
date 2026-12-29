@@ -386,7 +386,10 @@ def edit_message(message_id, text):
     r = requests.post(f"{_base()}/editMessageText", data={"chat_id": _chat_id(), "message_id": message_id, "text": text}, timeout=60)
     if not r.ok:
         raise _telegram_api_hatasi(r, "editMessageText")
-    return r.json()
+    payload = r.json()
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        raise TelegramDeliveryError("Telegram editMessageText response could not be verified", ambiguous=True)
+    return payload
 
 
 def delete_message(message_id):
@@ -1284,10 +1287,20 @@ def _send_final_report(message_id, text, on_page_sent=None, delivery_key="final_
         return []
     context = _delivery_context() if delivery_key else None
     if context:
-        context[0].initialize_assets({delivery_key: "pending"})
-    edit_message(message_id, pages[0][0] + pages[0][1])
+        ledger, validator = context
+        ledger.initialize_assets({delivery_key: "pending"})
+        ledger.begin(delivery_key, 0, len(pages), lease_valid=validator)
+    try:
+        edit_message(message_id, pages[0][0] + pages[0][1])
+    except Exception as exc:
+        if context:
+            try:
+                ledger.finish(delivery_key, 0, "ambiguous", error_type=type(exc).__name__)
+            except Exception:
+                pass
+        raise
     if context:
-        context[0].record_existing(delivery_key, 0, len(pages), int(message_id))
+        ledger.finish(delivery_key, 0, "delivered", message_id=int(message_id))
     sent_ids = [message_id]
     if callable(on_page_sent):
         on_page_sent(message_id)
@@ -2182,16 +2195,26 @@ def process_text(text):
 
 
 def main():
-    video_files = [Path(x.strip()) for x in os.environ.get("VIDEO_FILES", "").split(",") if x.strip()]
-    text_input = os.environ.get("TEXT_INPUT", "").strip()
-    if video_files:
-        for path in video_files:
-            print(f"Processing video: {path}", flush=True)
-            process(path)
-    elif text_input:
-        process_text(text_input)
-    else:
-        raise RuntimeError("VIDEO_FILES veya TEXT_INPUT bulunamadı.")
+    global _DELIVERY_CONTEXT
+    from telegram.delivery_ledger import delivery_context_from_env, start_lease_watchdog
+
+    _DELIVERY_CONTEXT = delivery_context_from_env() or False
+    watchdog = start_lease_watchdog(None if _DELIVERY_CONTEXT is False else _DELIVERY_CONTEXT)
+    try:
+        video_files = [Path(x.strip()) for x in os.environ.get("VIDEO_FILES", "").split(",") if x.strip()]
+        text_input = os.environ.get("TEXT_INPUT", "").strip()
+        if video_files:
+            for path in video_files:
+                print(f"Processing video: {path}", flush=True)
+                process(path)
+        elif text_input:
+            process_text(text_input)
+        else:
+            raise RuntimeError("VIDEO_FILES veya TEXT_INPUT bulunamadı.")
+    finally:
+        if watchdog:
+            watchdog[0].set()
+            watchdog[1].join(timeout=2)
 
 
 if __name__ == "__main__":
