@@ -841,7 +841,12 @@ def test_controlled_cancel_closes_a_waiting_manual_session(monkeypatch):
             manifest["last_error"] = error
             return manifest
 
+    class Scheduler:
+        def has_active_manual_session_tasks(self, _session_id):
+            return False
+
     monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (Scheduler(), None, "worker"))
     monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: messages.append(text))
 
     vds_bot._controlled_cancel(42)
