@@ -463,10 +463,15 @@ class SessionManifestStore:
                 if current == "TESLIM_BELIRSIZ":
                     raise InvalidTransition("Belirsiz Telegram teslimatı otomatik yeniden denenemez.")
                 if current == "GONDERILIYOR":
-                    # Only a definite Telegram rejection may be retried. The
-                    # delivery ledger prevents resending assets already delivered.
-                    if not str(error or "").startswith("Telegram teslimatı:"):
-                        raise InvalidTransition("Gönderim aşaması yalnız kesin Telegram reddinde kurtarılabilir.")
+                    # Definite Telegram rejection is retried with the delivery
+                    # ledger. A local Stage E failure is recoverable only when
+                    # the worker explicitly classifies it as non-ambiguous.
+                    safe_error = str(error or "")
+                    if not (
+                        safe_error.startswith("Telegram teslimatı:")
+                        or safe_error.startswith("Kontrollü Stage E:")
+                    ):
+                        raise InvalidTransition("Gönderim aşaması yalnız kesin ret veya güvenli yerel Stage E hatasında kurtarılabilir.")
                     manifest["resume_state"] = "E_CALISIYOR"
                 elif current in STATES - TERMINAL_STATES:
                     manifest["resume_state"] = current
