@@ -43,6 +43,7 @@ TRANSITIONS = {
     "METIN_ONAYI_BEKLIYOR": {"C_KUYRUKTA"},
     "C_KUYRUKTA": {"C_CALISIYOR"},
     "C_CALISIYOR": {"KAPAK_BEKLIYOR", "QA_KALDI"},
+    "QA_KALDI": {"METIN_ONAYI_BEKLIYOR"},
     "KAPAK_BEKLIYOR": {"E_KUYRUKTA"},
     "E_KUYRUKTA": {"E_CALISIYOR"},
     "E_CALISIYOR": {"TESLIM_HAZIR"},
@@ -370,6 +371,62 @@ class SessionManifestStore:
             # Any material input edit invalidates approvals; callers must record
             # a new approval against the new revision/input hash.
             manifest["approvals"] = {}
+        return self._write_update(session_id, expected_revision, mutate)
+
+    def set_interaction_state(self, session_id: str, expected_revision: int,
+                              awaiting_input: str | None) -> dict[str, Any]:
+        """Persist Telegram's next expected user input without invalidating approvals."""
+        value = str(awaiting_input or "").strip() or None
+        allowed = {None, "story_feedback", "story_manual", "script_feedback",
+                   "script_manual", "cover_feedback"}
+        if value not in allowed:
+            raise ValueError("Unknown controlled interaction state.")
+
+        def mutate(manifest):
+            metadata = dict(manifest.get("metadata") or {})
+            if value is None:
+                metadata.pop("awaiting_input", None)
+            else:
+                metadata["awaiting_input"] = value
+            manifest["metadata"] = metadata
+            manifest["last_user_activity_at"] = time.time()
+        return self._write_update(session_id, expected_revision, mutate)
+
+    def update_stage_feedback(self, session_id: str, expected_revision: int,
+                              stage: str, note: str) -> dict[str, Any]:
+        """Persist one stage's feedback and invalidate only that stage's approval."""
+        stage = str(stage or "").strip().lower()
+        approval_key = {"story": "story", "script": "text", "cover": "cover"}.get(stage)
+        if approval_key is None:
+            raise ValueError("Unknown controlled stage feedback key.")
+        value = str(note or "").strip()
+        if not value:
+            raise ValueError("Stage feedback cannot be empty.")
+
+        def mutate(manifest):
+            metadata = dict(manifest.get("metadata") or {})
+            feedback = dict(metadata.get("stage_feedback") or {})
+            feedback[stage] = value
+            metadata["stage_feedback"] = feedback
+            manifest["metadata"] = metadata
+            manifest.setdefault("approvals", {}).pop(approval_key, None)
+            manifest["last_user_activity_at"] = time.time()
+        return self._write_update(session_id, expected_revision, mutate)
+
+    def invalidate_artifacts(self, session_id: str, expected_revision: int,
+                             names: list[str], *, approvals: list[str] | None = None) -> dict[str, Any]:
+        """Forget selected derived artifact registrations without deleting files."""
+        clean_names = {str(name).strip() for name in names if str(name).strip()}
+        clean_approvals = {str(name).strip() for name in (approvals or []) if str(name).strip()}
+
+        def mutate(manifest):
+            artifacts = manifest.setdefault("artifacts", {})
+            for name in clean_names:
+                artifacts.pop(name, None)
+            approval_map = manifest.setdefault("approvals", {})
+            for name in clean_approvals:
+                approval_map.pop(name, None)
+            manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
 
     def transition(self, session_id: str, expected_revision: int,
