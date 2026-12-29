@@ -2063,8 +2063,7 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
         elif mod == "DUO" and strateji == "tts_tekrar":
             # Aynı onaylı metin için TTS tekrarı: yeni aday YOK, Writer YOK.
             # Kayıtlı onay bu metne aittir ve yeniden kullanılır.
-            if not manual_user_supplied:
-                script_state = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
+            script_state = _scripti_tts_icin_hazirla(script_state, fact_state, log, mod)
             critic_durumu = {**onceki_critic_durumu, "reused": True}
             log("♻️ TTS yeniden denemesi: onaylı metin değişmedi; Writer/Critic çağrılmıyor.")
         elif mod == "DUO":
@@ -2592,6 +2591,17 @@ def agentic_icerik_uretimi(router, video_state, fact_state, editorial_state, sur
         son_reels, son_duo_plan, son_duo_script = reels_state, duo_plan, duo_script
 
         if not tts_segments:
+            if manual_user_supplied:
+                # A malformed/tampered manual checkpoint must fail closed;
+                # never fall through to Writer and rewrite user-approved text.
+                duo_script = dict(duo_script or {})
+                duo_script["status"] = "quality_failed"
+                duo_script["quality_failure"] = {
+                    "reason": "manual_script_empty",
+                    "target": "DUO_SCRIPT_FAIL" if mod == "DUO" else "VOICEOVER_FAIL",
+                }
+                son_duo_script = duo_script
+                break
             if mod == "DUO" and duo_candidate_diagnostics:
                 failed_candidate = duo_candidate_diagnostics[-1]
                 reason = failed_candidate.get("rejection_reason") or "writer_empty_response"
