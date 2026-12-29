@@ -821,3 +821,96 @@ def test_manual_script_explicit_solo_female_overrides_legacy_charon():
         legacy_voice="Charon",
     )
     assert parsed["script_state"]["segments"][0]["speaker"] == "female"
+
+
+
+def test_controlled_cancel_closes_a_waiting_manual_session(monkeypatch):
+    manifest = {
+        "session_id": "d" * 32, "revision": 8, "chat_id": "42",
+        "status": "HIKAYE_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+    }
+    messages = []
+
+    class Store:
+        def active_session(self, _chat_id):
+            return manifest
+
+        def transition(self, _session_id, _revision, status, error=None):
+            manifest["status"] = status
+            manifest["last_error"] = error
+            return manifest
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: messages.append(text))
+
+    vds_bot._controlled_cancel(42)
+
+    assert manifest["status"] == "IPTAL"
+    assert messages and "iptal edildi" in messages[0].lower()
+
+
+def test_controlled_cancel_offers_explicit_resolution_for_ambiguous_delivery(monkeypatch):
+    manifest = {
+        "session_id": "e" * 32, "revision": 9, "chat_id": "42",
+        "status": "TESLIM_BELIRSIZ",
+        "metadata": {"controlled_pipeline": True},
+    }
+    messages = []
+
+    class Store:
+        def active_session(self, _chat_id):
+            return manifest
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(
+        vds_bot, "send",
+        lambda _chat, text, **kwargs: messages.append((text, kwargs.get("reply_markup"))),
+    )
+
+    vds_bot._controlled_cancel(42)
+
+    keyboard = messages[0][1]["inline_keyboard"]
+    callbacks = [button["callback_data"] for row in keyboard for button in row]
+    assert callbacks == [
+        f"ctl:resolve_delivered:{'e' * 32}",
+        f"ctl:resolve_not_delivered:{'e' * 32}",
+    ]
+
+
+def test_controlled_callback_resolves_ambiguous_delivery(monkeypatch):
+    sid = "f" * 32
+    manifest = {
+        "session_id": sid, "revision": 5, "chat_id": "42",
+        "status": "TESLIM_BELIRSIZ",
+        "metadata": {"controlled_pipeline": True},
+    }
+    edits = []
+
+    class Store:
+        def read(self, _session_id):
+            return manifest
+
+        def resolve_ambiguous_delivery(self, _session_id, _revision, *, delivered):
+            manifest["status"] = "TESLIM_EDILDI" if delivered else "HATA_KALICI"
+            return manifest
+
+    class Flow:
+        def __init__(self, _store):
+            pass
+
+    from core import controlled_pipeline
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
+    monkeypatch.setattr(vds_bot, "api", lambda *_a, **_k: None)
+    monkeypatch.setattr(vds_bot, "edit", lambda _chat, _message, text: edits.append(text))
+    monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
+
+    vds_bot._controlled_callback({
+        "id": "resolve-callback",
+        "data": f"ctl:resolve_not_delivered:{sid}",
+        "message": {"message_id": 99, "chat": {"id": 42}},
+    })
+
+    assert manifest["status"] == "HATA_KALICI"
+    assert edits and "gerçekleşmediği" in edits[0]
