@@ -343,7 +343,7 @@ def _main():
             [_button("🤖 Notla yeniden değerlendir", "story_ai", session_id),
              _button("✍️ Konuyu kendim yazacağım", "story_manual", session_id)],
         ]}
-        _tracked_send(chat_id, text, keyboard, stage_key)
+        _send_long_text(chat_id, text, keyboard, delivery_key=stage_key)
         return
 
     if stage == "B":
