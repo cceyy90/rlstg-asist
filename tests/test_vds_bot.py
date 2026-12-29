@@ -1007,3 +1007,47 @@ def test_controlled_cancel_defers_when_manual_session_task_is_queued_or_running(
 
     assert manifest["status"] == "HIKAYE_BEKLIYOR"
     assert messages and "kuyrukta veya çalışan" in messages[0]
+
+
+
+def test_script_approval_rejects_old_text_only_token_when_checkpoint_changes(monkeypatch):
+    sid = "7" * 32
+    text_hash = "a" * 64
+    checkpoint_hash = "b" * 64
+    manifest = {
+        "session_id": sid, "revision": 12, "chat_id": "42",
+        "status": "METIN_ONAYI_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+        "artifacts": {
+            "text": {"sha256": text_hash},
+            "script_checkpoint": {"sha256": checkpoint_hash},
+        },
+    }
+    responses = []
+
+    class Store:
+        def read(self, _session_id):
+            return manifest
+
+    class Flow:
+        def __init__(self, _store):
+            pass
+
+        def approve_script(self, *_args):
+            pytest.fail("Eski düz metin hash'i yeni konuşmacı yapısını onaylamamalı")
+
+    from core import controlled_pipeline
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
+    monkeypatch.setattr(vds_bot, "api", lambda method, params=None, **_kwargs: responses.append((method, params)))
+    monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
+
+    # Eski düğme yalnızca düz metin hash'ini taşıyor; checkpoint hash'i farklı.
+    vds_bot._controlled_callback({
+        "id": "old-script-approval",
+        "data": f"ctl:script_ok:{sid}:{text_hash[:16]}",
+        "message": {"message_id": 91, "chat": {"id": 42}},
+    })
+
+    assert responses
+    assert "eski" in responses[-1][1]["text"].lower()
