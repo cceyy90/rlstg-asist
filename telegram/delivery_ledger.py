@@ -163,13 +163,15 @@ class DeliveryLedger:
         return {"schema_version": 1, "task_id": self.task_id, "assets": {}, "updated_at": time.time()}
 
     def _validate(self, state):
-        if (state.get("schema_version") != 1 or state.get("task_id") != self.task_id
-                or not isinstance(state.get("assets"), dict)):
+        if (type(state.get("schema_version")) is not int or state.get("schema_version") != 1
+                or state.get("task_id") != self.task_id or not isinstance(state.get("assets"), dict)):
             raise DeliveryLedgerError("Delivery ledger identity/schema mismatch.")
         allowed = {"pending", "sending", "delivered", "failed_definitive", "ambiguous",
                    "partial", "not_available", "quarantined"}
         for key, asset in state["assets"].items():
-            if not isinstance(key, str) or not isinstance(asset, dict) or asset.get("status") not in allowed:
+            if (not isinstance(key, str) or not isinstance(asset, dict)
+                    or asset.get("status") not in allowed
+                    or type(asset.get("part_count", 0)) is not int or asset.get("part_count", 0) < 0):
                 raise DeliveryLedgerError("Delivery ledger asset schema is invalid.")
             if not isinstance(asset.get("parts", {}), dict):
                 raise DeliveryLedgerError("Delivery ledger part schema is invalid.")
