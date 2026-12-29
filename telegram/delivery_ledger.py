@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import os
 import re
 import signal
@@ -193,10 +194,19 @@ class TaskPayloadStore:
         """List durable callback-accepted payloads for enqueue crash recovery."""
         result = []
         for path in sorted(self.root.glob("*.json")):
+            # Symlinks remain a hard security failure; malformed individual
+            # payloads must not block recovery of unrelated valid tasks.
             if path.is_symlink():
                 raise DeliveryLedgerError("Task payload files cannot be symlinks.")
             task_id = path.stem
-            payload = self.get(task_id)
+            try:
+                payload = self.get(task_id)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Skipping invalid durable task payload %s (%s).",
+                    path.name, type(exc).__name__,
+                )
+                continue
             result.append((task_id, payload))
         return result
 
