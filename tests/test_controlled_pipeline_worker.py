@@ -72,6 +72,18 @@ def test_stage_e_delivery_retry_reuses_existing_final_video_without_rendering(tm
             assert name == "payload"
             return {"caption_state": {"reels_aciklamasi": "approved"}}
 
+        def _require_artifact_approval(self, *_args):
+            return None
+
+        def _verify_cover_binding(self, *_args):
+            return None
+
+        def _verify_story_context(self, *_args):
+            return None
+
+        def _qa_state_passed(self, _state):
+            return True
+
         def run_render(self, *_args, **_kwargs):
             raise AssertionError("A delivery-only retry must not render again")
 
@@ -91,3 +103,49 @@ def test_stage_e_first_attempt_does_not_reuse_previous_render(tmp_path):
     assert worker._existing_render_package(
         Flow(), "d" * 32, {"status": "E_KUYRUKTA"}, lambda *_: None,
     ) is None
+
+
+def test_stage_e_reuse_transitions_real_manifest_to_delivery_ready(tmp_path):
+    from core.controlled_pipeline import ControlledPipeline
+    from core.session_manifest import SessionManifestStore
+
+    store = SessionManifestStore(tmp_path / "sessions")
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"source")
+    manifest = store.create_session(42, source_path=source, metadata={"controlled_pipeline": True}, reserve_bytes=0)
+    sid = manifest["session_id"]
+    manifest = store._write_update(
+        sid, manifest["revision"], lambda current: current.update(status="E_CALISIYOR")
+    )
+    final_video = store._session_dir(sid) / "final.mp4"
+    final_video.write_bytes(b"rendered")
+    manifest = store.register_artifact(sid, manifest["revision"], "final_video", final_video)
+    payload_path = store._session_dir(sid) / "payload.json"
+    payload_path.write_text('{"caption_state":{"reels_aciklamasi":"approved"}}', encoding="utf-8")
+    manifest = store.register_artifact(sid, manifest["revision"], "payload", payload_path)
+
+    flow = ControlledPipeline(store)
+    flow._require_artifact_approval = lambda *_args: None
+    flow._verify_cover_binding = lambda *_args: None
+    flow._verify_story_context = lambda *_args: None
+    flow._qa_state_passed = lambda _state: True
+    flow._load_json = lambda _session_id, name: (
+        {"editorial_state": {}} if name == "story"
+        else {"overall": "PASS"} if name == "qa_state"
+        else __import__("json").loads(payload_path.read_text(encoding="utf-8"))
+    )
+
+    result = worker._existing_render_package(flow, sid, store.read(sid), lambda *_: None)
+    assert result == (final_video, {"caption_state": {"reels_aciklamasi": "approved"}})
+    assert store.read(sid)["status"] == "TESLIM_HAZIR"
+
+
+def test_worker_redaction_masks_telegram_urls_bearer_and_query_keys():
+    value = (
+        "https://api.telegram.org/bot123456:telegram-secret-token/sendMessage "
+        "Authorization: Bearer bearer-secret ?key=query-secret API_KEY=plain-secret"
+    )
+    redacted = worker._redact_error(value)
+    for secret in ("telegram-secret-token", "bearer-secret", "query-secret", "plain-secret"):
+        assert secret not in redacted
+    assert "[REDACTED]" in redacted
