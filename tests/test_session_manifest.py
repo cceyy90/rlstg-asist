@@ -1191,3 +1191,37 @@ def test_manual_story_removes_stale_ai_selection_fields_and_reuses_research(tmp_
         assert key not in updated
     current = store.read(sid)
     assert {name: current["artifacts"][name]["sha256"] for name in before} == before
+
+
+def test_safe_local_stage_e_failure_is_recoverable_but_not_mislabeled_as_telegram(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"video")
+    manifest = store.create_session(46, source_path=source, metadata={}, reserve_bytes=0)
+    manifest = store._write_update(
+        manifest["session_id"], manifest["revision"],
+        lambda value: value.update(status="GONDERILIYOR"),
+    )
+    manifest = store.transition(
+        manifest["session_id"], manifest["revision"], "HATA_KURTARILABILIR",
+        error="Kontrollü Stage E: FileNotFoundError",
+    )
+    assert manifest["status"] == "HATA_KURTARILABILIR"
+    assert manifest["resume_state"] == "E_CALISIYOR"
+    assert manifest["last_error"] == "Kontrollü Stage E: FileNotFoundError"
+
+
+def test_unclassified_stage_e_failure_is_not_allowed_to_retry_from_sending(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"video")
+    manifest = store.create_session(47, source_path=source, metadata={}, reserve_bytes=0)
+    manifest = store._write_update(
+        manifest["session_id"], manifest["revision"],
+        lambda value: value.update(status="GONDERILIYOR"),
+    )
+    with pytest.raises(InvalidTransition):
+        store.transition(
+            manifest["session_id"], manifest["revision"], "HATA_KURTARILABILIR",
+            error="UnexpectedError",
+        )
