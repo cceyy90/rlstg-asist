@@ -471,6 +471,12 @@ def _worker_calistir(env, timeout=None, komut=None, cancel_event=None, poll_inte
 
 def job_calistir(job, lease_context=None):
     chat_id = job["chat_id"]
+
+    def _notify_user(message):
+        # Durable scheduler owns the single terminal notification; this avoids
+        # contradictory retry advice before the delivery ledger is inspected.
+        if not lease_context:
+            send(chat_id, message)
     # Bu işin tüm geçici dosyaları (final video, sıkıştırılmış kopya, wav'lar,
     # Gemini analiz kopyası) bu klasöre yazılır; iş bitince klasör silinir.
     # Klasör adı sahibinin PID'ini taşır (güvenli başlangıç temizliği için).
@@ -478,8 +484,7 @@ def job_calistir(job, lease_context=None):
         is_klasoru = Path(tempfile.mkdtemp(prefix=f"{IS_KLASORU_ONEKI}{os.getpid()}_{job['update_id']}_"))
     except OSError as exc:
         log(f"Geçici klasör oluşturulamadı: {type(exc).__name__}: {exc}")
-        send(chat_id, "❌ Geçici çalışma klasörü oluşturulamadı (VDS diski dolu olabilir).\n\n"
-                      "Yer açıldıktan sonra videoyu tekrar gönderebilirsin.")
+        _notify_user("❌ Geçici çalışma klasörü oluşturulamadı (VDS diski dolu olabilir).")
         delete_message(chat_id, job.get("progress_message_id"))
         return
     heartbeat_stop = threading.Event()
@@ -542,24 +547,24 @@ def job_calistir(job, lease_context=None):
             raise LeaseLostError("Production lease was lost before child start.")
         kod = _worker_calistir(env, cancel_event=cancel_event if lease_context else None)
         if kod != 0:
-            send(chat_id, "❌ Reels pipeline bu çalışmada sonuç üretemedi.\n\nYeni bir video veya metin göndererek tekrar deneyebilirsin.")
+            _notify_user("❌ Reels pipeline bu çalışmada sonuç üretemedi.")
         return kod
     except LeaseLostError as exc:
         log(f"Lease kaybı: {exc}")
-        send(chat_id, "⚠️ Üretim güvenliği için worker durduruldu. Teslimat başladıysa otomatik tekrar yapılmayacak; durum kontrol edilecek.")
+        _notify_user("⚠️ Üretim güvenliği için worker durduruldu.")
         return 2
     except subprocess.TimeoutExpired:
-        send(chat_id, "❌ Pipeline 30 dakikada bitmedi, durduruldu. Tekrar deneyebilirsin.")
+        _notify_user("❌ Pipeline 30 dakikada bitmedi, durduruldu.")
         return 1
     except TelegramDosyaLimiti as exc:
         log(f"İndirme limiti: {exc}")
-        send(chat_id, str(exc))
+        _notify_user(str(exc))
         return 1
     except Exception as exc:
         log(f"İş hatası: {type(exc).__name__}: {exc}")
         # Her hatayı 20 MB sınırına bağlamıyoruz; gerçek hata metni kullanıcıya gider.
-        send(chat_id, _indirme_hatasi_mesaji(exc) if job["type"] == "video"
-             else f"❌ İş başlatılamadı: {_scrub(str(exc))[:300]}")
+        _notify_user(_indirme_hatasi_mesaji(exc) if job["type"] == "video"
+                     else f"❌ İş başlatılamadı: {_scrub(str(exc))[:300]}")
         return 1
     finally:
         if heartbeat_thread is not None:
@@ -629,10 +634,11 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                           error=f"telegram_delivery_{current['overall']}")
         send(job["chat_id"], _delivery_recovery_message(current["overall"]))
     else:
-        # A normal child failure is not automatically retried. Only a parent
-        # crash/expired lease before any Telegram send is eligible for re-claim.
+        # No Telegram side effect started, so a fresh user request is safe.
         scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
                           error=f"worker_exit_{code}")
+        if code != 0:
+            send(job["chat_id"], "❌ Üretim tamamlanamadı ve Telegram teslimatı başlamadı. Yeni bir istek gönderebilirsin.")
 
 
 def isci():
