@@ -131,6 +131,21 @@ def _send_long_text(chat_id, text, keyboard=None, *, delivery_key="controlled_st
         )
 
 
+def _existing_render_package(flow, session_id, manifest, log):
+    """Return the already validated render on a delivery-only Stage E retry."""
+    if manifest.get("status") != "E_CALISIYOR":
+        return None
+    try:
+        final_video = flow._artifact_path(manifest, "final_video")
+        payload = flow._load_json(session_id, "payload")
+        if final_video.is_file() and isinstance(payload, dict):
+            log("♻️ Önceki final video doğrulandı; teslimat yeniden deneniyor, render tekrarlanmıyor.")
+            return final_video, payload
+    except Exception as exc:
+        log(f"Önceki final paket doğrulanamadı; render yeniden çalıştırılacak: {type(exc).__name__}")
+    return None
+
+
 def _send_cover(chat_id, result, session_id, store=None):
     from telegram.telegram_pipeline_worker import _delivery_context, _delivery_initialize_assets, _tracked_telegram_request
 
@@ -303,9 +318,13 @@ def _main():
     if stage == "E":
         manifest = store.read(session_id)
         if manifest.get("status") in {"E_KUYRUKTA", "E_CALISIYOR"}:
-            result = flow.run_render(session_id, router, reserve_bytes=0, log=log)
-            final_video = Path(result["final_video"])
-            payload = result.get("payload") or {}
+            reused = _existing_render_package(flow, session_id, manifest, log)
+            if reused is not None:
+                final_video, payload = reused
+            else:
+                result = flow.run_render(session_id, router, reserve_bytes=0, log=log)
+                final_video = Path(result["final_video"])
+                payload = result.get("payload") or {}
         elif manifest.get("status") == "TESLIM_HAZIR":
             final_video = flow._artifact_path(manifest, "final_video")
             payload = flow._load_json(session_id, "payload")
