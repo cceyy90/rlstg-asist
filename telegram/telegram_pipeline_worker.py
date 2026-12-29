@@ -1301,7 +1301,7 @@ def _send_video_final_report(message_id, text, on_page_sent=None):
     return _send_final_report(message_id, text)
 
 
-def _send_final_report(message_id, text, on_page_sent=None, delivery_key="final_report"):
+def _send_final_report(message_id, text, on_page_sent=None, delivery_key="final_report", allow_retry=False):
     """Edit the progress message into report page one, then send later pages.
 
     on_page_sent lets text-only delivery retain IDs if a later page fails.
@@ -1316,7 +1316,7 @@ def _send_final_report(message_id, text, on_page_sent=None, delivery_key="final_
     if context:
         ledger, validator = context
         ledger.initialize_assets({delivery_key: "pending"})
-        ledger.begin(delivery_key, 0, len(pages), lease_valid=validator)
+        ledger.begin(delivery_key, 0, len(pages), lease_valid=validator, allow_retry=allow_retry)
     try:
         edit_message(message_id, pages[0][0] + pages[0][1])
     except Exception as exc:
@@ -1335,6 +1335,7 @@ def _send_final_report(message_id, text, on_page_sent=None, delivery_key="final_
         if context:
             response = send_message(
                 header + body, delivery_key=delivery_key, part_index=index, part_count=len(pages),
+                allow_retry=allow_retry,
             )
         else:
             response = send_message(header + body)
@@ -2277,6 +2278,8 @@ def main():
 
     _DELIVERY_CONTEXT = delivery_context_from_env() or False
     watchdog = start_lease_watchdog(None if _DELIVERY_CONTEXT is False else _DELIVERY_CONTEXT)
+    if _DELIVERY_CONTEXT:
+        _DELIVERY_CONTEXT[0].set_production_status("running")
     try:
         video_files = [Path(x.strip()) for x in os.environ.get("VIDEO_FILES", "").split(",") if x.strip()]
         text_input = os.environ.get("TEXT_INPUT", "").strip()
@@ -2288,6 +2291,17 @@ def main():
             process_text(text_input)
         else:
             raise RuntimeError("VIDEO_FILES veya TEXT_INPUT bulunamadı.")
+        if _DELIVERY_CONTEXT:
+            _DELIVERY_CONTEXT[0].set_production_status("succeeded")
+    except Exception as exc:
+        if _DELIVERY_CONTEXT:
+            try:
+                _DELIVERY_CONTEXT[0].set_production_status(
+                    "failed", error_type=type(exc).__name__, error=_scrub(str(exc)),
+                )
+            except Exception:
+                pass
+        raise
     finally:
         if watchdog:
             watchdog[0].set()
