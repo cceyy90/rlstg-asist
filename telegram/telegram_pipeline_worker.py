@@ -1803,7 +1803,7 @@ def _send_video_with_fallback(final_path: str, caption: str, log, warnings: list
                 fallback_path = telegram_limitine_sigdir(final_path, log, limit_mb=_telegram_video_limit_mb())
             except Exception as compression_exc:
                 log(f"⚠️ Fallback sıkıştırma hazırlanamadı: {compression_exc}")
-                raise
+                raise exc
             if fallback_path and Path(fallback_path).exists() and fallback_path != final_path:
                 log(f"🔁 Fallback sıkıştırma sonrası yeniden gönderiliyor: {dosya_boyutu_mb(fallback_path):.1f} MB")
                 try:
