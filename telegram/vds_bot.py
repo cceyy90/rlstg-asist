@@ -168,12 +168,26 @@ def _token():
     return os.environ["TELEGRAM_BOT_TOKEN"]
 
 
+def _button(text, action, session_id):
+    """Build one controlled-session callback button in the bot process."""
+    return {"text": text, "callback_data": f"ctl:{action}:{session_id}"}
+
+
 def _scrub(metin):
     ham = str(metin or "")
     try:
         ham = ham.replace(_token(), "bot***")
     except Exception:
         pass
+    patterns = (
+        (r"(?i)(https?://api\\.telegram\\.org/bot)\\d+:[A-Za-z0-9_-]+", r"\\1[REDACTED]"),
+        (r"(?i)(authorization\\s*[:=]\\s*bearer\\s+)[^\\s,;]+", r"\\1[REDACTED]"),
+        (r"(?i)([?&](?:key|api_key|token|access_token)=)[^&\\s]+", r"\\1[REDACTED]"),
+        (r"(?i)(api[_-]?key|token|password|secret)(\\s*[:=]\\s*)[^\\s,;]+", r"\\1\\2[REDACTED]"),
+        (r"\\b\\d{6,}:[A-Za-z0-9_-]{20,}\\b", "[REDACTED_BOT_TOKEN]"),
+    )
+    for pattern, replacement in patterns:
+        ham = re.sub(pattern, replacement, ham)
     return ham
 
 
