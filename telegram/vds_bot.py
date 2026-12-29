@@ -708,6 +708,21 @@ def _final_report_may_have_reached_user(summary):
     return status in {"delivered", "ambiguous", "partial", "sending"}
 
 
+def _final_report_requires_missing_media_notice(summary):
+    """Notify once when a report may be visible but deliverable media remains incomplete."""
+    if not _final_report_may_have_reached_user(summary):
+        return False
+    if (summary.get("report_update_status") or {}).get("status") == "delivered":
+        return False
+    assets = summary.get("assets", {})
+    media_assets = [
+        asset for key, asset in assets.items()
+        if key != "final_report"
+        and (asset or {}).get("status") not in {"not_available", "quarantined", "delivered"}
+    ]
+    return bool(media_assets)
+
+
 def _scheduled_task_run(task, scheduler, payload_store, worker_id):
     task_id = task["task_id"]
     ledger = DeliveryLedger(TASK_QUEUE_ROOT, task_id)
@@ -735,7 +750,9 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
     if previous_production in {"running", "failed"} or previous["overall"] != "not_started":
         scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
                           error=f"production_{previous_production}_delivery_{previous['overall']}")
-        if not _final_report_may_have_reached_user(previous):
+        if _final_report_requires_missing_media_notice(previous):
+            send(job["chat_id"], "⚠️ Rapordaki bekleyen parçalar tamamlanamadı; sohbeti kontrol et.")
+        elif not _final_report_may_have_reached_user(previous):
             if previous_production in {"running", "failed"}:
                 send(job["chat_id"], "❌ Önceki üretim tamamlanmadan kesildi. İş verisi korundu; otomatik tekrar yapılmadı.")
             else:
@@ -757,7 +774,9 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                           error=f"worker_exit_{code}_production_{production_status}_delivery_{current['overall']}")
         # The worker's final report is already the terminal user notification.
         # Never send a second, potentially contradictory message after it.
-        if not _final_report_may_have_reached_user(current):
+        if _final_report_requires_missing_media_notice(current):
+            send(job["chat_id"], "⚠️ Rapordaki bekleyen parçalar tamamlanamadı; sohbeti kontrol et.")
+        elif not _final_report_may_have_reached_user(current):
             detail = (current.get("production_status") or {}).get("error")
             if production_status in {"failed", "running"}:
                 message = "❌ Üretim tamamlanamadı."
