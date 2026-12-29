@@ -100,7 +100,9 @@ def _recover_durable_payloads():
         return
     for task_id, payload in pending:
         try:
-            scheduler.get(task_id)
+            existing = scheduler.get(task_id)
+            if existing.get("state") in {"completed", "cancelled"}:
+                payload_store.delete(task_id)
         except TaskNotFound:
             try:
                 scheduler.enqueue(
@@ -601,6 +603,10 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
     previous = ledger.recover()
     if previous["overall"] == "delivered":
         scheduler.complete(task_id, worker_id, task["lease_token"])
+        try:
+            payload_store.delete(task_id)
+        except Exception as exc:
+            log(f"Tamamlanan payload temizlenemedi ({task_id}): {type(exc).__name__}")
         delete_message(job.get("chat_id"), job.get("progress_message_id"))
         return
     if previous["overall"] != "not_started":
@@ -614,6 +620,10 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
     current = ledger.recover()
     if current["overall"] == "delivered":
         scheduler.complete(task_id, worker_id, task["lease_token"])
+        try:
+            payload_store.delete(task_id)
+        except Exception as exc:
+            log(f"Tamamlanan payload temizlenemedi ({task_id}): {type(exc).__name__}")
     elif current["overall"] != "not_started":
         scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
                           error=f"telegram_delivery_{current['overall']}")
