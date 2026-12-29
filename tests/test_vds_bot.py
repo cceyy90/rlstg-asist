@@ -914,3 +914,26 @@ def test_controlled_callback_resolves_ambiguous_delivery(monkeypatch):
 
     assert manifest["status"] == "HATA_KALICI"
     assert edits and "gerçekleşmediği" in edits[0]
+
+
+
+def test_video_without_text_caption_still_reaches_normal_intake(monkeypatch):
+    pending = {}
+    sent = []
+
+    monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
+    monkeypatch.setattr(vds_bot, "_controlled_text_input", lambda *_args: False)
+    monkeypatch.setattr(vds_bot, "parse_message", lambda _message, _uid: {
+        "type": "video", "file_id": "VIDEO", "filename": "video.mp4",
+        "file_size": 100, "note": "",
+    })
+    monkeypatch.setattr(vds_bot, "PENDING", pending)
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: sent.append(text))
+
+    vds_bot.mesaj_isle({
+        "update_id": 321,
+        "message": {"chat": {"id": 42}, "video": {"file_id": "VIDEO"}},
+    })
+
+    assert pending["321"]["type"] == "video"
+    assert sent and "Videonu aldım" in sent[0]
