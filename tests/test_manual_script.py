@@ -98,8 +98,8 @@ def test_manual_checkpoint_bypasses_writer_critic_and_selector_but_keeps_fact_ga
         "detective_state": {"summary": "existing"},
         "hook_state": {"kapak_basliklari": [{"ust": "Başlık", "alt": "Alt başlık"}]},
     }
-    with patch.object(agentic, "_script_writer_calistir", side_effect=AssertionError("Writer çağrılmamalı")), \\
-         patch.object(agentic, "_critic_kontrolu", side_effect=AssertionError("Critic çağrılmamalı")), \\
+    with patch.object(agentic, "_script_writer_calistir", side_effect=AssertionError("Writer çağrılmamalı")), \
+         patch.object(agentic, "_critic_kontrolu", side_effect=AssertionError("Critic çağrılmamalı")), \
          patch("core.candidate_selection.select_candidates", side_effect=AssertionError("Selector çağrılmamalı")):
         result = agentic.agentic_icerik_uretimi(
             object(), {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
@@ -137,7 +137,7 @@ def test_manual_solo_checkpoint_also_bypasses_writer_and_critic():
         "detective_state": {"summary": "existing"},
         "hook_state": {"kapak_basliklari": [{"ust": "Başlık", "alt": "Alt başlık"}]},
     }
-    with patch.object(agentic, "_script_writer_calistir", side_effect=AssertionError("Writer çağrılmamalı")), \\
+    with patch.object(agentic, "_script_writer_calistir", side_effect=AssertionError("Writer çağrılmamalı")), \
          patch.object(agentic, "_critic_kontrolu", side_effect=AssertionError("Critic çağrılmamalı")):
         result = agentic.agentic_icerik_uretimi(
             object(), {}, {}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
@@ -170,8 +170,8 @@ def test_manual_checkpoint_still_fails_closed_on_fact_lock_contradiction():
         "detective_state": {"summary": "existing"},
         "hook_state": {"kapak_basliklari": [{"ust": "Başlık", "alt": "Alt başlık"}]},
     }
-    with patch("core.candidate_selection._fact_lock_contradiction", return_value=True), \\
-         patch.object(agentic, "_script_writer_calistir", side_effect=AssertionError("Writer çağrılmamalı")), \\
+    with patch("core.candidate_selection._fact_lock_contradiction", return_value=True), \
+         patch.object(agentic, "_script_writer_calistir", side_effect=AssertionError("Writer çağrılmamalı")), \
          patch.object(agentic, "_critic_kontrolu", side_effect=AssertionError("Critic çağrılmamalı")):
         result = agentic.agentic_icerik_uretimi(
             object(), {}, {"facts": []}, {}, 30, "dengeli", "Autonoe", lambda *_: None,
