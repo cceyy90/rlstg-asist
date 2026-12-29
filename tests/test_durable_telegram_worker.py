@@ -378,7 +378,7 @@ def test_production_outcome_is_separate_from_telegram_delivery(tmp_path):
     ledger.initialize_assets({"final_report": "pending", "video": "not_available"})
     ledger.begin("final_report", 0, 1, lease_valid=lambda: True)
     ledger.finish("final_report", 0, "delivered", message_id=700)
-    ledger.set_production_status("failed", error_type="RuntimeError", error="render\\nfailed")
+    ledger.set_production_status("failed", error_type="RuntimeError", error="render\nfailed")
     summary = ledger.summary()
     assert summary["overall"] == "delivered"
     assert summary["production_status"]["status"] == "failed"
