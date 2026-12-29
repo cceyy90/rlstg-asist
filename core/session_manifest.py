@@ -26,7 +26,7 @@ STATES = frozenset({
     "A_KUYRUKTA", "A_CALISIYOR", "HIKAYE_BEKLIYOR",
     "B_KUYRUKTA", "B_CALISIYOR", "SENARYO_BEKLIYOR",
     "METIN_ONAYI_BEKLIYOR", "C_KUYRUKTA", "C_CALISIYOR",
-    "KAPAK_BEKLIYOR", "E_KUYRUKTA", "E_CALISIYOR",
+    "THREADS_BEKLIYOR", "KAPAK_BEKLIYOR", "E_KUYRUKTA", "E_CALISIYOR",
     "TESLIM_HAZIR", "GONDERILIYOR", "TESLIM_EDILDI",
     "ADAY_YOK", "HIKAYE_YOK", "QA_KALDI",
     "HATA_KURTARILABILIR", "HATA_KALICI", "TESLIM_BELIRSIZ",
@@ -42,7 +42,11 @@ TRANSITIONS = {
     "SENARYO_BEKLIYOR": {"METIN_ONAYI_BEKLIYOR"},
     "METIN_ONAYI_BEKLIYOR": {"C_KUYRUKTA"},
     "C_KUYRUKTA": {"C_CALISIYOR", "METIN_ONAYI_BEKLIYOR"},
-    "C_CALISIYOR": {"KAPAK_BEKLIYOR", "QA_KALDI"},
+    # KAPAK_BEKLIYOR is retained only for uncontrolled legacy sessions;
+    # controlled sessions are forced through THREADS_BEKLIYOR in
+    # ``transition`` below and can never skip the Threads review gate.
+    "C_CALISIYOR": {"THREADS_BEKLIYOR", "KAPAK_BEKLIYOR", "QA_KALDI"},
+    "THREADS_BEKLIYOR": {"KAPAK_BEKLIYOR"},
     "QA_KALDI": {"METIN_ONAYI_BEKLIYOR"},
     "KAPAK_BEKLIYOR": {"E_KUYRUKTA"},
     "E_KUYRUKTA": {"E_CALISIYOR", "KAPAK_BEKLIYOR"},
@@ -354,7 +358,7 @@ class SessionManifestStore:
     def touch_user_activity(self, session_id: str, expected_revision: int) -> dict[str, Any]:
         def mutate(manifest):
             manifest["last_user_activity_at"] = time.time()
-            for approval_key in ("text", "story", "cover"):
+            for approval_key in ("text", "story", "cover", "threads"):
                 approval = manifest.get("approvals", {}).get(approval_key)
                 if approval and approval.get("input_hash") == manifest.get("input_hash"):
                     # A harmless activity touch must not invalidate unchanged approvals.
@@ -379,7 +383,7 @@ class SessionManifestStore:
         """Persist the exact Telegram prompt a controlled reply must reference."""
         value = str(awaiting_input or "").strip() or None
         allowed = {None, "story_feedback", "story_manual", "script_feedback",
-                   "script_manual", "cover_feedback"}
+                   "script_manual", "cover_feedback", "threads_feedback"}
         if value not in allowed:
             raise ValueError("Unknown controlled interaction state.")
         prompt_id = None
@@ -410,7 +414,8 @@ class SessionManifestStore:
                               stage: str, note: str) -> dict[str, Any]:
         """Persist one stage's feedback and invalidate only that stage's approval."""
         stage = str(stage or "").strip().lower()
-        approval_key = {"story": "story", "script": "text", "cover": "cover"}.get(stage)
+        approval_key = {"story": "story", "script": "text", "cover": "cover",
+                        "threads": "threads"}.get(stage)
         if approval_key is None:
             raise ValueError("Unknown controlled stage feedback key.")
         value = str(note or "").strip()
@@ -431,7 +436,7 @@ class SessionManifestStore:
                              stage: str) -> dict[str, Any]:
         """Clear one stale user note without touching approvals or artifacts."""
         stage = str(stage or "").strip().lower()
-        if stage not in {"story", "script", "cover"}:
+        if stage not in {"story", "script", "cover", "threads"}:
             raise ValueError("Unknown controlled stage feedback key.")
 
         def mutate(manifest):
@@ -540,9 +545,17 @@ class SessionManifestStore:
                     raise InvalidTransition("Güncel kaynak, senaryo ve checkpoint onayı doğrulanmadan C aşaması başlayamaz.")
 
             if manifest.get("metadata", {}).get("controlled_pipeline") is True:
+                if current == "C_CALISIYOR" and new_status == "KAPAK_BEKLIYOR":
+                    # Controlled sessions must pass the Threads review gate;
+                    # the direct C -> cover shortcut is legacy-only.
+                    raise InvalidTransition(
+                        "Kontrollü oturum Threads onayı olmadan kapak aşamasına geçemez."
+                    )
                 required_approval = None
                 if current == "HIKAYE_BEKLIYOR" and new_status == "B_KUYRUKTA":
                     required_approval = "story"
+                elif current == "THREADS_BEKLIYOR" and new_status == "KAPAK_BEKLIYOR":
+                    required_approval = "threads"
                 elif current == "KAPAK_BEKLIYOR" and new_status == "E_KUYRUKTA":
                     required_approval = "cover"
                 if required_approval:
@@ -553,7 +566,15 @@ class SessionManifestStore:
                         not approval
                         or approval.get("approved") is not True
                         or approval.get("input_hash") != manifest.get("input_hash")
-                        or approval.get("revision") != manifest.get("revision")
+                        # Threads approval precedes cover preparation, whose
+                        # artifact registrations legitimately advance the
+                        # revision; the artifact_hash binding above/below is
+                        # the authority for Threads, revision equality is
+                        # retained for story/cover approvals.
+                        or (
+                            required_approval != "threads"
+                            and approval.get("revision") != manifest.get("revision")
+                        )
                         or not artifact_name
                         or self._verified_named_artifact(manifest, artifact_name, artifact_hash) is None
                     ):
@@ -668,9 +689,10 @@ class SessionManifestStore:
         allowed = {
             "story": ("HIKAYE_BEKLIYOR", "story"),
             "cover": ("KAPAK_BEKLIYOR", "cover"),
+            "threads": ("THREADS_BEKLIYOR", "threads_state"),
         }
         if approval_key not in allowed or allowed[approval_key][1] != artifact_name:
-            raise InvalidTransition("Yalnız kayıtlı story/cover onayları desteklenir.")
+            raise InvalidTransition("Yalnız kayıtlı story/cover/threads onayları desteklenir.")
         required_status, _ = allowed[approval_key]
 
         def mutate(manifest):
@@ -684,7 +706,7 @@ class SessionManifestStore:
                 manifest, artifact_name, artifact_hash
             ) is None:
                 raise InvalidTransition("Onaylanacak artifact güncel kaynak için kayıtlı ve SHA-256 doğrulanmış olmalı.")
-            manifest.setdefault("approvals", {})[approval_key] = {
+            approval = {
                 "approved": True,
                 "revision": int(manifest["revision"]) + 1,
                 "input_hash": manifest["input_hash"],
@@ -692,6 +714,16 @@ class SessionManifestStore:
                 "artifact_hash": artifact_hash,
                 "approved_at": time.time(),
             }
+            if approval_key == "threads":
+                # Bind the approval to the QA result that reviewed exactly
+                # this Threads artifact; a later Threads/QA change cannot
+                # reuse it because artifact_hash/qa_state_hash will differ.
+                qa_record = (manifest.get("artifacts") or {}).get("qa_state")
+                qa_hash = qa_record.get("sha256") if isinstance(qa_record, dict) else None
+                if self._verified_named_artifact(manifest, "qa_state", qa_hash) != "qa_state":
+                    raise InvalidTransition("Threads onayı için QA artifact'i doğrulanamadı.")
+                approval["qa_state_hash"] = qa_hash
+            manifest.setdefault("approvals", {})[approval_key] = approval
             manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
 
@@ -700,6 +732,9 @@ class SessionManifestStore:
 
     def approve_cover(self, session_id: str, expected_revision: int) -> dict[str, Any]:
         return self.approve_artifact(session_id, expected_revision, "cover", "cover")
+
+    def approve_threads(self, session_id: str, expected_revision: int) -> dict[str, Any]:
+        return self.approve_artifact(session_id, expected_revision, "threads", "threads_state")
 
     def approve_text(self, session_id: str, expected_revision: int,
                      text_hash: str) -> dict[str, Any]:

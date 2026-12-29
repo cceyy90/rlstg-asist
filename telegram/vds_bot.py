@@ -182,6 +182,23 @@ def _button(text, action, session_id, approval_token=None):
     return {"text": text, "callback_data": callback}
 
 
+def _threads_recovery_keyboard(store, manifest):
+    """Threads-gate recovery buttons; approve only when current QA passes."""
+    sid = manifest["session_id"]
+    rows = []
+    token = _approval_token(manifest, "threads_state")
+    qa_pass = False
+    try:
+        from core.controlled_pipeline import ControlledPipeline
+        qa_pass = bool(ControlledPipeline(store).threads_review_package(sid).get("qa_pass"))
+    except Exception:
+        qa_pass = False
+    if token and qa_pass:
+        rows.append([_button("✅ Threads'i onayla", "threads_ok", sid, token)])
+    rows.append([_button("🤖 Threads'i notla yeniden üret", "threads_ai", sid)])
+    return {"inline_keyboard": rows}
+
+
 def _scrub(metin):
     ham = str(metin or "")
     try:
@@ -869,6 +886,8 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                         keyboard = {"inline_keyboard": [[{"text": "🤖 Hikâyeyi notla yeniden değerlendir", "callback_data": f"ctl:story_ai:{sid}"}, {"text": "✍️ Konuyu elle gir", "callback_data": f"ctl:story_manual:{sid}"}]]}
                     elif status in {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}:
                         keyboard = {"inline_keyboard": [[{"text": "🤖 Senaryoyu notla yeniden hazırla", "callback_data": f"ctl:script_ai:{sid}"}, {"text": "✍️ Metni elle düzenle", "callback_data": f"ctl:script_manual:{sid}"}]]}
+                    elif status == "THREADS_BEKLIYOR":
+                        keyboard = _threads_recovery_keyboard(store, manifest)
                     elif status == "KAPAK_BEKLIYOR":
                         cover_token = _approval_token(manifest, "cover")
                         buttons = [_button("🤖 Kapağı notla yeniden hazırla", "cover_ai", sid)]
@@ -1001,6 +1020,8 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                             _button("🤖 Senaryoyu notla yeniden hazırla", "script_ai", session_id),
                             _button("✍️ Metni elle düzenle", "script_manual", session_id),
                         ]]}
+                    elif status == "THREADS_BEKLIYOR":
+                        keyboard = _threads_recovery_keyboard(_controlled_store(), failed_manifest)
                     elif status == "KAPAK_BEKLIYOR":
                         cover_token = _approval_token(failed_manifest or {}, "cover")
                         buttons = [_button("🤖 Kapağı notla yeniden hazırla", "cover_ai", session_id)]
@@ -1192,7 +1213,7 @@ def _controlled_callback(callback):
     message_id = (callback.get("message") or {}).get("message_id")
     cb_id = callback.get("id")
     parts = str(callback.get("data") or "").split(":")
-    if not chat_id or len(parts) not in {3, 4} or parts[0] != "ctl" or not chat_allowed(chat_id):
+    if not chat_id or len(parts) not in {3, 4, 5} or parts[0] != "ctl" or not chat_allowed(chat_id):
         api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Geçersiz seçim."})
         return
     action, session_id = parts[1], parts[2]
@@ -1202,21 +1223,24 @@ def _controlled_callback(callback):
         if manifest.get("chat_id") != str(chat_id) or (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
             raise ValueError("Oturum doğrulanamadı.")
         flow = ControlledPipeline(store)
-        approval_artifacts = {"story_ok": "story", "script_ok": "script_checkpoint", "cover_ok": "cover"}
+        approval_artifacts = {"story_ok": "story", "script_ok": "script_checkpoint",
+                              "cover_ok": "cover", "threads_ok": "threads_state",
+                              "thr_pick": "threads_state"}
         expected_artifact = approval_artifacts.get(action)
         if expected_artifact:
             record = (manifest.get("artifacts") or {}).get(expected_artifact) or {}
             expected_token = str(record.get("sha256") or "")[:16]
-            supplied_token = parts[3] if len(parts) == 4 else ""
-            if len(expected_token) != 16 or supplied_token != expected_token:
+            supplied_token = parts[3] if len(parts) >= 4 else ""
+            expected_parts = 5 if action == "thr_pick" else 4
+            if len(parts) != expected_parts or len(expected_token) != 16 or supplied_token != expected_token:
                 raise ValueError("Bu onay düğmesi eski veya içeriği değişmiş. Güncel mesajdaki onay düğmesini kullan.")
         elif len(parts) != 3:
             raise ValueError("Geçersiz kontrollü işlem düğmesi.")
-        if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai"}:
+        if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai", "threads_ai"}:
             waiting = {
                 "story_ai": "story_feedback", "story_manual": "story_manual",
                 "script_ai": "script_feedback", "script_manual": "script_manual",
-                "cover_ai": "cover_feedback",
+                "cover_ai": "cover_feedback", "threads_ai": "threads_feedback",
             }[action]
             store.set_interaction_state(session_id, manifest["revision"], waiting)
             prompts = {
@@ -1225,6 +1249,7 @@ def _controlled_callback(callback):
                 "script_ai": "Senaryoda neyi değiştireyim? Bu mesaja yanıt ver. Örn. fiyatı düzelt, daha vurucu yap, teknik bilgileri ve DUO doğallığını koru.",
                 "script_manual": "Tam seslendirme metnini bu mesaja yanıt vererek gönder. DUO için KADIN/ERKEK etiketlerini açıkça kullan.",
                 "cover_ai": "Kapak için istediğin değişiklikleri bu mesaja yanıt vererek not olarak gönder.",
+                "threads_ai": "Threads metninde neyi değiştireyim? Bu mesaja yanıt vererek notunu gönder. Seslendirme ve video yeniden üretilmeyecek.",
             }
             prompt = send(chat_id, prompts[action])
             prompt_message_id = prompt.get("message_id") if isinstance(prompt, dict) else None
@@ -1277,6 +1302,29 @@ def _controlled_callback(callback):
                     store.transition(session_id, current["revision"], "KAPAK_BEKLIYOR")
                 raise
             edit(chat_id, message_id, "✅ Kapak onaylandı. Render ve teslimat kuyruğa alındı...")
+        elif action == "threads_ok":
+            threads_hash = (manifest.get("artifacts") or {}).get("threads_state", {}).get("sha256")
+            if not threads_hash:
+                raise ValueError("Onaylanacak Threads metni bulunamadı.")
+            if (manifest.get("metadata") or {}).get("awaiting_input"):
+                manifest = store.set_interaction_state(session_id, manifest["revision"], None)
+            # Core re-verifies the supplied hash against the current
+            # threads_state artifact and its QA package; a superseded
+            # generation's button is rejected there as well.
+            flow.approve_threads(session_id, manifest["revision"], threads_hash)
+            _enqueue_manual_task(chat_id, session_id, "C", "cover_prepare", update_id=callback.get("message", {}).get("message_id"))
+            edit(chat_id, message_id, "✅ Threads onaylandı. Kapak hazırlanıyor...")
+        elif action == "thr_pick":
+            try:
+                pick_index = int(parts[4])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Geçersiz Threads alternatifi.") from exc
+            if not 0 <= pick_index <= 9:
+                raise ValueError("Geçersiz Threads alternatifi.")
+            if (manifest.get("metadata") or {}).get("awaiting_input"):
+                manifest = store.set_interaction_state(session_id, manifest["revision"], None)
+            _enqueue_manual_task(chat_id, session_id, "C", "threads_pick", note=str(pick_index), update_id=callback.get("message", {}).get("message_id"))
+            edit(chat_id, message_id, "🧵 Seçtiğin Threads alternatifi QA ile doğrulanıyor...")
         elif action == "resolve_delivered":
             store.resolve_ambiguous_delivery(
                 session_id, manifest["revision"], delivered=True,
@@ -1298,6 +1346,16 @@ def _controlled_callback(callback):
                 "B_KUYRUKTA": ("B", "script_generate"), "C_KUYRUKTA": ("C", "audio_qa_cover"),
                 "E_KUYRUKTA": ("E", "render_delivery"),
             }.get(resumed.get("status"))
+            if resume_stage is None and resumed.get("status") == "THREADS_BEKLIYOR":
+                # Approved but cover not yet prepared -> prepare it; otherwise
+                # resend the durable review without regenerating anything.
+                try:
+                    resume_stage = (
+                        ("C", "cover_prepare") if flow._has_valid_threads_approval(resumed)
+                        else ("C", "threads_review")
+                    )
+                except Exception:
+                    resume_stage = ("C", "threads_review")
             if resume_stage is None:
                 raise ValueError("Oturumun güvenli devam aşaması bulunamadı.")
             _enqueue_manual_task(chat_id, session_id, resume_stage[0], resume_stage[1],
@@ -1347,6 +1405,7 @@ def _controlled_text_input(chat_id, message):
         "script_feedback": ("B", "script_ai", {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}),
         "script_manual": ("B", "script_manual", {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}),
         "cover_feedback": ("C", "cover_ai", {"KAPAK_BEKLIYOR"}),
+        "threads_feedback": ("C", "threads_ai", {"THREADS_BEKLIYOR"}),
     }.get(action)
     if stage_action is None:
         return False
