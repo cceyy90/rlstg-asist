@@ -532,9 +532,10 @@ class ControlledPipeline:
         log = self._log(log)
         manifest = self.store.read(session_id)
         self._require_controlled(manifest)
+        starting_status = manifest["status"]
         if manifest["status"] == "B_KUYRUKTA":
             manifest = self.store.transition(session_id, manifest["revision"], "B_CALISIYOR")
-        elif force and manifest["status"] == "METIN_ONAYI_BEKLIYOR":
+        elif force and manifest["status"] in {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}:
             pass
         elif manifest["status"] not in {"B_CALISIYOR", "SENARYO_BEKLIYOR"}:
             raise InvalidTransition("Senaryo aşaması yalnız B_KUYRUKTA/B_CALISIYOR/SENARYO_BEKLIYOR veya notlu yeniden değerlendirme durumunda çalışır.")
@@ -625,6 +626,9 @@ class ControlledPipeline:
             if not force:
                 manifest = self.store.transition(session_id, manifest["revision"], "SENARYO_BEKLIYOR")
                 manifest = self.store.transition(session_id, manifest["revision"], "METIN_ONAYI_BEKLIYOR")
+            elif starting_status == "QA_KALDI":
+                # Keep QA_KALDI intact until the replacement package is fully registered.
+                manifest = self.store.transition(session_id, manifest["revision"], "METIN_ONAYI_BEKLIYOR")
             return {
                 "manifest": manifest, "text": text, "text_hash": manifest["artifacts"]["text"]["sha256"],
                 "reels_state": reels_state, "duo_plan": duo_plan, "duo_script": duo_script,
@@ -643,8 +647,6 @@ class ControlledPipeline:
         if manifest.get("status") not in {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}:
             raise InvalidTransition("Senaryo notu yalnız metin onay veya QA düzeltme aşamasında gönderilebilir.")
         manifest = self.store.update_stage_feedback(session_id, manifest["revision"], "script", note)
-        if manifest["status"] == "QA_KALDI":
-            manifest = self.store.transition(session_id, manifest["revision"], "METIN_ONAYI_BEKLIYOR")
         return self.run_script(session_id, router, log, feedback=note, force=True)
 
     def set_manual_script(self, session_id: str, text: str) -> dict[str, Any]:
