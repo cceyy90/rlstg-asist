@@ -1,8 +1,8 @@
 """VDS Telegram botu (long polling).
 
-Cloudflare Worker + GitHub Actions yerine geçer. Mevcut pipeline worker'ına
-DOKUNMAZ: videoyu indirir, ton butonunu sorar, worker'ı alt süreç olarak
-aynı ortam değişkenleriyle çalıştırır. İşler sırayla (kuyrukta) yürür.
+Cloudflare Worker + GitHub Actions yerine geçer. Mevcut Reels üretim
+pipeline'ını değiştirmeden girdiyi kalıcı AUTO kuyruğuna alır ve tek worker
+olarak alt süreçte çalıştırır. İşler sırayla yürür.
 """
 import os
 import queue
@@ -563,7 +563,13 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
     ledger = DeliveryLedger(TASK_QUEUE_ROOT, task_id)
     lease = {"scheduler": scheduler, "task_id": task_id, "worker_id": worker_id,
              "lease_token": task["lease_token"]}
-    job = payload_store.get(task_id)
+    try:
+        job = payload_store.get(task_id)
+    except Exception as exc:
+        scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
+                          error=f"payload_unavailable_{type(exc).__name__}")
+        send(task["chat_id"], "❌ Kuyruk kaydı bulundu ancak iş verisi okunamadı. Güvenlik için üretim başlatılmadı.")
+        return
     job["chat_id"] = task["chat_id"]
     previous = ledger.recover()
     if previous["overall"] == "delivered":
@@ -609,6 +615,7 @@ def isci():
             log(f"Lease artık geçerli değil; eski worker işlem yapmayacak: {exc}")
         except Exception as exc:
             log(f"Kalıcı kuyruk worker hatası: {type(exc).__name__}: {exc}")
+            time.sleep(2)
             if task is not None:
                 try:
                     scheduler.release(task["task_id"], worker_id, task["lease_token"], retry=False,
