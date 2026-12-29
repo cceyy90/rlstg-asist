@@ -962,3 +962,13 @@ def test_controlled_cancel_does_not_interrupt_a_running_stage(monkeypatch):
 
     assert manifest["status"] == "A_CALISIYOR"
     assert messages and "şu anda iptal etmedim" in messages[0]
+
+
+
+def test_cover_error_approval_button_uses_current_artifact_token():
+    digest = "c" * 64
+    manifest = {"artifacts": {"cover": {"sha256": digest}}}
+    token = vds_bot._approval_token(manifest, "cover")
+    button = vds_bot._button("Kapağı onayla", "cover_ok", "a" * 32, token)
+    assert token == "c" * 16
+    assert button["callback_data"] == "ctl:cover_ok:" + ("a" * 32) + ":" + ("c" * 16)
