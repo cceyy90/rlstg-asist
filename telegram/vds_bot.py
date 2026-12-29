@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 import requests
@@ -21,9 +22,14 @@ import requests
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from telegram.telegram_webhook_intake import _safe_filename  # noqa: E402
+from core.production_scheduler import ProductionScheduler, LeaseError  # noqa: E402
+from telegram.delivery_ledger import DeliveryLedger, TaskPayloadStore  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
+TASK_QUEUE_ROOT = DATA_DIR / "production_queue"
+SCHEDULER_LEASE_SECONDS = 180.0
+SCHEDULER_HEARTBEAT_SECONDS = SCHEDULER_LEASE_SECONDS / 3
 JOB_TIMEOUT_SECONDS = 30 * 60
 # İş klasörü adı sahibinin PID'ini taşır: rlstg_is_<pid>_<update_id>_<rastgele>.
 # Başlangıç temizliği yalnızca sahibi ÖLMÜŞ klasörlere dokunur; yaşayan bir bot
@@ -59,6 +65,28 @@ PENDING = {}
 PENDING_LOCK = threading.Lock()
 JOBS = queue.Queue()
 STATE = {"running": False}
+_SCHEDULER = None
+_PAYLOAD_STORE = None
+_WORKER_ID = None
+_SCHEDULER_INIT_LOCK = threading.Lock()
+
+
+class LeaseLostError(RuntimeError):
+    """The parent worker lost its scheduler lease and stopped the child."""
+
+
+def _scheduler_components():
+    global _SCHEDULER, _PAYLOAD_STORE, _WORKER_ID
+    if _SCHEDULER is None:
+        with _SCHEDULER_INIT_LOCK:
+            if _SCHEDULER is None:
+                _SCHEDULER = ProductionScheduler(
+                    root=TASK_QUEUE_ROOT, max_concurrent=1, auto_reserved_slots=0,
+                    lease_seconds=SCHEDULER_LEASE_SECONDS, max_attempts=3,
+                )
+                _PAYLOAD_STORE = TaskPayloadStore(TASK_QUEUE_ROOT)
+                _WORKER_ID = f"vds-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+    return _SCHEDULER, _PAYLOAD_STORE, _WORKER_ID
 
 
 def _token():
@@ -386,21 +414,34 @@ def _surec_grubunu_sonlandir(proc, bekleme=10):
             pass
 
 
-def _worker_calistir(env, timeout=None, komut=None):
-    """Worker'ı AYRI süreç grubunda çalıştırır; timeout'ta grubun tamamını öldürür."""
+def _worker_calistir(env, timeout=None, komut=None, cancel_event=None, poll_interval=0.5):
+    """Worker ve FFmpeg torunlarını timeout veya lease kaybında birlikte durdurur."""
     timeout = JOB_TIMEOUT_SECONDS if timeout is None else timeout
     komut = komut or [sys.executable, "-m", "telegram.telegram_pipeline_worker"]
     proc = subprocess.Popen(
         komut, cwd=str(ROOT), env=env, start_new_session=True,
     )
+    deadline = time.monotonic() + timeout
     try:
-        return proc.wait(timeout=timeout)
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _surec_grubunu_sonlandir(proc)
+                raise LeaseLostError("Production lease renewal failed; child process group stopped.")
+            code = proc.poll()
+            if code is not None:
+                return code
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _surec_grubunu_sonlandir(proc)
+                raise subprocess.TimeoutExpired(komut, timeout)
+            time.sleep(min(poll_interval, remaining))
     except subprocess.TimeoutExpired:
-        _surec_grubunu_sonlandir(proc)
+        if proc.poll() is None:
+            _surec_grubunu_sonlandir(proc)
         raise
 
 
-def job_calistir(job):
+def job_calistir(job, lease_context=None):
     chat_id = job["chat_id"]
     # Bu işin tüm geçici dosyaları (final video, sıkıştırılmış kopya, wav'lar,
     # Gemini analiz kopyası) bu klasöre yazılır; iş bitince klasör silinir.
@@ -413,6 +454,23 @@ def job_calistir(job):
                       "Yer açıldıktan sonra videoyu tekrar gönderebilirsin.")
         delete_message(chat_id, job.get("progress_message_id"))
         return
+    heartbeat_stop = threading.Event()
+    cancel_event = threading.Event()
+    heartbeat_thread = None
+    if lease_context:
+        def _heartbeat():
+            while not heartbeat_stop.wait(SCHEDULER_HEARTBEAT_SECONDS):
+                try:
+                    lease_context["scheduler"].renew(
+                        lease_context["task_id"], lease_context["worker_id"], lease_context["lease_token"],
+                    )
+                except Exception as exc:
+                    log(f"Lease yenilenemedi; worker durdurulacak: {type(exc).__name__}: {exc}")
+                    cancel_event.set()
+                    return
+        heartbeat_thread = threading.Thread(target=_heartbeat, name="production-lease-heartbeat", daemon=True)
+        heartbeat_thread.start()
+
     env = dict(os.environ)
     env.update({
         "TELEGRAM_CHAT_ID": str(chat_id),
@@ -422,6 +480,13 @@ def job_calistir(job):
         "PYTHONUNBUFFERED": "1",
         "TMPDIR": str(is_klasoru),
     })
+    if lease_context:
+        env.update({
+            "DELIVERY_TASK_ID": lease_context["task_id"],
+            "DELIVERY_WORKER_ID": lease_context["worker_id"],
+            "DELIVERY_LEASE_TOKEN": lease_context["lease_token"],
+            "DELIVERY_QUEUE_ROOT": str(TASK_QUEUE_ROOT),
+        })
     env.pop("VIDEO_FILES", None)
     env.pop("TEXT_INPUT", None)
     video_yolu = None
@@ -443,20 +508,33 @@ def job_calistir(job):
             env["VIDEO_FILES"] = video_yolu.as_posix()
         else:
             env["TEXT_INPUT"] = job["text"]
-        kod = _worker_calistir(env)
+        if cancel_event.is_set():
+            raise LeaseLostError("Production lease was lost before child start.")
+        kod = _worker_calistir(env, cancel_event=cancel_event if lease_context else None)
         if kod != 0:
             send(chat_id, "❌ Reels pipeline bu çalışmada sonuç üretemedi.\n\nYeni bir video veya metin göndererek tekrar deneyebilirsin.")
+        return kod
+    except LeaseLostError as exc:
+        log(f"Lease kaybı: {exc}")
+        send(chat_id, "⚠️ Üretim güvenliği için worker durduruldu. Teslimat başladıysa otomatik tekrar yapılmayacak; durum kontrol edilecek.")
+        return 2
     except subprocess.TimeoutExpired:
         send(chat_id, "❌ Pipeline 30 dakikada bitmedi, durduruldu. Tekrar deneyebilirsin.")
+        return 1
     except TelegramDosyaLimiti as exc:
         log(f"İndirme limiti: {exc}")
         send(chat_id, str(exc))
+        return 1
     except Exception as exc:
         log(f"İş hatası: {type(exc).__name__}: {exc}")
         # Her hatayı 20 MB sınırına bağlamıyoruz; gerçek hata metni kullanıcıya gider.
         send(chat_id, _indirme_hatasi_mesaji(exc) if job["type"] == "video"
              else f"❌ İş başlatılamadı: {_scrub(str(exc))[:300]}")
+        return 1
     finally:
+        if heartbeat_thread is not None:
+            heartbeat_stop.set()
+            heartbeat_thread.join(timeout=10)
         shutil.rmtree(is_klasoru, ignore_errors=True)
         if video_yolu is not None:
             try:
@@ -467,17 +545,77 @@ def job_calistir(job):
         delete_message(chat_id, job.get("progress_message_id"))
 
 
+def _delivery_recovery_message(overall):
+    if overall == "ambiguous":
+        return ("⚠️ Telegram teslimatının sonucu belirsiz kaldı. Çift gönderimi önlemek için otomatik tekrar yapılmadı. "
+                "Sohbeti kontrol et; gerekirse eksik parçayı manuel iste.")
+    if overall == "partial":
+        return ("⚠️ Üretimin bazı parçaları teslim edildi, bazıları tamamlanamadı. Gönderilmiş içerikler tekrar edilmeyecek; "
+                "eksik parçalar ayrıca kontrol edilmeli.")
+    if overall == "failed":
+        return "❌ Telegram teslimatı kesin olarak reddedildi. Otomatik tekrar yapılmadı; hata kontrol edilmeli."
+    return "❌ Teslimat doğrulanamadı. Güvenlik nedeniyle otomatik tekrar yapılmadı."
+
+
+def _scheduled_task_run(task, scheduler, payload_store, worker_id):
+    task_id = task["task_id"]
+    ledger = DeliveryLedger(TASK_QUEUE_ROOT, task_id)
+    lease = {"scheduler": scheduler, "task_id": task_id, "worker_id": worker_id,
+             "lease_token": task["lease_token"]}
+    job = payload_store.get(task_id)
+    job["chat_id"] = task["chat_id"]
+    previous = ledger.recover()
+    if previous["overall"] == "delivered":
+        scheduler.complete(task_id, worker_id, task["lease_token"])
+        delete_message(job.get("chat_id"), job.get("progress_message_id"))
+        return
+    if previous["overall"] != "not_started":
+        scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
+                          error=f"telegram_delivery_{previous['overall']}")
+        send(job["chat_id"], _delivery_recovery_message(previous["overall"]))
+        delete_message(job.get("chat_id"), job.get("progress_message_id"))
+        return
+
+    code = job_calistir(job, lease_context=lease)
+    current = ledger.recover()
+    if current["overall"] == "delivered":
+        scheduler.complete(task_id, worker_id, task["lease_token"])
+    elif current["overall"] != "not_started":
+        scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
+                          error=f"telegram_delivery_{current['overall']}")
+        send(job["chat_id"], _delivery_recovery_message(current["overall"]))
+    else:
+        # A normal child failure is not automatically retried. Only a parent
+        # crash/expired lease before any Telegram send is eligible for re-claim.
+        scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
+                          error=f"worker_exit_{code}")
+
+
 def isci():
+    scheduler, payload_store, worker_id = _scheduler_components()
+    log(f"Kalıcı AUTO worker başladı: {worker_id} (tek slot, paralellik kapalı).")
     while True:
-        job = JOBS.get()
-        STATE["running"] = True
+        task = None
+        STATE["running"] = False
         try:
-            job_calistir(job)
+            task = scheduler.claim_next(worker_id)
+            if task is None:
+                time.sleep(1)
+                continue
+            STATE["running"] = True
+            _scheduled_task_run(task, scheduler, payload_store, worker_id)
+        except LeaseError as exc:
+            log(f"Lease artık geçerli değil; eski worker işlem yapmayacak: {exc}")
         except Exception as exc:
-            log(f"İşçi hatası: {type(exc).__name__}: {exc}")
+            log(f"Kalıcı kuyruk worker hatası: {type(exc).__name__}: {exc}")
+            if task is not None:
+                try:
+                    scheduler.release(task["task_id"], worker_id, task["lease_token"], retry=False,
+                                      error=f"worker_error_{type(exc).__name__}")
+                except Exception:
+                    pass
         finally:
             STATE["running"] = False
-            JOBS.task_done()
 
 
 def eski_bekleyenleri_temizle():
@@ -525,7 +663,7 @@ def buton_isle(callback):
             pass
         return
     with PENDING_LOCK:
-        bekleyen = PENDING.pop(veri[2], None)
+        bekleyen = PENDING.get(veri[2])
     if bekleyen is None:
         try:
             api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Bu girdi artık yok; tekrar gönder."})
@@ -533,16 +671,33 @@ def buton_isle(callback):
             pass
         return
     ton = veri[1]
+    bekleyen = dict(bekleyen)
     bekleyen["tone"] = ton
     bekleyen["progress_message_id"] = message_id
-    sira = JOBS.qsize() + (1 if STATE["running"] else 0)
+    task_id = f"tg_auto_{chat_id}_{bekleyen['update_id']}"
+    scheduler, payload_store, _worker_id = _scheduler_components()
+    try:
+        # Payload is durable before enqueue; PENDING is removed only after both succeed.
+        payload_store.put(task_id, bekleyen)
+        scheduler.enqueue(
+            task_id=task_id, session_id=f"tg_{bekleyen['update_id']}",
+            chat_id=chat_id, mode="AUTO", stage="PIPELINE",
+        )
+    except Exception as exc:
+        log(f"Kalıcı kuyruğa alma başarısız: {type(exc).__name__}: {exc}")
+        send(chat_id, "❌ İş kalıcı kuyruğa alınamadı. Seçimin kaybolmadı; lütfen aynı tonu tekrar seç.")
+        return
+    with PENDING_LOCK:
+        PENDING.pop(veri[2], None)
+    snapshot = scheduler.snapshot()
+    sira = max(0, snapshot["queued_auto"] + snapshot["running_auto"] - 1)
     durum = "⏳ Reels pipeline başlatılıyor..." if sira == 0 else f"⏳ Kuyrukta, önünde {sira} iş var."
     try:
         api("answerCallbackQuery", {"callback_query_id": cb_id, "text": f"{TON_ETIKETLERI[ton]} seçildi."})
     except Exception:
         pass
     edit(chat_id, message_id, f"🎯 İçerik türü: {TON_ETIKETLERI[ton]}\n\n{durum}")
-    JOBS.put(bekleyen)
+    # The durable scheduler is the sole execution queue; JOBS remains unused for compatibility.
 
 
 def main():
@@ -554,6 +709,7 @@ def main():
     son_disk_temizligi = time.time()
     # Eski Cloudflare webhook'u açıksa getUpdates çalışmaz.
     api("deleteWebhook", {"drop_pending_updates": True})
+    _scheduler_components()
     threading.Thread(target=isci, name="isci", daemon=True).start()
     log("VDS botu başladı (long polling).")
     offset = None
