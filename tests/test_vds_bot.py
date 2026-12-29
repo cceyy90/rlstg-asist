@@ -604,7 +604,7 @@ def test_controlled_text_reply_becomes_stage_note_not_a_new_auto_job(monkeypatch
     assert "awaiting_input" not in manifest["metadata"]
 
 
-def test_controlled_session_blocks_unprompted_text_from_starting_auto(monkeypatch):
+def test_controlled_session_unprompted_text_falls_through_to_auto_intake(monkeypatch):
     manifest = {
         "session_id": "d" * 32, "revision": 3, "chat_id": "42", "status": "HIKAYE_BEKLIYOR",
         "metadata": {"controlled_pipeline": True},
@@ -617,8 +617,8 @@ def test_controlled_session_blocks_unprompted_text_from_starting_auto(monkeypatc
     monkeypatch.setattr(vds_bot, "_controlled_store", Store)
     messages = []
     monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: messages.append(text))
-    assert vds_bot._controlled_text_input(42, {"text": "Bunu biraz daha vurucu yap."}) is True
-    assert "oturumun açık" in messages[0]
+    assert vds_bot._controlled_text_input(42, {"text": "https://example.com/new-auto-input"}) is False
+    assert messages == []
 
 
 
@@ -715,6 +715,7 @@ def test_story_approval_enqueue_failure_rolls_manifest_back_to_approval_stage(mo
     manifest = {
         "session_id": sid, "revision": 9, "chat_id": "42", "status": "HIKAYE_BEKLIYOR",
         "metadata": {"controlled_pipeline": True},
+        "artifacts": {"story": {"sha256": "a" * 64}},
     }
 
     class Store:
@@ -746,10 +747,49 @@ def test_story_approval_enqueue_failure_rolls_manifest_back_to_approval_stage(mo
     monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
 
     vds_bot._controlled_callback({
-        "id": "callback-1", "data": f"ctl:story_ok:{sid}",
+        "id": "callback-1", "data": f"ctl:story_ok:{sid}:{'a' * 16}",
         "message": {"message_id": 77, "chat": {"id": 42}},
     })
     assert manifest["status"] == "HIKAYE_BEKLIYOR"
+
+
+
+
+def test_controlled_callback_rejects_stale_script_approval(monkeypatch):
+    sid = "c" * 32
+    manifest = {
+        "session_id": sid, "revision": 4, "chat_id": "42",
+        "status": "METIN_ONAYI_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+        "artifacts": {"text": {"sha256": "b" * 64}},
+    }
+    responses = []
+
+    class Store:
+        def read(self, _session_id):
+            return manifest
+
+    class Flow:
+        def __init__(self, _store):
+            pass
+
+        def approve_script(self, *_args):
+            pytest.fail("Eski onay düğmesi senaryoyu onaylamamalı")
+
+    from core import controlled_pipeline
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
+    monkeypatch.setattr(vds_bot, "api", lambda method, params=None, **_kwargs: responses.append((method, params)))
+    monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
+
+    vds_bot._controlled_callback({
+        "id": "stale-callback",
+        "data": f"ctl:script_ok:{sid}:{'a' * 16}",
+        "message": {"message_id": 88, "chat": {"id": 42}},
+    })
+
+    assert responses
+    assert "eski" in responses[-1][1]["text"].lower()
 
 
 def test_controlled_error_buttons_are_available_in_parent_bot():
