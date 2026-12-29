@@ -194,11 +194,17 @@ def test_manual_retry_accepts_the_same_incoming_video(tmp_path):
     worker._verify_existing_source({"input_hash": sha256_file(original)}, retry)
 
 
-def test_approval_callback_token_is_bound_to_artifact_hash():
-    digest = "a" * 64
-    token = worker._approval_token({"artifacts": {"text": {"sha256": digest}}}, "text")
+def test_script_approval_callback_token_is_bound_to_structured_checkpoint_hash():
+    text_digest = "a" * 64
+    checkpoint_digest = "b" * 64
+    manifest = {"artifacts": {
+        "text": {"sha256": text_digest},
+        "script_checkpoint": {"sha256": checkpoint_digest},
+    }}
+    token = worker._approval_token(manifest, "script_checkpoint")
     button = worker._button("Onayla", "script_ok", "b" * 32, token)
 
-    assert token == "a" * 16
-    assert button["callback_data"] == f"ctl:script_ok:{'b' * 32}:{'a' * 16}"
+    assert token == checkpoint_digest[:16]
+    assert token != text_digest[:16]
+    assert button["callback_data"] == f"ctl:script_ok:{'b' * 32}:{checkpoint_digest[:16]}"
     assert len(button["callback_data"].encode("utf-8")) <= 64
