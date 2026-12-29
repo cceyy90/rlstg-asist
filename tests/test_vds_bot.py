@@ -972,3 +972,33 @@ def test_cover_error_approval_button_uses_current_artifact_token():
     button = vds_bot._button("Kapağı onayla", "cover_ok", "a" * 32, token)
     assert token == "c" * 16
     assert button["callback_data"] == "ctl:cover_ok:" + ("a" * 32) + ":" + ("c" * 16)
+
+
+
+def test_controlled_cancel_defers_when_manual_session_task_is_queued_or_running(monkeypatch):
+    manifest = {
+        "session_id": "2" * 32, "revision": 11, "chat_id": "42",
+        "status": "HIKAYE_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True},
+    }
+    messages = []
+
+    class Store:
+        def active_session(self, _chat_id):
+            return manifest
+
+        def transition(self, *_args, **_kwargs):
+            pytest.fail("Aktif MANUEL işi varken oturum iptal edilmemeli")
+
+    class Scheduler:
+        def has_active_manual_session_tasks(self, session_id):
+            assert session_id == manifest["session_id"]
+            return True
+
+    monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (Scheduler(), None, "worker"))
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: messages.append(text))
+    vds_bot._controlled_cancel(42)
+
+    assert manifest["status"] == "HIKAYE_BEKLIYOR"
+    assert messages and "kuyrukta veya çalışan" in messages[0]
