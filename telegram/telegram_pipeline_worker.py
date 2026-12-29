@@ -1425,7 +1425,8 @@ def _text_final_report(step_status, warnings, errors, result, tone_key, delivery
     }
     display_status = {
         "delivered": "✅ Gönderildi",
-        "failed": "❌ Gönderilemedi",
+        "failed": "❌ Kesin olarak gönderilemedi",
+        "ambiguous": "⚠️ Sonuç belirsiz; otomatik tekrar yapılmadı",
         "not_available": "— Üretilmedi / yok",
         "quarantined": "⛔ Karantinada; gönderilmedi",
         "pending": "⏳ Bekliyor",
@@ -1454,7 +1455,9 @@ def _deliver_text_asset(key, label, callback, delivery_status, delivery_errors, 
         delivery_status[key] = "delivered"
         log(f"📨 Telegram teslim edildi: {label}")
     except Exception as exc:
-        delivery_status[key] = "failed"
+        ambiguous = bool(getattr(exc, "ambiguous", False) or isinstance(exc, requests.RequestException)
+                         or type(exc).__name__ == "DeliveryConflict")
+        delivery_status[key] = "ambiguous" if ambiguous else "failed"
         detail = f"{label}: {type(exc).__name__}: {str(exc)[:180]}"
         delivery_errors.append(detail)
         log(f"⚠️ Telegram teslimat başarısız ({label}): {type(exc).__name__}: {str(exc)[:180]}")
