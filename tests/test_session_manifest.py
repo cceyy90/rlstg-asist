@@ -882,6 +882,10 @@ def test_controlled_manual_script_replaces_text_and_preserves_story_approval(tmp
     session = store.register_artifact(sid, store.read(sid)["revision"], "text", text_path)
 
     manual = "KADIN [meraklı]: Merhaba.\nERKEK [şaşırarak]: Gerçekten mi?\nSORU: Siz ne dersiniz"
+    with patch("core.candidate_selection._fact_lock_contradiction", return_value=True), \
+         patch("core.controlled_pipeline._duo_ritim_kontrolu", return_value={"passed": True, "reason": "ok"}):
+        with pytest.raises(Exception, match="Fact Lock verileriyle çelişiyor"):
+            flow.set_manual_script(sid, manual)
     with patch("core.controlled_pipeline._duo_ritim_kontrolu", return_value={"passed": False, "reason": "mechanical"}):
         with pytest.raises(Exception, match="ritim kapısından geçmedi"):
             flow.set_manual_script(sid, manual)
@@ -907,6 +911,18 @@ def test_controlled_manual_script_replaces_text_and_preserves_story_approval(tmp
     revised_script = {"segments": [{"speaker": "female", "tts_tag": "", "text": "Yeni fiyat doğrulandı."}]}
     fake_result = (revised_reels, "model-x", revised_duo, revised_script, False, None, "DUO", "",
                    {"controlled_pending": True, "checkpoint": revised_checkpoint})
+    previous_checkpoint_hash = store.read(sid)["artifacts"]["script_checkpoint"]["sha256"]
+    with patch("core.controlled_pipeline.agentic_icerik_uretimi", side_effect=RuntimeError("model unavailable")):
+        with pytest.raises(RuntimeError, match="model unavailable"):
+            flow.reevaluate_script(sid, object(), "Önceki metni koru; fiyatı düzelt.")
+    failed_retry = store.read(sid)
+    assert failed_retry["status"] == "METIN_ONAYI_BEKLIYOR"
+    assert failed_retry["artifacts"]["script_checkpoint"]["sha256"] == previous_checkpoint_hash
+    assert flow._load_json(sid, "script_checkpoint")["manual_user_supplied"] is True
+    with patch("core.controlled_pipeline._duo_ritim_kontrolu", return_value={"passed": True, "reason": "ok"}):
+        flow.set_manual_script(sid, manual)
+    assert "script" not in (store.read(sid).get("metadata", {}).get("stage_feedback") or {})
+
     with patch("core.controlled_pipeline.agentic_icerik_uretimi", return_value=fake_result) as agentic:
         regenerated = flow.reevaluate_script(sid, object(), "Fiyatı güncelle ama tüm teknik bilgileri koru.")
     assert "Fiyatı güncelle ama tüm teknik bilgileri koru." in agentic.call_args.kwargs["production_notes"]
@@ -983,7 +999,14 @@ def test_cover_note_regenerates_titles_and_rechecks_qa_without_rebuilding_audio(
 
     new_reels = {"kapak_basliklari": [{"ust": "YENİ BAŞLIK", "alt": "Not dikkate alındı"}]}
     qa = {"overall": "PASS", "qa_unavailable": False}
+    selected_reels = {
+        **new_reels,
+        "kapak_secim": {"status": "VERIFIED"},
+        "secilen_kapak": new_reels["kapak_basliklari"][0],
+    }
     with patch("core.controlled_pipeline.pipeline_core.kapaklari_yeniden_uret", return_value=new_reels) as cover_ai, \
+         patch("core.controlled_pipeline.pipeline_core._kapak_qa_icin_sec", return_value=selected_reels) as cover_select, \
+         patch("core.controlled_pipeline.pipeline_core._kapak_qa_adayi", return_value=new_reels["kapak_basliklari"][0]), \
          patch("core.controlled_pipeline.pipeline_core._qa_calistir", return_value=(qa, "qa-model")) as qa_run, \
          patch("core.controlled_pipeline.pipeline_core._otv_qa_zorla", side_effect=lambda state, *_a: state), \
          patch("core.controlled_pipeline.pipeline_core._solo_duo_qa_korumasini_uygula", side_effect=lambda state, *_a: state), \
@@ -994,12 +1017,31 @@ def test_cover_note_regenerates_titles_and_rechecks_qa_without_rebuilding_audio(
 
     assert result["cover"] == "ready"
     assert cover_ai.call_args.kwargs["qa_geri_bildirimi"] == "Daha çarpıcı başlık; eski bilgileri koru."
+    assert cover_select.called
     assert qa_run.called
     saved = store.read(sid)
     assert saved["approvals"]["story"]["approved"] is True
     assert saved["approvals"]["text"]["approved"] is True
     assert "cover" not in saved["approvals"]
     assert saved["artifacts"]["reels_state"]["sha256"] != session["artifacts"]["reels_state"]["sha256"]
+
+    preserved_names = ("reels_state", "qa_state", "production_context")
+    preserved_hashes = {name: saved["artifacts"][name]["sha256"] for name in preserved_names}
+    failed_reels = {"kapak_basliklari": [{"ust": "QA RED", "alt": "Bu paket kaydedilmemeli"}]}
+    failed_selected = {**failed_reels, "kapak_secim": {"status": "VERIFIED"},
+                       "secilen_kapak": failed_reels["kapak_basliklari"][0]}
+    failed_qa = {"overall": "FAIL", "qa_unavailable": False}
+    with patch("core.controlled_pipeline.pipeline_core.kapaklari_yeniden_uret", return_value=failed_reels), \
+         patch("core.controlled_pipeline.pipeline_core._kapak_qa_icin_sec", return_value=failed_selected), \
+         patch("core.controlled_pipeline.pipeline_core._kapak_qa_adayi", return_value=failed_reels["kapak_basliklari"][0]), \
+         patch("core.controlled_pipeline.pipeline_core._qa_calistir", return_value=(failed_qa, "qa-model")), \
+         patch("core.controlled_pipeline.pipeline_core._otv_qa_zorla", side_effect=lambda state, *_a: state), \
+         patch("core.controlled_pipeline.pipeline_core._solo_duo_qa_korumasini_uygula", side_effect=lambda state, *_a: state), \
+         patch("core.controlled_pipeline.pipeline_core._qa_sonucunu_coz", return_value=("FAIL", ["cover"], ["cover_not_approved"])):
+        failed_result = flow.reevaluate_cover(sid, object(), "Bu kez farklı bir kapak dene.")
+    assert failed_result["qa_pass"] is False
+    after_failed_qa = store.read(sid)
+    assert {name: after_failed_qa["artifacts"][name]["sha256"] for name in preserved_names} == preserved_hashes
 
 
 def test_story_note_reuses_forensic_and_research_artifacts(tmp_path):
@@ -1026,6 +1068,26 @@ def test_story_note_reuses_forensic_and_research_artifacts(tmp_path):
     }}
     session = flow._register_json(sid, "story", story)
     session = store.transition(sid, session["revision"], "HIKAYE_BEKLIYOR")
+    original_editorial_hash = store.read(sid)["artifacts"]["editorial_state"]["sha256"]
+    original_register = store.register_artifact
+    failed_story_registration = {"done": False}
+
+    def fail_story_once(session_id, revision, name, path):
+        if name == "story" and not failed_story_registration["done"]:
+            failed_story_registration["done"] = True
+            raise OSError("story artifact commit failed")
+        return original_register(session_id, revision, name, path)
+
+    with patch("core.controlled_pipeline.pipeline_core._editorial_calistir",
+               return_value=({"core_story": "Geçici yeni açı"}, "model-premium")), \
+         patch("core.controlled_pipeline.pipeline_core.bilgi_yogunlugunu_olc", return_value={"axis": "reused"}), \
+         patch.object(store, "register_artifact", side_effect=fail_story_once):
+        with pytest.raises(OSError, match="story artifact commit failed"):
+            flow.reevaluate_story(sid, object(), "Bu haberi kullanıcı maliyeti açısından ele al.")
+    after_failed_commit = store.read(sid)
+    assert after_failed_commit["artifacts"]["editorial_state"]["sha256"] == original_editorial_hash
+    assert flow._load_json(sid, "editorial_state")["core_story"] == "Eski açı"
+    assert flow._load_json(sid, "story")["context_hashes"]["editorial_state"] == original_editorial_hash
 
     with patch("core.controlled_pipeline.pipeline_core._editorial_calistir",
                return_value=({"core_story": "Yeni kullanıcı açısı"}, "model-premium")) as editorial, \
@@ -1037,3 +1099,95 @@ def test_story_note_reuses_forensic_and_research_artifacts(tmp_path):
     assert "kullanıcı maliyeti açısından ele al" in notes
     assert result["model"] == "model-premium"
     assert result["story"]["editorial_state"]["core_story"] == "Yeni kullanıcı açısı"
+
+
+
+def test_clear_stage_feedback_preserves_artifacts_and_approvals(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"video")
+    manifest = store.create_session(42, source_path=source, metadata={"controlled_pipeline": True}, reserve_bytes=0)
+    manifest = store.update_stage_feedback(manifest["session_id"], manifest["revision"], "script", "önceki not")
+    manifest = store.clear_stage_feedback(manifest["session_id"], manifest["revision"], "script")
+    assert "script" not in (manifest.get("metadata", {}).get("stage_feedback") or {})
+    assert manifest["input_hash"]
+    assert manifest["status"] == "A_KUYRUKTA"
+
+
+def test_definite_telegram_rejection_keeps_session_media_recoverable(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"video")
+    manifest = store.create_session(43, source_path=source, metadata={}, reserve_bytes=0)
+    manifest = store._write_update(
+        manifest["session_id"], manifest["revision"],
+        lambda value: value.update(status="GONDERILIYOR"),
+    )
+    manifest = store.transition(
+        manifest["session_id"], manifest["revision"], "HATA_KURTARILABILIR",
+        error="Telegram teslimatı: HTTP 429",
+    )
+    assert manifest["status"] == "HATA_KURTARILABILIR"
+    assert manifest["resume_state"] == "E_CALISIYOR"
+    assert store.verify_source(manifest["session_id"]).is_file()
+    resumed = store.transition(manifest["session_id"], manifest["revision"], "E_CALISIYOR")
+    assert resumed["status"] == "E_CALISIYOR"
+    assert store.verify_source(manifest["session_id"]).is_file()
+
+
+def test_ambiguous_telegram_delivery_cannot_be_marked_recoverable(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"video")
+    manifest = store.create_session(44, source_path=source, metadata={}, reserve_bytes=0)
+    manifest = store._write_update(
+        manifest["session_id"], manifest["revision"],
+        lambda value: value.update(status="GONDERILIYOR"),
+    )
+    manifest = store.transition(manifest["session_id"], manifest["revision"], "TESLIM_BELIRSIZ")
+    with pytest.raises(InvalidTransition):
+        store.transition(manifest["session_id"], manifest["revision"], "HATA_KURTARILABILIR",
+                         error="Telegram teslimatı: belirsiz")
+
+
+def test_manual_story_removes_stale_ai_selection_fields_and_reuses_research(tmp_path):
+    from core.controlled_pipeline import ControlledPipeline
+
+    source = tmp_path / "input.mp4"
+    source.write_bytes(b"video")
+    store = SessionManifestStore(tmp_path / "sessions")
+    manifest = store.create_session(45, source_path=source, metadata={"controlled_pipeline": True}, reserve_bytes=0)
+    sid = manifest["session_id"]
+    manifest = store.transition(sid, manifest["revision"], "A_CALISIYOR")
+    editorial = {
+        "core_story": "Eski AI hikâyesi", "discussion_territory": "Eski açı",
+        "selection_rationale": "Eski gerekçe", "why_it_matters": "Eski neden",
+        "primary_facts": ["Eski gerçek"], "story_options": [{"title": "Eski"}],
+        "selected_story_index": 0, "selected_story_category": "old",
+        "audience_trigger": "Eski tetikleyici", "things_to_avoid": ["Eski"],
+        "visual_moments": ["Videodaki kare"],
+    }
+    for name, value in (("video_state", {"video": "ok"}), ("fact_state", {"facts": ["verified"]}),
+                        ("editorial_state", editorial)):
+        path = store._session_dir(sid) / f"{name}.json"
+        path.write_text(json.dumps(value), encoding="utf-8")
+        manifest = store.register_artifact(sid, manifest["revision"], name, path)
+    story = {"editorial_state": editorial, "context_hashes": {
+        name: manifest["artifacts"][name]["sha256"]
+        for name in ("video_state", "fact_state", "editorial_state")
+    }}
+    path = store._session_dir(sid) / "story.json"
+    path.write_text(json.dumps(story), encoding="utf-8")
+    manifest = store.register_artifact(sid, manifest["revision"], "story", path)
+    manifest = store.transition(sid, manifest["revision"], "HIKAYE_BEKLIYOR")
+    before = {name: manifest["artifacts"][name]["sha256"] for name in ("video_state", "fact_state")}
+
+    result = ControlledPipeline(store).set_manual_story(sid, "Kullanıcının seçtiği yeni konu")
+    updated = result["story"]["editorial_state"]
+    assert updated["core_story"] == "Kullanıcının seçtiği yeni konu"
+    assert updated["visual_moments"] == ["Videodaki kare"]
+    for key in ("story_options", "selected_story_index", "selected_story_category", "why_it_matters",
+                "primary_facts", "audience_trigger", "things_to_avoid"):
+        assert key not in updated
+    current = store.read(sid)
+    assert {name: current["artifacts"][name]["sha256"] for name in before} == before
