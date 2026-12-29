@@ -295,3 +295,78 @@ def test_completed_payload_can_be_removed_without_touching_delivery_ledger(tmp_p
     summary = ledger.summary()
     assert summary["overall"] == "delivered"
     assert summary["report_update_status"]["status"] == "failed"
+
+
+def test_413_fallback_ambiguous_upload_is_not_masked_by_original_413(monkeypatch, tmp_path):
+    original = tmp_path / "original.mp4"
+    fallback = tmp_path / "fallback.mp4"
+    original.write_bytes(b"original")
+    fallback.write_bytes(b"fallback")
+    ledger = DeliveryLedger(tmp_path, "tg_auto_42_20")
+    ledger.initialize_assets({"video": "pending"})
+    monkeypatch.setattr(pipeline_worker, "_DELIVERY_CONTEXT", (ledger, lambda: True))
+    monkeypatch.setattr(pipeline_worker, "_chat_id", lambda: 42)
+    monkeypatch.setattr(pipeline_worker, "telegram_limitine_sigdir", lambda *_a, **_k: fallback)
+    monkeypatch.setattr(pipeline_worker, "dosya_boyutu_mb", lambda _p: 1.0)
+    responses = iter([
+        _Response(ok=False, status_code=413, payload={"ok": False, "description": "too large"}),
+        _Response(ok=False, status_code=502, payload={"ok": False, "description": "gateway timeout"}),
+    ])
+    monkeypatch.setattr(pipeline_worker.requests, "post", lambda *_a, **_k: next(responses))
+
+    with pytest.raises(pipeline_worker.TelegramDeliveryError) as error:
+        pipeline_worker._send_video_with_fallback(str(original), "caption", lambda *_a: None, [])
+
+    assert error.value.status_code == 502
+    assert error.value.ambiguous is True
+    assert ledger.summary()["overall"] == "ambiguous"
+
+
+def test_scheduled_nonzero_worker_exit_sends_one_ledger_aware_message(monkeypatch, tmp_path):
+    task_id = "tg_auto_42_21"
+    sent = []
+
+    class Scheduler:
+        def renew(self, *_args):
+            return None
+
+        def release(self, *args, **kwargs):
+            self.released = (args, kwargs)
+
+        def complete(self, *_args, **_kwargs):
+            pytest.fail("failed worker must not complete")
+
+    class Payloads:
+        def get(self, _task_id):
+            return {"chat_id": 42, "update_id": "21", "type": "text",
+                    "text": "test input", "tone": "dengeli"}
+
+    scheduler = Scheduler()
+    monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", tmp_path)
+    monkeypatch.setattr(vds_bot, "SCHEDULER_HEARTBEAT_SECONDS", 60)
+    monkeypatch.setattr(vds_bot, "_worker_calistir", lambda *_a, **_k: 1)
+    monkeypatch.setattr(vds_bot, "send", lambda _chat, message, **_kwargs: sent.append(message))
+    monkeypatch.setattr(vds_bot, "delete_message", lambda *_a, **_k: None)
+
+    vds_bot._scheduled_task_run(
+        {"task_id": task_id, "chat_id": "42", "lease_token": "lease"},
+        scheduler, Payloads(), "worker",
+    )
+
+    assert len(sent) == 1
+    assert "Telegram teslimatı başlamadı" in sent[0]
+    assert "tekrar deneyebilirsin" not in sent[0]
+    assert scheduler.released[1]["retry"] is False
+
+
+def test_payload_list_skips_corrupt_file_and_recovers_other_valid_payloads(tmp_path, caplog):
+    store = TaskPayloadStore(tmp_path)
+    payload = {"chat_id": 42, "update_id": "22", "type": "text",
+               "text": "valid task", "tone": "bilgi"}
+    store.put("tg_auto_42_22", payload)
+    (store.root / "broken.json").write_text("{not valid json", encoding="utf-8")
+
+    recovered = store.list()
+
+    assert recovered == [("tg_auto_42_22", payload)]
+    assert "Skipping invalid durable task payload broken.json" in caplog.text
