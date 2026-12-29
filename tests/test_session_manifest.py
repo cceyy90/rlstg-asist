@@ -73,6 +73,30 @@ def test_only_one_nonterminal_session_per_chat(tmp_path):
         store.create_session(42)
 
 
+def test_interaction_state_binds_and_clears_exact_prompt_message_id(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(42)
+
+    waiting = store.set_interaction_state(
+        session["session_id"], session["revision"], "script_feedback",
+        prompt_message_id="12345",
+    )
+    assert waiting["metadata"]["awaiting_input"] == "script_feedback"
+    assert waiting["metadata"]["awaiting_input_message_id"] == 12345
+
+    cleared = store.set_interaction_state(
+        session["session_id"], waiting["revision"], None,
+    )
+    assert "awaiting_input" not in cleared["metadata"]
+    assert "awaiting_input_message_id" not in cleared["metadata"]
+
+    with pytest.raises(ValueError, match="message ID"):
+        store.set_interaction_state(
+            session["session_id"], cleared["revision"], "script_feedback",
+            prompt_message_id=0,
+        )
+
+
 def test_revision_compare_and_swap_rejects_stale_writer(tmp_path):
     store = SessionManifestStore(tmp_path / "sessions")
     session = store.create_session(42)
