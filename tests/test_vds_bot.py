@@ -750,3 +750,34 @@ def test_story_approval_enqueue_failure_rolls_manifest_back_to_approval_stage(mo
         "message": {"message_id": 77, "chat": {"id": 42}},
     })
     assert manifest["status"] == "HIKAYE_BEKLIYOR"
+
+
+def test_controlled_error_buttons_are_available_in_parent_bot():
+    sid = "a" * 32
+    assert vds_bot._button("Metni düzelt", "script_manual", sid) == {
+        "text": "Metni düzelt",
+        "callback_data": f"ctl:script_manual:{sid}",
+    }
+
+
+def test_scrub_masks_telegram_bot_urls_bearer_and_query_credentials(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456789:test-only-token-value")
+    value = (
+        "https://api.telegram.org/bot987654321:another-secret-token/sendMessage "
+        "Authorization: Bearer bearer-secret ?key=query-secret API_KEY=plain-secret"
+    )
+    redacted = vds_bot._scrub(value)
+    for secret in ("another-secret-token", "bearer-secret", "query-secret", "plain-secret"):
+        assert secret not in redacted
+    assert "[REDACTED]" in redacted
+
+
+def test_manual_script_explicit_solo_female_overrides_legacy_charon():
+    from core.manual_script import parse_manual_script
+
+    parsed = parse_manual_script(
+        "KADIN: Bu metin kadın sesiyle okunmalı.",
+        "SOLO_FEMALE",
+        legacy_voice="Charon",
+    )
+    assert parsed["script_state"]["segments"][0]["speaker"] == "female"
