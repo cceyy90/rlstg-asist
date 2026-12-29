@@ -122,9 +122,25 @@ class TaskPayloadStore:
             raise ValueError("Invalid task_id.")
         return self.root / f"{task_id}.json"
 
-    def put(self, task_id: str, payload: dict[str, Any]) -> Path:
+    @staticmethod
+    def _validate_payload(payload: dict[str, Any]) -> None:
         if not isinstance(payload, dict):
-            raise ValueError("Task payload must be an object.")
+            raise DeliveryLedgerError("Task payload must be an object.")
+        if (payload.get("type") not in {"video", "text"}
+                or not str(payload.get("chat_id") or "").strip()
+                or not str(payload.get("update_id") or "").strip().isdigit()
+                or payload.get("tone") not in {"eglence", "dengeli", "bilgi", "teknik"}):
+            raise DeliveryLedgerError("Task payload is missing required fields.")
+        if payload["type"] == "video" and (
+            not str(payload.get("file_id") or "").strip()
+            or not str(payload.get("filename") or "").strip()
+        ):
+            raise DeliveryLedgerError("Video task payload is incomplete.")
+        if payload["type"] == "text" and not str(payload.get("text") or "").strip():
+            raise DeliveryLedgerError("Text task payload is incomplete.")
+
+    def put(self, task_id: str, payload: dict[str, Any]) -> Path:
+        self._validate_payload(payload)
         path = self._path(task_id)
         lock = self.root / f".{task_id}.lock"
         state = json.loads(json.dumps(payload, ensure_ascii=False, allow_nan=False))
@@ -145,7 +161,19 @@ class TaskPayloadStore:
         state = _LockedJson(path, lock).read({})
         if not state:
             raise FileNotFoundError(f"Task payload not found: {task_id}")
+        self._validate_payload(state)
         return state
+
+    def list(self) -> list[tuple[str, dict[str, Any]]]:
+        """List durable callback-accepted payloads for enqueue crash recovery."""
+        result = []
+        for path in sorted(self.root.glob("*.json")):
+            if path.is_symlink():
+                raise DeliveryLedgerError("Task payload files cannot be symlinks.")
+            task_id = path.stem
+            payload = self.get(task_id)
+            result.append((task_id, payload))
+        return result
 
 
 class DeliveryLedger:
