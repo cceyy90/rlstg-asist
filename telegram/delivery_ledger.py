@@ -9,7 +9,9 @@ import fcntl
 import json
 import os
 import re
+import signal
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -160,6 +162,21 @@ class DeliveryLedger:
     def _initial(self):
         return {"schema_version": 1, "task_id": self.task_id, "assets": {}, "updated_at": time.time()}
 
+    def _validate(self, state):
+        if (state.get("schema_version") != 1 or state.get("task_id") != self.task_id
+                or not isinstance(state.get("assets"), dict)):
+            raise DeliveryLedgerError("Delivery ledger identity/schema mismatch.")
+        allowed = {"pending", "sending", "delivered", "failed_definitive", "ambiguous",
+                   "partial", "not_available", "quarantined"}
+        for key, asset in state["assets"].items():
+            if not isinstance(key, str) or not isinstance(asset, dict) or asset.get("status") not in allowed:
+                raise DeliveryLedgerError("Delivery ledger asset schema is invalid.")
+            if not isinstance(asset.get("parts", {}), dict):
+                raise DeliveryLedgerError("Delivery ledger part schema is invalid.")
+            for part in asset.get("parts", {}).values():
+                if not isinstance(part, dict) or part.get("status") not in {"sending", "delivered", "failed_definitive", "ambiguous"}:
+                    raise DeliveryLedgerError("Delivery ledger part status is invalid.")
+
     @staticmethod
     def _refresh_asset(asset: dict[str, Any]) -> None:
         parts = list(asset.get("parts", {}).values())
@@ -199,9 +216,8 @@ class DeliveryLedger:
             raise ValueError("Invalid initial delivery statuses.")
 
         def update(state):
-            if state.get("schema_version") != 1 or state.get("task_id") != self.task_id:
-                raise DeliveryLedgerError("Delivery ledger identity/schema mismatch.")
-            assets = state.setdefault("assets", {})
+            self._validate(state)
+            assets = state["assets"]
             if not isinstance(assets, dict):
                 raise DeliveryLedgerError("Delivery ledger assets are invalid.")
             for key, status in statuses.items():
@@ -222,7 +238,8 @@ class DeliveryLedger:
             raise DeliveryLedgerError("Production lease is no longer valid.")
 
         def update(state):
-            assets = state.setdefault("assets", {})
+            self._validate(state)
+            assets = state["assets"]
             asset = assets.setdefault(key, {"status": "pending", "part_count": part_count, "parts": {}})
             if asset.get("status") in {"not_available", "quarantined"}:
                 raise DeliveryConflict(f"Asset is not eligible for delivery: {key}")
@@ -253,7 +270,8 @@ class DeliveryLedger:
             raise ValueError("Invalid delivery result status.")
 
         def update(state):
-            asset = state.setdefault("assets", {}).get(key)
+            self._validate(state)
+            asset = state["assets"].get(key)
             if not isinstance(asset, dict):
                 raise DeliveryLedgerError(f"Unknown delivery asset: {key}")
             part = asset.setdefault("parts", {}).get(str(part_index))
@@ -274,7 +292,8 @@ class DeliveryLedger:
     def record_existing(self, key: str, part_index: int, part_count: int, message_id: int) -> None:
         """Record a successful edit of an already-existing progress message."""
         def update(state):
-            asset = state.setdefault("assets", {}).setdefault(
+            self._validate(state)
+            asset = state["assets"].setdefault(
                 key, {"status": "pending", "part_count": part_count, "parts": {}},
             )
             asset["part_count"] = max(int(asset.get("part_count") or 0), part_count)
@@ -288,7 +307,8 @@ class DeliveryLedger:
     def recover(self) -> dict[str, Any]:
         """A crash after 'sending' is always ambiguous; never silently retry it."""
         def update(state):
-            for asset in state.setdefault("assets", {}).values():
+            self._validate(state)
+            for asset in state["assets"].values():
                 for part in asset.setdefault("parts", {}).values():
                     if part.get("status") == "sending":
                         part["status"] = "ambiguous"
@@ -301,8 +321,7 @@ class DeliveryLedger:
 
     def summary(self) -> dict[str, Any]:
         state = self._store.read(self._initial())
-        if state.get("schema_version") != 1 or state.get("task_id") != self.task_id or not isinstance(state.get("assets"), dict):
-            raise DeliveryLedgerError("Delivery ledger schema/identity mismatch.")
+        self._validate(state)
         return {"overall": self._overall(state["assets"]), "assets": state["assets"]}
 
 
@@ -321,3 +340,34 @@ def delivery_context_from_env():
     )
     ledger = DeliveryLedger(queue_root, task_id)
     return ledger, lambda: scheduler.lease_is_valid(task_id, worker_id, lease_token)
+
+
+def start_lease_watchdog(context=None, *, interval: float = 1.0):
+    """Kill the child process group if its parent disappears or its lease expires."""
+    if context is None:
+        return None
+    _ledger, validator = context
+    expected_parent = os.environ.get("DELIVERY_PARENT_PID", "").strip()
+    try:
+        expected_parent_pid = int(expected_parent) if expected_parent else None
+    except ValueError:
+        expected_parent_pid = None
+    stop = threading.Event()
+
+    def watch():
+        while not stop.wait(interval):
+            parent_gone = expected_parent_pid is not None and os.getppid() != expected_parent_pid
+            try:
+                lease_valid = bool(validator())
+            except Exception:
+                lease_valid = False
+            if parent_gone or not lease_valid:
+                try:
+                    os.killpg(os.getpgrp(), signal.SIGKILL)
+                except OSError:
+                    pass
+                return
+
+    thread = threading.Thread(target=watch, name="telegram-lease-watchdog", daemon=True)
+    thread.start()
+    return stop, thread
