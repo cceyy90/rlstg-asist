@@ -1018,7 +1018,7 @@ def test_cover_note_regenerates_titles_and_rechecks_qa_without_rebuilding_audio(
     assert result["cover"] == "ready"
     assert cover_ai.call_args.kwargs["qa_geri_bildirimi"] == "Daha çarpıcı başlık; eski bilgileri koru."
     assert cover_select.called
-    expected_cover_note = "İlk video notu\\n\\nKULLANICININ KAPAK YENİDEN DEĞERLENDİRME NOTU:\\nDaha çarpıcı başlık; eski bilgileri koru."
+    expected_cover_note = "İlk video notu\n\nKULLANICININ KAPAK YENİDEN DEĞERLENDİRME NOTU:\nDaha çarpıcı başlık; eski bilgileri koru."
     assert cover_select.call_args.args[6] == expected_cover_note
     assert qa_run.call_args.kwargs["kullanici_notu"] == expected_cover_note
     assert qa_run.called
