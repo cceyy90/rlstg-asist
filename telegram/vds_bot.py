@@ -22,7 +22,7 @@ import requests
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from telegram.telegram_webhook_intake import _safe_filename  # noqa: E402
-from core.production_scheduler import ProductionScheduler, LeaseError  # noqa: E402
+from core.production_scheduler import ProductionScheduler, LeaseError, TaskNotFound  # noqa: E402
 from telegram.delivery_ledger import DeliveryLedger, TaskPayloadStore  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -87,6 +87,31 @@ def _scheduler_components():
                 _PAYLOAD_STORE = TaskPayloadStore(TASK_QUEUE_ROOT)
                 _WORKER_ID = f"vds-{os.getpid()}-{uuid.uuid4().hex[:12]}"
     return _SCHEDULER, _PAYLOAD_STORE, _WORKER_ID
+
+
+def _recover_durable_payloads():
+    """Re-enqueue callback payloads saved just before a process crash."""
+    scheduler, payload_store, _worker_id = _scheduler_components()
+    try:
+        pending = payload_store.list()
+    except Exception as exc:
+        log(f"Kalıcı payload kurtarma okunamadı: {type(exc).__name__}: {exc}")
+        return
+    for task_id, payload in pending:
+        try:
+            scheduler.get(task_id)
+        except TaskNotFound:
+            try:
+                scheduler.enqueue(
+                    task_id=task_id,
+                    session_id=f"tg_{payload['update_id']}",
+                    chat_id=payload["chat_id"], mode="AUTO", stage="PIPELINE",
+                )
+                log(f"Önceki kesintide kuyruğa eklenemeyen iş kurtarıldı: {task_id}")
+            except Exception as exc:
+                log(f"Payload kuyruğa eklenemedi ({task_id}): {type(exc).__name__}: {exc}")
+        except Exception as exc:
+            log(f"Payload görev durumu doğrulanamadı ({task_id}): {type(exc).__name__}: {exc}")
 
 
 def _token():
@@ -718,6 +743,7 @@ def main():
     # Eski Cloudflare webhook'u açıksa getUpdates çalışmaz.
     api("deleteWebhook", {"drop_pending_updates": True})
     _scheduler_components()
+    _recover_durable_payloads()
     threading.Thread(target=isci, name="isci", daemon=True).start()
     log("VDS botu başladı (long polling).")
     offset = None
