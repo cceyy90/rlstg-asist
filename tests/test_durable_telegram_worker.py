@@ -355,7 +355,7 @@ def test_scheduled_nonzero_worker_exit_sends_one_ledger_aware_message(monkeypatc
     )
 
     assert len(sent) == 1
-    assert "Telegram teslimatı başlamadı" in sent[0]
+    assert "Üretim doğrulanamadı" in sent[0]
     assert "tekrar deneyebilirsin" not in sent[0]
     assert scheduler.released[1]["retry"] is False
 
@@ -586,6 +586,7 @@ def test_durable_parent_failure_keeps_specific_reason_in_ledger(monkeypatch, tmp
 
 
 def test_terminal_retention_cleanup_removes_payload_and_ledger_only_for_expired_ids(monkeypatch, tmp_path):
+    monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", tmp_path)
     task_id = "tg_auto_42_38"
     store = TaskPayloadStore(tmp_path)
     store.put(task_id, {"chat_id": 42, "update_id": "38", "type": "text",
