@@ -486,6 +486,7 @@ def job_calistir(job, lease_context=None):
             "DELIVERY_WORKER_ID": lease_context["worker_id"],
             "DELIVERY_LEASE_TOKEN": lease_context["lease_token"],
             "DELIVERY_QUEUE_ROOT": str(TASK_QUEUE_ROOT),
+            "DELIVERY_PARENT_PID": str(os.getpid()),
         })
     env.pop("VIDEO_FILES", None)
     env.pop("TEXT_INPUT", None)
