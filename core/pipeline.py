@@ -2818,43 +2818,47 @@ def _render_video_stage(
     if dikey_filtre:
         log_ekle(f"📐 Dikey kompozisyon ({HEDEF_W}x{HEDEF_H}, blurlu arka plan) orijinal videodan render sırasında uygulanacak.")
     kapak, kapak_klasoru = None, None
-    kapak_durumu = qa_state.get("cover_asset_status") if isinstance(qa_state, dict) else None
-    kapak_durumu = kapak_durumu if isinstance(kapak_durumu, dict) else {}
-    kapak_secimi = _object_state_or_empty(reels_state).get("kapak_secim")
-    kapak_dogrulanmadi = kapak_durumu.get("status") == "UNVERIFIED" or (isinstance(kapak_secimi, dict) and kapak_secimi.get("status") == "UNVERIFIED")
-    if KAPAK_AKTIF and kapak_dogrulanmadi:
-        log_ekle("⚠️ Kapak başlığı doğrulanmadı; kare çıkarımı ve kapak sekansı atlandı, video kapaksız devam ediyor.")
-    if KAPAK_AKTIF and not kapak_dogrulanmadi:
-        _stage(log_ekle, "cover", "running")
-        if prepared_cover is not None:
-            # Controlled sessions pass the exact approved preview; an empty
-            # mapping means preview preparation failed and must not be repeated.
-            if prepared_cover:
-                kapak = dict(prepared_cover)
-                kapak_klasoru = prepared_cover_dir
-                if not kapak_klasoru:
-                    raise ValueError("Onaylı kapak için geçici render klasörü gerekli.")
-        else:
-            kapak_klasoru = tempfile.mkdtemp(prefix='kapak_')
-            try:
-                kapak = _run_timed(
-                    log_ekle, "Kapak sekansı (başlık + kare + görsel)",
-                    lambda: kapak_hazirla(router, temp_input_video, sure_saniye, reels_state, video_state, fact_state, editorial_state, kullanici_notu, log_ekle, kapak_klasoru, kare_filtre=dikey_filtre),
-                )
-            except Exception as exc:
-                log_ekle(f"⚠️ Kapak sekansı hazırlanamadı; kapaksız devam ediliyor: {type(exc).__name__}: {str(exc)[:160]}")
-    if kapak and dikey_filtre and (int(kapak.get("genislik") or 0), int(kapak.get("yukseklik") or 0)) != (HEDEF_W, HEDEF_H):
-        # Kapak karesi kompozisyonsuz çıkmışsa kapaklı render videoyu 9:16'ya
-        # sıkıştırırdı; kapaksız render kompozisyonu bozmaz.
-        log_ekle(f"⚠️ Kapak karesi {kapak.get('genislik')}x{kapak.get('yukseklik')}; dikey kompozisyonla uyuşmuyor, kapaksız render edilecek.")
-        kapak = None
-    _stage(log_ekle, "cover", ("done" if kapak else "warning") if KAPAK_AKTIF and not kapak_dogrulanmadi else "skipped",
-           "Kapaksız devam" if not kapak else "")
-    # Altyazı: nihai WAV'dan ölçülen zamanlarla; hazırlanamazsa (libass yok, zamanlama
-    # güvenilmez, hata) altyazısız devam edilir. Geçici .ass klasörü render hatasında
-    # veya beklenmeyen istisnada da olsa finally ile temizlenir.
     altyazi, altyazi_klasoru = None, None
+    # Kapak ve altyazı geçici klasörleri TEK güvenli cleanup kapsamındadır:
+    # normal tamamlanmada, render hatasında ve beklenmeyen istisnada silinirler.
+    # Kapak dosyaları render bitene kadar gerekli olduğundan temizlik, yedek
+    # (fallback) render'ları da kapsayan bu bloğun finally'sinde yapılır.
     try:
+        kapak_durumu = qa_state.get("cover_asset_status") if isinstance(qa_state, dict) else None
+        kapak_durumu = kapak_durumu if isinstance(kapak_durumu, dict) else {}
+        kapak_secimi = _object_state_or_empty(reels_state).get("kapak_secim")
+        kapak_dogrulanmadi = kapak_durumu.get("status") == "UNVERIFIED" or (isinstance(kapak_secimi, dict) and kapak_secimi.get("status") == "UNVERIFIED")
+        if KAPAK_AKTIF and kapak_dogrulanmadi:
+            log_ekle("⚠️ Kapak başlığı doğrulanmadı; kare çıkarımı ve kapak sekansı atlandı, video kapaksız devam ediyor.")
+        if KAPAK_AKTIF and not kapak_dogrulanmadi:
+            _stage(log_ekle, "cover", "running")
+            if prepared_cover is not None:
+                # Controlled sessions pass the exact approved preview; an empty
+                # mapping means preview preparation failed and must not be repeated.
+                if prepared_cover:
+                    kapak = dict(prepared_cover)
+                    kapak_klasoru = prepared_cover_dir
+                    if not kapak_klasoru:
+                        raise ValueError("Onaylı kapak için geçici render klasörü gerekli.")
+            else:
+                kapak_klasoru = tempfile.mkdtemp(prefix='kapak_')
+                try:
+                    kapak = _run_timed(
+                        log_ekle, "Kapak sekansı (başlık + kare + görsel)",
+                        lambda: kapak_hazirla(router, temp_input_video, sure_saniye, reels_state, video_state, fact_state, editorial_state, kullanici_notu, log_ekle, kapak_klasoru, kare_filtre=dikey_filtre),
+                    )
+                except Exception as exc:
+                    log_ekle(f"⚠️ Kapak sekansı hazırlanamadı; kapaksız devam ediliyor: {type(exc).__name__}: {str(exc)[:160]}")
+        if kapak and dikey_filtre and (int(kapak.get("genislik") or 0), int(kapak.get("yukseklik") or 0)) != (HEDEF_W, HEDEF_H):
+            # Kapak karesi kompozisyonsuz çıkmışsa kapaklı render videoyu 9:16'ya
+            # sıkıştırırdı; kapaksız render kompozisyonu bozmaz.
+            log_ekle(f"⚠️ Kapak karesi {kapak.get('genislik')}x{kapak.get('yukseklik')}; dikey kompozisyonla uyuşmuyor, kapaksız render edilecek.")
+            kapak = None
+        _stage(log_ekle, "cover", ("done" if kapak else "warning") if KAPAK_AKTIF and not kapak_dogrulanmadi else "skipped",
+               "Kapaksız devam" if not kapak else "")
+        # Altyazı: nihai WAV'dan ölçülen zamanlarla; hazırlanamazsa (libass yok, zamanlama
+        # güvenilmez, hata) altyazısız devam edilir. Geçici .ass klasörü render hatasında
+        # veya beklenmeyen istisnada da olsa finally ile temizlenir.
         if ALTYAZI_AKTIF:
             _stage(log_ekle, "subtitles", "running")
             altyazi_klasoru = tempfile.mkdtemp(prefix='altyazi_')
@@ -2909,8 +2913,8 @@ def _render_video_stage(
     finally:
         if altyazi_klasoru:
             shutil.rmtree(altyazi_klasoru, ignore_errors=True)
-    if kapak_klasoru:
-        shutil.rmtree(kapak_klasoru, ignore_errors=True)
+        if kapak_klasoru:
+            shutil.rmtree(kapak_klasoru, ignore_errors=True)
     final = output if render_ok and os.path.exists(output) else ''
     if render_ok and not final:
         _stage(log_ekle, "fallback" if fallback_attempted else "render", "failed", "Çıktı dosyası bulunamadı")
