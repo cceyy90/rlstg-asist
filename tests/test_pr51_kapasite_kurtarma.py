@@ -674,3 +674,48 @@ def test_kapasite_mesaji_ulasilamayan_iptal_yolunu_kullaniciya_vaat_etmez(
     assert "devam düğmesi üretilemedi" in mesaj
     assert "kayıtları korunuyor" in mesaj
     assert store.read(sid)["status"] == "TESLIM_HAZIR"
+
+
+# --- Final denetim düzeltmeleri ---------------------------------------------
+
+def _defter_yaz(task_id, key, status="delivered"):
+    ledger = DeliveryLedger(vds_bot.TASK_QUEUE_ROOT, task_id)
+    ledger.begin(key, 0, 1, lease_valid=lambda: True)
+    ledger.finish(key, 0, status, message_id=1 if status == "delivered" else None)
+
+
+def test_kismi_e_teslimatinda_eksik_parca_icin_worker_calisir(monkeypatch, tmp_path, ortam):
+    """Video gitti, açıklama reddedildi: worker eksik parçayı tamamlamak için çalışmalı."""
+    store, _flow, sid = _kontrollu_oturum(ortam.store, tmp_path, hedef="E")
+    _defter_yaz(f"controlled_{sid}_E", "controlled_final_video")
+    _defter_yaz(f"controlled_{sid}_E", "controlled_caption", "failed_definitive")
+    vds_bot._enqueue_manual_task(CHAT_ID, sid, "E", "render_delivery", update_id=7001)
+    _kapasite(monkeypatch, yeterli=True)
+    ortam.gorev_calistir()
+    assert len(ortam.kayit["worker"]) == 1
+
+
+def test_cover_prepare_yalniz_metin_teslimiyle_atlanmaz(monkeypatch, tmp_path, ortam):
+    """Aşama C metni teslim edilmiş olsa da kapak görseli gitmediyse worker çalışmalı."""
+    _store, _flow, sid = _kontrollu_oturum(ortam.store, tmp_path, hedef="C")
+    task_id = vds_bot._enqueue_manual_task(CHAT_ID, sid, "C", "cover_prepare", update_id=7002)
+    _defter_yaz(task_id, "controlled_stage_C")
+    _kapasite(monkeypatch, yeterli=True)
+    ortam.gorev_calistir()
+    assert len(ortam.kayit["worker"]) == 1
+
+
+def test_bekleyen_gorev_varken_eski_resume_dugmesi_ikinci_gorev_acmaz(monkeypatch, tmp_path, ortam):
+    _store, _flow, sid = _kontrollu_oturum(ortam.store, tmp_path, hedef="B")
+    _buton_bas(ortam, sid, message_id=7003, monkeypatch=monkeypatch)
+    _buton_bas(ortam, sid, message_id=7004, monkeypatch=monkeypatch)
+    assert len(ortam.kuyrukta_bekleyen()) == 1
+
+
+def test_root_disi_bos_inode_sifirsa_engellenir(tmp_path):
+    """f_favail == 0 iken f_ffree'ye düşülmemeli."""
+    stat = SimpleNamespace(f_frsize=4096, f_bsize=4096, f_blocks=10_000_000,
+                           f_bavail=9_000_000, f_bfree=9_000_000,
+                           f_files=100_000, f_ffree=50_000, f_favail=0)
+    durum = disk_guard.kapasite_durumu(tmp_path, olc=lambda _p: stat)
+    assert durum.inode_yetersiz

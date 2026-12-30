@@ -126,7 +126,10 @@ def kapasite_durumu(yol, *, rezerv_byte=None, rezerv_inode=None, olc=None) -> Ka
             bos_blok = istatistik.f_bfree
         bos_byte = int(bos_blok) * blok
         toplam_inode = int(getattr(istatistik, "f_files", 0) or 0)
-        bos_inode = int(getattr(istatistik, "f_favail", 0) or getattr(istatistik, "f_ffree", 0) or 0)
+        favail = getattr(istatistik, "f_favail", None)
+        if favail is None:
+            favail = getattr(istatistik, "f_ffree", 0)
+        bos_inode = int(favail or 0)
     except Exception as exc:  # OSError + beklenmeyen ölçüm hataları: fail-open
         return KapasiteDurumu(yol=str(yol), olculemedi=True,
                              hata=f"{type(exc).__name__}: {exc}"[:160])

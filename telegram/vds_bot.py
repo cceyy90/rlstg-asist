@@ -1113,26 +1113,33 @@ def _manual_job_calistir(job, lease_context=None):
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def _gorev_cikti_teslim_edilmis_mi(ledger, task):
-    """Görevin kendi çıktısı teslimat defterinde zaten teslim edilmiş mi?
+def _gorev_cikti_teslim_edilmis_mi(ledger, task, action=""):
+    """Görevin işi teslimat defterine göre TAMAMEN bitmiş mi?
 
-    Kapasite kontrolünden ÖNCE bakılır: teslim edilmiş bir aşamanın yeniden
-    çalıştırılması ne yeni kaynak tüketmeli ne de yanlışlıkla terminal bir
-    ``capacity_reserve_blocked`` hatası üretmelidir. Yalnız bu görevin ürettiği
-    anahtar (E -> video, B/C -> aşama metni) teslim edilmişse True döner; kısmi
-    teslimat yeniden çalıştırmayı engellemez, çünkü mevcut aşama mantığı eksik
-    parçayı tamamlamak zorunda olabilir. Defter okunamazsa kapasite kontrolü
-    normal biçimde uygulanır.
+    Kapasite kontrolünden ÖNCE bakılır: bitmiş bir aşama yeniden çalıştırılmaz.
+    Kısmi teslimatta False döner; eksik parçayı yalnız worker tamamlayabilir.
+
+    * E: video + açıklama birlikte teslim edilmiş olmalı (``overall``).
+    * C: kapak görseli kaydı varsa veya iş ``cover_prepare`` ise atlanmaz; yalnız
+      metnin gitmiş olması görseli kanıtlamaz (karar worker'ındır).
+    * A/B: aşama metni teslim edilmiş olmalı.
+
+    Defter okunamazsa kapasite kontrolü normal biçimde uygulanır.
     """
     stage = str(task.get("stage") or "").upper()
-    anahtar = "controlled_final_video" if stage == "E" else f"controlled_stage_{stage}"
     try:
         durum = ledger.recover()
     except Exception as exc:
         log(f"Teslimat defteri okunamadı, kapasite kontrolü uygulanacak "
             f"(görev={task.get('task_id')}): {type(exc).__name__}: {exc}")
         return False
-    return ((durum.get("assets") or {}).get(anahtar) or {}).get("status") == "delivered"
+    assets = durum.get("assets") or {}
+    if stage == "E":
+        return ((assets.get("controlled_final_video") or {}).get("status") == "delivered"
+                and durum.get("overall") == "delivered")
+    if stage == "C" and (action == "cover_prepare" or "controlled_cover_preview" in assets):
+        return False
+    return (assets.get(f"controlled_stage_{stage}") or {}).get("status") == "delivered"
 
 
 def _scheduled_task_run(task, scheduler, payload_store, worker_id):
@@ -1158,7 +1165,7 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
         # tekrar işlenen tamamlanmış bir görev yanlışlıkla terminal
         # ``capacity_reserve_blocked`` hatası alırdı. Görev, mevcut kapanış
         # mantığıyla (code=0 -> teslimat durumuna göre) kapatılır.
-        if _gorev_cikti_teslim_edilmis_mi(ledger, task):
+        if _gorev_cikti_teslim_edilmis_mi(ledger, task, str(job.get("action") or "")):
             log(f"Teslim edilmiş MANUEL aşama yeniden çalıştırılmadı: {task_id}")
             code = 0
         else:
@@ -1746,6 +1753,10 @@ def _controlled_callback(callback):
             )
             edit(chat_id, message_id, "🛑 Teslimatın gerçekleşmediği operatör tarafından doğrulandı; oturum kapatıldı. Yeni video gönderebilirsin.")
         elif action == "resume":
+            # Aynı oturum için bekleyen/çalışan iş varken eski bir düğme ikinci
+            # (çift) üretim açmasın.
+            if _scheduler_components()[0].has_active_manual_session_tasks(session_id):
+                raise ValueError("Bu oturumda zaten bekleyen veya çalışan bir işlem var; bitmesini bekle.")
             if manifest.get("status") == "HATA_KURTARILABILIR":
                 resumed = flow.resume(session_id, manifest["revision"])
             else:
