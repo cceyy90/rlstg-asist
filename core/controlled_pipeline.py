@@ -347,16 +347,25 @@ class ControlledPipeline:
         """True only for a pre-gate session whose old approval chain verifies.
 
         Legacy continuation is deliberately narrow: the session predates the
-        preview gate, its cover artifact is in the old shape (no
-        ``visual_preview`` at all), the final cover approval recorded back
-        then still binds to the current cover artifact and input, the text
-        approval and Threads gate (or its pre-gate grandfathering) verify,
-        and the QA/reels binding passes without the preview requirement.
-        Anything else -- a current-version session, a new-shaped cover, a
-        mismatched artifact -- returns False and the strict preview gate
-        applies unchanged. No approval is fabricated here.
+        preview gate and is already past it (``E_KUYRUKTA``/``E_CALISIYOR`` --
+        the normal pre-gate flow produced a real ``visual_preview`` JPG/PNG
+        pair and recorded the final cover approval before render was
+        queued, so a present preview must not by itself disqualify the
+        session). The final cover approval recorded back then must still
+        bind to the current cover artifact and input, the text approval
+        and Threads gate (or its pre-gate grandfathering) must verify, and
+        the full QA/reels binding -- including JPG/PNG hash verification
+        whenever a preview exists -- must pass. Only the two *new* gate
+        artifacts (the preview-delivery record and the ``cover_visual``
+        approval, neither of which existed pre-gate) are not required, and
+        they are never fabricated here. Anything else -- a current-version
+        session, a session still awaiting cover approval, a mismatched or
+        corrupt artifact -- returns False and the strict preview gate
+        applies unchanged.
         """
         if not self._is_legacy_cover_gate(manifest):
+            return False
+        if manifest.get("status") not in {"E_KUYRUKTA", "E_CALISIYOR"}:
             return False
         record = (manifest.get("artifacts") or {}).get("cover")
         if not isinstance(record, dict):
@@ -375,10 +384,8 @@ class ControlledPipeline:
             return False
         try:
             self._require_text_approval(manifest)
-            cover = self._verify_cover_binding(manifest, allow_legacy=True)
+            self._verify_cover_binding(manifest, allow_legacy=True)
         except SessionError:
-            return False
-        if cover.get("visual_preview") is not None:
             return False
         return True
 
@@ -419,7 +426,9 @@ class ControlledPipeline:
         # nor rendered in a controlled session (AUTO is unaffected). The
         # only exception is a verified pre-gate legacy package (see
         # ``_legacy_cover_continuation_ok``), which render continuation --
-        # never a fresh approval -- may pass through.
+        # never a fresh approval -- may pass through. Even then a present
+        # preview is hash-verified below; only its absence (the old
+        # generation-failure shape) is tolerated for legacy sessions.
         preview = cover.get("visual_preview")
         if allow_legacy and preview is None:
             return cover

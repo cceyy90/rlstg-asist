@@ -1070,6 +1070,24 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
             elif photo_unrecorded and not parent_error_reported:
                 keyboard = _cover_recovery_keyboard(_controlled_store(), {}, sid=session_id)
                 send(job["chat_id"], "🖼️ Kapak fotoğrafı Telegram'a ulaştı ancak sistemdeki teslim kaydı tamamlanamadı. Görseli onaylayabilmek için aşağıdaki düğmeyle önizlemeyi yeniden göndererek kaydı güvenli biçimde tamamla; render kapalı kalacak.", reply_markup=keyboard)
+            elif (
+                task.get("stage") == "C" and session_id
+                and photo_status in {"failed_definitive", "ambiguous", "partial"}
+                and not parent_error_reported
+            ):
+                # The mandatory cover photo failed definitively or its
+                # outcome is uncertain: never leave the user locked out
+                # without a state-aware recovery path. The keyboard only
+                # offers earned actions (cov_review resend / cover_ai, or
+                # the current cov_ok when a real delivery record exists).
+                keyboard = _cover_recovery_keyboard(_controlled_store(), {}, sid=session_id)
+                if photo_status == "failed_definitive":
+                    message_text = "❌ Kapak fotoğrafı Telegram tarafından kesin olarak reddedildi; görsel teslim edilmedi ve onay verilemez. Aşağıdaki düğmelerle önizlemeyi yeniden göndermeyi deneyebilir veya kapağı notla yeniden hazırlatabilirsin; render kapalı kalacak."
+                else:
+                    message_text = "⚠️ Kapak fotoğrafının Telegram teslim sonucu belirsiz kaldı; fotoğrafın ulaşıp ulaşmadığı doğrulanamadı ve hiçbir onay kaydedilmedi. Aşağıdaki düğmelerle önizlemeyi yeniden göndererek kaydı güvenli biçimde tamamlayabilir veya kapağı notla yeniden hazırlatabilirsin; render kapalı kalacak."
+                sent = send(job["chat_id"], message_text, reply_markup=keyboard)
+                if sent is None:
+                    log(f"Kapak fotoğrafı kurtarma mesajı gönderilemedi (oturum={session_id}, photo_status={photo_status}); görev failed bırakıldı, payload ve oturum korundu.")
             elif stage_output_status != "delivered":
                 if current.get("overall") == "not_started" and not parent_error_reported:
                     detail = ""

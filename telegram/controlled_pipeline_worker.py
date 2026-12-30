@@ -517,7 +517,11 @@ def _main():
         # photo, so the two ledger assets are checked separately.
         _record_delivered_cover_preview(flow, session_id)
         return
-    if stage in {"A", "B", "C"} and _stage_output_already_delivered(delivery_context, stage_key):
+    # ``cover_prepare`` has exactly one output -- the preview photo tracked
+    # under COVER_PREVIEW_KEY -- so a delivered stage-C *text* must never
+    # short-circuit it into exiting without sending the photo. Every other
+    # action keeps the existing text idempotency return.
+    if action != "cover_prepare" and stage in {"A", "B", "C"} and _stage_output_already_delivered(delivery_context, stage_key):
         return
 
     if stage == "A":
