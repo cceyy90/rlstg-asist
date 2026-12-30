@@ -1078,9 +1078,13 @@ def test_cover_error_approval_button_uses_current_artifact_token():
     digest = "c" * 64
     manifest = {"artifacts": {"cover": {"sha256": digest}}}
     token = vds_bot._approval_token(manifest, "cover")
-    button = vds_bot._button("Kapağı onayla", "cover_ok", "a" * 32, token)
+    button = vds_bot._button("✅ Görseli onayla", "cov_ok", "a" * 32, token)
     assert token == "c" * 16
-    assert button["callback_data"] == "ctl:cover_ok:" + ("a" * 32) + ":" + ("c" * 16)
+    assert button["callback_data"] == "ctl:cov_ok:" + ("a" * 32) + ":" + ("c" * 16)
+    assert len(button["callback_data"].encode("utf-8")) <= 64
+    pick = f"ctl:cov_pick:{'a' * 32}:{token}:4"
+    assert pick == "ctl:cov_pick:" + ("a" * 32) + ":" + ("c" * 16) + ":4"
+    assert len(pick.encode("utf-8")) <= 64
 
 
 

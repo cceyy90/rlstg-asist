@@ -261,10 +261,7 @@ def _send_threads_review(chat_id, result, session_id, store=None,
     _send_long_text(chat_id, _threads_text(result), keyboard, delivery_key=delivery_key)
 
 
-def _send_cover(chat_id, result, session_id, store=None):
-    from telegram.telegram_pipeline_worker import _delivery_context, _delivery_initialize_assets, _tracked_telegram_request
-
-    cover = result.get("cover") or {}
+def _cover_caption(cover):
     selected = cover.get("selected") or {}
     lines = ["🖼️ KAPAK ONAYI", ""]
     for key, label in (("ust", "Üst başlık"), ("alt", "Alt başlık")):
@@ -272,29 +269,60 @@ def _send_cover(chat_id, result, session_id, store=None):
             lines.append(f"{label}: {selected[key]}")
     alternatives = cover.get("alternatives") or []
     if alternatives:
-        lines.extend(["", "Alternatifler:"])
+        lines.extend(["", "Başlık alternatifleri (görseli onayladıktan sonra seçilecek):"])
         for index, item in enumerate(alternatives[:5], 1):
             if isinstance(item, dict):
                 lines.append(f"{index}. {item.get('ust', '')} — {item.get('alt', '')}")
             else:
                 lines.append(f"{index}. {item}")
-    text = "\n".join(lines)
+    lines.extend(["", "Bu kapak görselini onaylarsan başlık seçenekleri ayrıca sunulacak."])
+    return "\n".join(lines)
+
+
+def _send_cover(chat_id, result, session_id, store=None):
+    """Send the exact registered cover JPG as a Telegram photo preview.
+
+    Fail-closed: without a real visual preview whose bytes hash-match the
+    manifest artifacts, nothing is sent and no approval button is offered.
+    Returns the sent preview hashes for the delivery record.
+    """
+    from telegram.telegram_pipeline_worker import _delivery_context, _delivery_initialize_assets, _tracked_telegram_request
+    from core.session_manifest import sha256_file
+
     if store is None:
         from core.session_manifest import SessionManifestStore
         store = SessionManifestStore()
     approval_manifest = store.read(session_id)
+    cover = result.get("cover") or {}
+    preview = cover.get("visual_preview") or {}
+    jpg_hash = str(preview.get("jpg_sha256") or "")
+    png_hash = str(preview.get("png_sha256") or "")
+    if not jpg_hash or not png_hash:
+        raise RuntimeError(
+            "Gerçek kapak görseli (önizleme) üretilemedi; metinle onay verilemez. "
+            "Kapağı notla yeniden hazırlatmayı dene."
+        )
+    artifacts = approval_manifest.get("artifacts") or {}
+    paths = {}
+    for name, digest in (("cover_preview_jpg", jpg_hash), ("cover_preview_png", png_hash)):
+        record = artifacts.get(name) or {}
+        path = store._session_dir(session_id) / str(record.get("path") or "")
+        if record.get("sha256") != digest or not path.is_file() or sha256_file(path) != digest:
+            raise RuntimeError(
+                "Kapak önizleme dosyası manifest artifact'iyle eşleşmiyor; "
+                "güvenlik için gönderilmedi ve onay verilemez."
+            )
+        paths[name] = path
+    text = _cover_caption(cover)
     keyboard = {"inline_keyboard": [[
-        _button("✅ Kapağı onayla", "cover_ok", session_id,
+        _button("✅ Görseli onayla", "cov_ok", session_id,
                 _approval_token(approval_manifest, "cover")),
         _button("🤖 Notla yeniden hazırla", "cover_ai", session_id),
     ]]}
-    preview = cover.get("visual_preview") or {}
-    image_record = result.get("manifest", {}).get("artifacts", {}).get("cover_preview_jpg") or {}
-    image_path = store._session_dir(session_id) / str(image_record.get("path") or "")
+    image_path = paths["cover_preview_jpg"]
     context = _delivery_context()
     if context:
         _delivery_initialize_assets({"controlled_stage_C": "pending"})
-    if preview and image_path.is_file() and context:
         with image_path.open("rb") as handle:
             _tracked_telegram_request(
                 "sendPhoto",
@@ -303,13 +331,66 @@ def _send_cover(chat_id, result, session_id, store=None):
                 files={"photo": (image_path.name, handle, "image/jpeg")},
                 delivery_key="controlled_stage_C",
             )
-    elif preview and image_path.is_file():
+    else:
         with image_path.open("rb") as handle:
             _api("sendPhoto", data={"chat_id": chat_id, "caption": text[:900],
                                     "reply_markup": json.dumps(keyboard, ensure_ascii=False)},
                  files={"photo": (image_path.name, handle, "image/jpeg")})
-    else:
-        _tracked_send(chat_id, text, keyboard, "controlled_stage_C")
+    return {"jpg_sha256": jpg_hash, "png_sha256": png_hash}
+
+
+def _send_cover_and_record(flow, chat_id, result, session_id, store=None):
+    """Send the preview photo, then persist the delivery record.
+
+    If sending fails, nothing is recorded and no approval is possible. If
+    sending succeeds but the manifest write fails, the exception surfaces
+    and recovery (same-task ledger retry or explicit resend) records the
+    same hashes without relying on a duplicate photo.
+    """
+    sent = _send_cover(chat_id, result, session_id, store=store)
+    flow.record_cover_preview_delivery(
+        session_id, sent["jpg_sha256"], sent["png_sha256"],
+    )
+    return sent
+
+
+def _record_delivered_cover_preview(flow, session_id):
+    """Recovery: ledger says stage C delivered; complete the manifest record."""
+    try:
+        flow.record_cover_preview_delivery(session_id)
+    except Exception as exc:
+        print(f"Kapak önizleme teslim kaydı kurtarılamadı: {type(exc).__name__}: {exc}", flush=True)
+
+
+def _cover_titles_text(package):
+    selected_index = package.get("selected_index")
+    lines = ["🏷️ BAŞLIK SEÇİMİ", ""]
+    for index, item in enumerate(package.get("alternatives") or []):
+        marker = " (mevcut kapaktaki başlık)" if index == selected_index else ""
+        lines.append(f"{index + 1}. {item.get('ust', '')} — {item.get('alt', '')}{marker}")
+    lines.extend(["", "Onaylamak veya değiştirmek istediğin başlığı seç."])
+    return "\n".join(lines).strip()
+
+
+def _send_cover_titles(chat_id, package, session_id, store=None,
+                       delivery_key="controlled_stage_C"):
+    """Send hash-bound title choices for the visually approved cover."""
+    if store is None:
+        from core.session_manifest import SessionManifestStore
+        store = SessionManifestStore()
+    manifest = package.get("manifest") or store.read(session_id)
+    token = _approval_token(manifest, "cover")
+    rows = []
+    for index in range(min(len(package.get("alternatives") or []), 5)):
+        pick = f"ctl:cov_pick:{session_id}:{token}:{index}"
+        if len(pick.encode("utf-8")) > 64:
+            continue
+        rows.append([{"text": f"{index + 1}. başlığı seç", "callback_data": pick}])
+    rows.append([_button("🤖 Notla yeniden hazırla", "cover_ai", session_id)])
+    _tracked_send(
+        chat_id, _cover_titles_text(package),
+        {"inline_keyboard": rows}, delivery_key,
+    )
 
 
 def _main():
@@ -365,6 +446,11 @@ def _main():
         raise RuntimeError("Kontrollü oturum bu Telegram sohbetine ait değil.")
     stage_key = f"controlled_stage_{stage}"
     if stage in {"A", "B", "C"} and _stage_output_already_delivered(delivery_context, stage_key):
+        if stage == "C":
+            # The tracked photo already reached Telegram in this task; if a
+            # previous attempt crashed before the manifest delivery record
+            # was written, complete that record now without resending.
+            _record_delivered_cover_preview(flow, session_id)
         return
 
     if stage == "A":
@@ -450,9 +536,64 @@ def _main():
             else:
                 _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
             return
+        if action == "cover_review":
+            # Delivery-only resend of the durable cover package: no cover,
+            # TTS, Threads or QA work is repeated here.
+            try:
+                package = flow.cover_review_package(session_id)
+            except Exception:
+                _tracked_send(chat_id, "❌ Onaylanabilir güncel kapak görseli bulunamadı. Kapağı notla yeniden hazırlatabilirsin; render kapalı.",
+                              {"inline_keyboard": [[_button("🤖 Kapak için yeni not gönder", "cover_ai", session_id)]]}, stage_key)
+                return
+            _send_cover_and_record(
+                flow, chat_id,
+                {"cover": package["cover"], "manifest": package["manifest"]},
+                session_id, store=store,
+            )
+            return
+        if action == "cover_titles":
+            package = None
+            try:
+                package = flow.cover_review_package(session_id)
+            except Exception:
+                package = None
+            if not package or not package.get("preview_delivered") or not package.get("visual_approved"):
+                _tracked_send(chat_id, "❌ Başlık seçenekleri için önce güncel kapak görselinin gönderilmiş ve onaylanmış olması gerekir.",
+                              {"inline_keyboard": [[
+                                  _button("🖼️ Kapak önizlemesini yeniden gönder", "cov_review", session_id),
+                                  _button("🤖 Notla yeniden hazırla", "cover_ai", session_id),
+                              ]]}, stage_key)
+                return
+            _send_cover_titles(chat_id, package, session_id, store=store, delivery_key=stage_key)
+            return
+        if action == "cover_pick":
+            result = flow.select_cover_title(
+                session_id, router, int(os.environ.get("CONTROLLED_NOTE", "")),
+                os.environ.get("CONTROLLED_COVER_HASH", ""), log,
+            )
+            if result.get("title_approved"):
+                _tracked_send(chat_id, "✅ Kapak görseli ve başlık onaylandı. Render ve teslimat kuyruğa alındı.", None, stage_key)
+                return
+            if not result.get("qa_pass", True):
+                rows = []
+                try:
+                    package = flow.cover_review_package(session_id)
+                    if package.get("preview_delivered"):
+                        rows.append([_button(
+                            "✅ Önceki kapak görselini onayla", "cov_ok", session_id,
+                            _approval_token(store.read(session_id), "cover"),
+                        )])
+                except Exception:
+                    pass
+                rows.append([_button("🤖 Kapak için yeni not gönder", "cover_ai", session_id)])
+                _tracked_send(chat_id, "❌ Seçtiğin başlık QA kontrolünden geçmedi; önceki kapak korundu. Önceki görseli yeniden onaylayabilir veya yeni not gönderebilirsin; render kapalı.",
+                              {"inline_keyboard": rows}, stage_key)
+                return
+            _send_cover_and_record(flow, chat_id, result, session_id, store=store)
+            return
         if action == "cover_prepare":
             result = flow.prepare_cover_after_threads_approval(session_id, router, log)
-            _send_cover(chat_id, result, session_id, store=store)
+            _send_cover_and_record(flow, chat_id, result, session_id, store=store)
             return
         if action == "cover_ai":
             result = flow.reevaluate_cover(session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log)
@@ -460,7 +601,7 @@ def _main():
             current = store.read(session_id)
             if flow._has_valid_threads_approval(current):
                 result = flow.prepare_cover_after_threads_approval(session_id, router, log)
-                _send_cover(chat_id, result, session_id, store=store)
+                _send_cover_and_record(flow, chat_id, result, session_id, store=store)
             else:
                 result = flow.threads_review_package(session_id)
                 if not result.get("qa_pass", True):
@@ -479,8 +620,19 @@ def _main():
             result = flow.run_audio_qa_cover(session_id, router, reserve_bytes=0, log=log)
         if not result.get("qa_pass", True):
             if action == "cover_ai":
-                _tracked_send(chat_id, "❌ Yeni kapak QA kontrolünden geçmedi. Başka bir notla yeniden değerlendirebilirsin; render kapalı.",
-                              {"inline_keyboard": [[_button("🤖 Kapak için yeni not gönder", "cover_ai", session_id)]]}, stage_key)
+                rows = []
+                try:
+                    package = flow.cover_review_package(session_id)
+                    if package.get("preview_delivered"):
+                        rows.append([_button(
+                            "✅ Önceki kapak görselini onayla", "cov_ok", session_id,
+                            _approval_token(store.read(session_id), "cover"),
+                        )])
+                except Exception:
+                    pass
+                rows.append([_button("🤖 Kapak için yeni not gönder", "cover_ai", session_id)])
+                _tracked_send(chat_id, "❌ Yeni kapak QA kontrolünden geçmedi; önceki kapak korundu. Önceki görseli yeniden onaylayabilir veya başka bir notla yeniden değerlendirebilirsin; render kapalı.",
+                              {"inline_keyboard": rows}, stage_key)
             else:
                 _tracked_send(chat_id, "❌ QA geçişi onay vermedi. Render durduruldu. Senaryoyu notla yeniden hazırlatabilir veya elle düzeltebilirsin.",
                               {"inline_keyboard": [[
@@ -491,7 +643,7 @@ def _main():
         if result.get("threads_review"):
             _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
             return
-        _send_cover(chat_id, result, session_id, store=store)
+        _send_cover_and_record(flow, chat_id, result, session_id, store=store)
         return
 
     if stage == "E":

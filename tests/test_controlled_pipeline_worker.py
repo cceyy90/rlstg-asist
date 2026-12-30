@@ -30,11 +30,17 @@ def test_worker_main_persists_redacted_child_error_for_parent(monkeypatch):
 
 
 def test_send_cover_uses_the_active_session_store_root(tmp_path, monkeypatch):
+    import hashlib
+
     session_id = "b" * 32
     session_dir = tmp_path / session_id
     session_dir.mkdir()
     image = session_dir / "cover.jpg"
     image.write_bytes(b"jpeg")
+    layer = session_dir / "katman.png"
+    layer.write_bytes(b"png-layer")
+    jpg_hash = hashlib.sha256(b"jpeg").hexdigest()
+    png_hash = hashlib.sha256(b"png-layer").hexdigest()
 
     class Store:
         def _session_dir(self, _session_id):
@@ -43,7 +49,11 @@ def test_send_cover_uses_the_active_session_store_root(tmp_path, monkeypatch):
 
         def read(self, _session_id):
             assert _session_id == session_id
-            return {"artifacts": {"cover": {"sha256": "c" * 64}}}
+            return {"artifacts": {
+                "cover": {"sha256": "c" * 64},
+                "cover_preview_jpg": {"path": "cover.jpg", "sha256": jpg_hash},
+                "cover_preview_png": {"path": "katman.png", "sha256": png_hash},
+            }}
 
     sent = []
     monkeypatch.setitem(sys.modules, "telegram.telegram_pipeline_worker", SimpleNamespace(
@@ -53,14 +63,17 @@ def test_send_cover_uses_the_active_session_store_root(tmp_path, monkeypatch):
         _tracked_send=lambda *_a, **_k: None,
     ))
     monkeypatch.setattr(worker, "_api", lambda method, **kwargs: sent.append((method, kwargs)))
-    worker._send_cover(
+    sent_preview = worker._send_cover(
         42,
-        {"cover": {"selected": {"ust": "Başlık"}, "visual_preview": {"ok": True}},
+        {"cover": {"selected": {"ust": "Başlık"},
+                   "visual_preview": {"jpg_sha256": jpg_hash, "png_sha256": png_hash}},
          "manifest": {"artifacts": {"cover_preview_jpg": {"path": "cover.jpg"}}}},
         session_id,
         store=Store(),
     )
     assert sent and sent[0][0] == "sendPhoto"
+    assert sent_preview == {"jpg_sha256": jpg_hash, "png_sha256": png_hash}
+    assert f"ctl:cov_ok:{session_id}:{'c' * 16}" in sent[0][1]["data"]["reply_markup"]
 
 
 
@@ -87,15 +100,17 @@ def test_send_cover_initializes_default_store_before_reading_manifest(monkeypatc
     ))
     monkeypatch.setattr(worker, "_api", lambda method, **kwargs: calls.append((method, kwargs)))
 
-    worker._send_cover(
-        42,
-        {"cover": {"selected": {"ust": "Başlık"}}, "manifest": {"artifacts": {}}},
-        session_id,
-        store=None,
-    )
+    # PR #49: without a real visual preview there is no text-only approval
+    # path; nothing is sent (and therefore no approval button exists).
+    with pytest.raises(RuntimeError, match="önizleme"):
+        worker._send_cover(
+            42,
+            {"cover": {"selected": {"ust": "Başlık"}}, "manifest": {"artifacts": {}}},
+            session_id,
+            store=None,
+        )
 
-    assert [method for method, _ in calls] == ["sendMessage"]
-    assert f"ctl:cover_ok:{session_id}:{'f' * 16}" in calls[0][1]["data"]["reply_markup"]
+    assert calls == []
 
 def test_stage_e_delivery_retry_reuses_existing_final_video_without_rendering(tmp_path):
     final_video = tmp_path / "final.mp4"

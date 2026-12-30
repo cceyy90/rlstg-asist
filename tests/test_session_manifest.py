@@ -787,7 +787,14 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
     with pytest.raises(InvalidTransition):
         flow.run_render(sid, router, reserve_bytes=0)
 
-    session = flow.approve_cover(sid, cover_result["manifest"]["revision"])
+    # PR #49: final cover approval requires the delivered-preview record
+    # and the hash-bound visual approval for this exact cover artifact.
+    flow.record_cover_preview_delivery(sid)
+    current = store.read(sid)
+    flow.approve_cover_visual(
+        sid, current["revision"], current["artifacts"]["cover"]["sha256"],
+    )
+    session = flow.approve_cover(sid, store.read(sid)["revision"])
     assert session["status"] == "E_KUYRUKTA"
 
     rendered = tmp_path / "rendered.mp4"

@@ -358,7 +358,7 @@ class SessionManifestStore:
     def touch_user_activity(self, session_id: str, expected_revision: int) -> dict[str, Any]:
         def mutate(manifest):
             manifest["last_user_activity_at"] = time.time()
-            for approval_key in ("text", "story", "cover", "threads"):
+            for approval_key in ("text", "story", "cover", "cover_visual", "threads"):
                 approval = manifest.get("approvals", {}).get(approval_key)
                 if approval and approval.get("input_hash") == manifest.get("input_hash"):
                     # A harmless activity touch must not invalidate unchanged approvals.
@@ -428,7 +428,12 @@ class SessionManifestStore:
             feedback[stage] = value
             metadata["stage_feedback"] = feedback
             manifest["metadata"] = metadata
-            manifest.setdefault("approvals", {}).pop(approval_key, None)
+            approvals = manifest.setdefault("approvals", {})
+            approvals.pop(approval_key, None)
+            if approval_key == "cover":
+                # A cover regeneration must also drop the visual-preview
+                # approval recorded against the previous cover artifact.
+                approvals.pop("cover_visual", None)
             manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
 
@@ -683,16 +688,56 @@ class SessionManifestStore:
             return None
         return None
 
+    def record_cover_preview_delivery(self, session_id: str, expected_revision: int,
+                                      jpg_sha256: str, png_sha256: str) -> dict[str, Any]:
+        """Record that the exact registered cover preview images were sent.
+
+        The hashes must match the current ``cover_preview_jpg`` /
+        ``cover_preview_png`` artifacts (and therefore the hashes stored in
+        the cover artifact's ``visual_preview``); a delivery record for a
+        superseded preview can never validate a newer one.
+        """
+        def mutate(manifest):
+            if manifest.get("metadata", {}).get("controlled_pipeline") is not True:
+                raise InvalidTransition("Kapak önizleme kaydı yalnız kontrollü oturumlarda kullanılır.")
+            if manifest.get("status") != "KAPAK_BEKLIYOR":
+                raise InvalidTransition("Kapak önizlemesi yalnız KAPAK_BEKLIYOR durumunda kaydedilir.")
+            for name, digest in (("cover_preview_jpg", jpg_sha256),
+                                 ("cover_preview_png", png_sha256)):
+                record = (manifest.get("artifacts") or {}).get(name)
+                if (
+                    not isinstance(record, dict)
+                    or record.get("sha256") != digest
+                    or self._verified_named_artifact(manifest, name, digest) != name
+                ):
+                    raise InvalidTransition(f"Gönderilen kapak önizlemesi güncel artifact ile eşleşmiyor: {name}")
+            metadata = dict(manifest.get("metadata") or {})
+            metadata["cover_preview_delivery"] = {
+                "jpg_sha256": str(jpg_sha256),
+                "png_sha256": str(png_sha256),
+                "recorded_at": time.time(),
+            }
+            manifest["metadata"] = metadata
+            manifest["last_user_activity_at"] = time.time()
+        return self._write_update(session_id, expected_revision, mutate)
+
     def approve_artifact(self, session_id: str, expected_revision: int,
                          approval_key: str, artifact_name: str) -> dict[str, Any]:
-        """Approve a registered story or cover artifact for a controlled session."""
+        """Approve a registered story or cover artifact for a controlled session.
+
+        ``cover_visual`` is the intermediate approval of the exact cover
+        preview the user saw; the final ``cover`` approval (which alone
+        allows the KAPAK_BEKLIYOR -> E_KUYRUKTA transition) is only recorded
+        after the title step by the orchestration layer.
+        """
         allowed = {
             "story": ("HIKAYE_BEKLIYOR", "story"),
             "cover": ("KAPAK_BEKLIYOR", "cover"),
+            "cover_visual": ("KAPAK_BEKLIYOR", "cover"),
             "threads": ("THREADS_BEKLIYOR", "threads_state"),
         }
         if approval_key not in allowed or allowed[approval_key][1] != artifact_name:
-            raise InvalidTransition("Yalnız kayıtlı story/cover/threads onayları desteklenir.")
+            raise InvalidTransition("Yalnız kayıtlı story/cover/cover_visual/threads onayları desteklenir.")
         required_status, _ = allowed[approval_key]
 
         def mutate(manifest):
@@ -732,6 +777,9 @@ class SessionManifestStore:
 
     def approve_cover(self, session_id: str, expected_revision: int) -> dict[str, Any]:
         return self.approve_artifact(session_id, expected_revision, "cover", "cover")
+
+    def approve_cover_visual(self, session_id: str, expected_revision: int) -> dict[str, Any]:
+        return self.approve_artifact(session_id, expected_revision, "cover_visual", "cover")
 
     def approve_threads(self, session_id: str, expected_revision: int) -> dict[str, Any]:
         return self.approve_artifact(session_id, expected_revision, "threads", "threads_state")

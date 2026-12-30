@@ -255,6 +255,49 @@ class ControlledPipeline:
             return False
         return True
 
+    def _refresh_threads_approval_qa_binding(
+        self, session_id: str, threads_hash: str | None,
+    ) -> None:
+        """Re-bind an existing Threads approval after a cover-only QA re-run.
+
+        A cover/title change re-runs QA and therefore replaces the
+        ``qa_state`` artifact, while the approved Threads artifact itself
+        stays byte-identical. The new QA passed over that exact Threads
+        artifact, so the approval's ``qa_state_hash`` is moved to the new
+        QA record. Nothing else about the Threads approval changes; if the
+        Threads artifact or its approval hash differs, nothing is touched
+        and the gate stays closed.
+        """
+        if not threads_hash:
+            return
+        manifest = self.store.read(session_id)
+        approval = (manifest.get("approvals") or {}).get("threads")
+        threads_record = (manifest.get("artifacts") or {}).get("threads_state")
+        qa_record = (manifest.get("artifacts") or {}).get("qa_state")
+        if (
+            not isinstance(approval, dict)
+            or approval.get("artifact_hash") != threads_hash
+            or not isinstance(threads_record, dict)
+            or threads_record.get("sha256") != threads_hash
+            or not isinstance(qa_record, dict)
+            or approval.get("qa_state_hash") == qa_record.get("sha256")
+        ):
+            return
+        new_qa_hash = qa_record.get("sha256")
+
+        def mutate(current):
+            current_approval = (current.get("approvals") or {}).get("threads")
+            current_threads = (current.get("artifacts") or {}).get("threads_state")
+            if (
+                isinstance(current_approval, dict)
+                and current_approval.get("artifact_hash") == threads_hash
+                and isinstance(current_threads, dict)
+                and current_threads.get("sha256") == threads_hash
+            ):
+                current_approval["qa_state_hash"] = new_qa_hash
+
+        self.store._write_update(session_id, manifest["revision"], mutate)
+
     def _threads_gate_satisfied(self, manifest: dict[str, Any]) -> bool:
         """Threads gate for cover/render, with a bounded legacy migration path.
 
@@ -296,23 +339,76 @@ class ControlledPipeline:
         ):
             raise SessionError("Onaylanan kapak, render edilecek reels_state ile eşleşmiyor.")
         reels_state = self._load_json(manifest["session_id"], "reels_state")
+        if not cover.get("selected"):
+            raise SessionError("Onaylanacak doğrulanmış kapak başlığı yok; kapaksız onay/render kapalı.")
         if cover.get("selected") != pipeline_core._kapak_qa_adayi(reels_state):
             raise SessionError("Render kapak seçimi, onaylanan kapak artifact'iyle aynı değil.")
+        # MANUEL flow is preview-first: the exact generated JPG/PNG pair the
+        # user approved later must still exist and hash-match. A cover
+        # artifact without a real visual preview can neither be approved
+        # nor rendered in a controlled session (AUTO is unaffected).
         preview = cover.get("visual_preview")
-        if preview is not None:
-            for name, key in (
-                ("cover_preview_jpg", "jpg_sha256"),
-                ("cover_preview_png", "png_sha256"),
+        if not isinstance(preview, dict):
+            raise SessionError("Gerçek kapak görseli (önizleme) olmadan kapak onaylanamaz veya render edilemez.")
+        for name, key in (
+            ("cover_preview_jpg", "jpg_sha256"),
+            ("cover_preview_png", "png_sha256"),
+        ):
+            record = (manifest.get("artifacts") or {}).get(name)
+            expected_hash = preview.get(key)
+            if (
+                not isinstance(record, dict)
+                or record.get("sha256") != expected_hash
+                or self.store._verified_named_artifact(manifest, name, expected_hash) != name
             ):
-                record = (manifest.get("artifacts") or {}).get(name)
-                expected_hash = preview.get(key)
-                if (
-                    not isinstance(record, dict)
-                    or record.get("sha256") != expected_hash
-                    or self.store._verified_named_artifact(manifest, name, expected_hash) != name
-                ):
-                    raise SessionError(f"Onaylanan kapak görseli doğrulanamadı: {name}")
+                raise SessionError(f"Onaylanan kapak görseli doğrulanamadı: {name}")
         return cover
+
+    @staticmethod
+    def _cover_preview_hashes(cover: Any) -> tuple[str | None, str | None]:
+        preview = cover.get("visual_preview") if isinstance(cover, dict) else None
+        if not isinstance(preview, dict):
+            return None, None
+        return preview.get("jpg_sha256"), preview.get("png_sha256")
+
+    def _cover_preview_delivered(self, manifest: dict[str, Any], cover: dict[str, Any]) -> bool:
+        """True only when the delivered-preview record matches this preview."""
+        jpg_hash, png_hash = self._cover_preview_hashes(cover)
+        if not jpg_hash or not png_hash:
+            return False
+        delivery = (manifest.get("metadata") or {}).get("cover_preview_delivery") or {}
+        return (
+            delivery.get("jpg_sha256") == jpg_hash
+            and delivery.get("png_sha256") == png_hash
+        )
+
+    def _has_valid_cover_visual_approval(
+        self, manifest: dict[str, Any], cover_hash: str | None = None,
+    ) -> bool:
+        record = (manifest.get("artifacts") or {}).get("cover")
+        current_hash = record.get("sha256") if isinstance(record, dict) else None
+        approval = (manifest.get("approvals") or {}).get("cover_visual")
+        return bool(
+            current_hash
+            and (cover_hash is None or cover_hash == current_hash)
+            and isinstance(approval, dict)
+            and approval.get("approved") is True
+            and approval.get("input_hash") == manifest.get("input_hash")
+            and approval.get("artifact_name") == "cover"
+            and approval.get("artifact_hash") == current_hash
+            and self.store._verified_named_artifact(
+                manifest, "cover", current_hash
+            ) == "cover"
+        )
+
+    def _require_cover_preview_approved(
+        self, manifest: dict[str, Any], cover: dict[str, Any],
+    ) -> None:
+        """Require the delivered-preview record and visual approval for *this* cover."""
+        if not self._cover_preview_delivered(manifest, cover):
+            raise SessionError("Kapak görseli kullanıcıya gönderilmeden onay verilemez.")
+        if not self._has_valid_cover_visual_approval(manifest):
+            raise SessionError("Güncel kapak görseli onayı doğrulanamadı.")
 
     def _require_text_approval(self, manifest: dict[str, Any]) -> None:
         approval = (manifest.get("approvals") or {}).get("text")
@@ -477,7 +573,7 @@ class ControlledPipeline:
         manifest = self.store.update_stage_feedback(session_id, manifest["revision"], "story", note)
         manifest = self.store.invalidate_artifacts(
             session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
-            approvals=["text", "cover", "threads"],
+            approvals=["text", "cover", "cover_visual", "threads"],
         )
         video_state = self._load_json(session_id, "video_state")
         fact_state = self._load_json(session_id, "fact_state")
@@ -546,7 +642,7 @@ class ControlledPipeline:
         )
         manifest = self.store.invalidate_artifacts(
             session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
-            approvals=["text", "cover", "threads"],
+            approvals=["text", "cover", "cover_visual", "threads"],
         )
         previous_editorial_path = self._artifact_path(manifest, "editorial_state")
         manifest = self._register_json(session_id, "editorial_state", editorial)
@@ -658,7 +754,7 @@ class ControlledPipeline:
                 # replacement checkpoint exists; failed model calls remain recoverable.
                 manifest = self.store.invalidate_artifacts(
                     session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
-                    approvals=["text", "cover", "threads"],
+                    approvals=["text", "cover", "cover_visual", "threads"],
                 )
             manifest = self._register_json(session_id, "script_checkpoint", checkpoint)
             manifest = self._register_json(session_id, "reels_state", reels_state)
@@ -748,7 +844,7 @@ class ControlledPipeline:
                       "yorum_tetikleyici_soru": prepared_script.get("yorum_tetikleyici_soru") or ""}
         manifest = self.store.invalidate_artifacts(
             session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
-            approvals=["text", "cover", "threads"],
+            approvals=["text", "cover", "cover_visual", "threads"],
         )
         manifest = self.store.clear_stage_feedback(session_id, manifest["revision"], "script")
         if manifest["status"] == "QA_KALDI":
@@ -803,7 +899,8 @@ class ControlledPipeline:
                 )
             except Exception as exc:
                 log(
-                    f"⚠️ Kapak önizlemesi hazırlanamadı; onay kapaksız devam edecek: "
+                    f"⚠️ Kapak önizlemesi hazırlanamadı; MANUEL kapak onayı ve "
+                    f"render kapalı kalacak (kapaksız devam yok): "
                     f"{type(exc).__name__}: {str(exc)[:160]}"
                 )
                 cover_asset = None
@@ -1175,7 +1272,15 @@ class ControlledPipeline:
         }
         manifest = self._register_json(session_id, "production_context", context)
         manifest = self._register_json(session_id, "qa_state", qa_state)
-        return self._prepare_cover_approval(session_id, router, manifest, log, refresh=True)
+        # Cover-only QA re-run: keep the PR #48 Threads approval (whose
+        # artifact is unchanged) bound to this new PASS QA record.
+        self._refresh_threads_approval_qa_binding(
+            session_id,
+            (manifest.get("artifacts") or {}).get("threads_state", {}).get("sha256"),
+        )
+        return self._prepare_cover_approval(
+            session_id, router, self.store.read(session_id), log, refresh=True,
+        )
 
     @staticmethod
     def _threads_alternatives(threads_state: Any) -> list[str]:
@@ -1457,12 +1562,272 @@ class ControlledPipeline:
             }
         return self._prepare_cover_approval(session_id, router, manifest, log)
 
-    def approve_cover(self, session_id: str, expected_revision: int) -> dict[str, Any]:
+    @staticmethod
+    def _cover_title_key(title: Any) -> tuple[str, str, str]:
+        if not isinstance(title, dict):
+            return "", "", ""
+        return tuple(
+            str(title.get(key) or "").strip() for key in ("ust", "alt", "vurgu")
+        )
+
+    @staticmethod
+    def _cover_alternatives(cover: dict[str, Any]) -> list[dict[str, Any]]:
+        """Selectable title dicts; package, buttons and picks share this order."""
+        return [
+            dict(item) for item in (cover.get("alternatives") or [])
+            if isinstance(item, dict) and str(item.get("ust") or "").strip()
+        ]
+
+    def _cover_selected_index(self, cover: dict[str, Any]) -> int | None:
+        selected_key = self._cover_title_key(cover.get("selected"))
+        if not any(selected_key):
+            return None
+        for index, item in enumerate(self._cover_alternatives(cover)):
+            if self._cover_title_key(item) == selected_key:
+                return index
+        return None
+
+    def cover_review_package(self, session_id: str) -> dict[str, Any]:
+        """Return the exact durable cover awaiting review (no generation).
+
+        ``alternatives`` are the title texts carried by the cover artifact;
+        the only real visual the current producers create is the single
+        ``visual_preview`` JPG/PNG pair, so no other image is ever offered.
+        """
         manifest = self.store.read(session_id)
         self._require_controlled(manifest)
-        self._verify_cover_binding(manifest)
+        if manifest.get("status") != "KAPAK_BEKLIYOR":
+            raise InvalidTransition("Kapak inceleme paketi yalnız kapak onay aşamasında açılır.")
+        cover = self._verify_cover_binding(manifest)
+        jpg_hash, png_hash = self._cover_preview_hashes(cover)
+        return {
+            "manifest": manifest, "cover": cover,
+            "alternatives": self._cover_alternatives(cover),
+            "selected_index": self._cover_selected_index(cover),
+            "preview_jpg_sha256": jpg_hash, "preview_png_sha256": png_hash,
+            "preview_delivered": self._cover_preview_delivered(manifest, cover),
+            "visual_approved": self._has_valid_cover_visual_approval(manifest),
+        }
+
+    def record_cover_preview_delivery(
+        self, session_id: str, jpg_sha256: str | None = None,
+        png_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist that the exact current preview pair was sent to the user.
+
+        Idempotent for the same hashes: a Telegram retry or a recovery
+        resend of the same preview does not rewrite the manifest again.
+        Called only after the tracked Telegram send succeeds; if this
+        write itself fails, the delivery ledger still knows the photo was
+        delivered and a retry records the same hashes without resending.
+        """
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "KAPAK_BEKLIYOR":
+            raise InvalidTransition("Kapak önizleme kaydı yalnız kapak onay aşamasında yapılır.")
+        cover = self._load_json(session_id, "cover")
+        expected_jpg, expected_png = self._cover_preview_hashes(cover)
+        jpg_sha256 = jpg_sha256 or expected_jpg
+        png_sha256 = png_sha256 or expected_png
+        if not expected_jpg or (jpg_sha256, png_sha256) != (expected_jpg, expected_png):
+            raise SessionError("Gönderilen kapak görseli, mevcut kapak artifact'iyle eşleşmiyor.")
+        if self._cover_preview_delivered(manifest, cover):
+            return manifest
+        return self.store.record_cover_preview_delivery(
+            session_id, manifest["revision"], jpg_sha256, png_sha256,
+        )
+
+    def approve_cover_visual(
+        self, session_id: str, expected_revision: int, cover_hash: str,
+    ) -> dict[str, Any]:
+        """Approve the exact preview the user saw; stay in KAPAK_BEKLIYOR.
+
+        The supplied hash must be the current ``cover`` artifact and the
+        delivered-preview record must match its JPG/PNG hashes, so a stale
+        button (or a preview that never reached Telegram) cannot approve.
+        """
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "KAPAK_BEKLIYOR":
+            raise InvalidTransition("Kapak görseli yalnız kapak onay durumunda onaylanabilir.")
+        record = (manifest.get("artifacts") or {}).get("cover")
+        current_hash = record.get("sha256") if isinstance(record, dict) else None
+        if not current_hash or str(cover_hash or "") != current_hash:
+            raise SessionError("Bu kapak onayı eski veya değişmiş içeriğe ait; güncel görseli onayla.")
+        cover = self._verify_cover_binding(manifest)
+        if not self._cover_preview_delivered(manifest, cover):
+            raise SessionError("Kapak görseli Telegram ile gönderilmeden onaylanamaz.")
+        return self.store.approve_cover_visual(session_id, expected_revision)
+
+    def approve_cover(
+        self, session_id: str, expected_revision: int,
+        cover_hash: str | None = None,
+    ) -> dict[str, Any]:
+        """Final cover+title approval; only then may render be queued.
+
+        Requires the delivered-preview record and the visual approval bound
+        to the current cover artifact, in addition to the existing
+        QA/reels/preview hash binding verified by the store transition.
+        """
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if cover_hash is not None:
+            record = (manifest.get("artifacts") or {}).get("cover")
+            current_hash = record.get("sha256") if isinstance(record, dict) else None
+            if not current_hash or str(cover_hash or "") != current_hash:
+                raise SessionError("Bu kapak onayı eski veya değişmiş içeriğe ait; güncel görseli onayla.")
+        cover = self._verify_cover_binding(manifest)
+        self._require_cover_preview_approved(manifest, cover)
         manifest = self.store.approve_cover(session_id, expected_revision)
         return self.store.transition(session_id, manifest["revision"], "E_KUYRUKTA")
+
+    def select_cover_title(
+        self, session_id: str, router, index: int, cover_hash: str, log=None,
+    ) -> dict[str, Any]:
+        """Approve the already-selected title or switch to another carried one.
+
+        Selecting the current title finalises the hash-bound cover approval
+        and queues render. Selecting a different title invalidates the
+        previous visual/final approvals, re-runs the existing QA against
+        the picked title (keeping the previous package untouched on QA
+        failure) and prepares a fresh preview of the picked title; the
+        user must see and approve that new preview before render. TTS,
+        Threads and render are never re-run here.
+        """
+        log = self._log(log)
+        if type(index) is not int:
+            raise ValueError("Kapak başlığı indeksi tam sayı olmalı.")
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "KAPAK_BEKLIYOR":
+            raise InvalidTransition("Kapak başlığı yalnız kapak onay aşamasında seçilebilir.")
+        record = (manifest.get("artifacts") or {}).get("cover")
+        current_hash = record.get("sha256") if isinstance(record, dict) else None
+        if not current_hash or str(cover_hash or "") != current_hash:
+            raise SessionError("Bu başlık seçimi eski veya değişmiş kapağa ait; güncel seçenekleri kullan.")
+        cover = self._verify_cover_binding(manifest)
+        self._require_cover_preview_approved(manifest, cover)
+        alternatives = self._cover_alternatives(cover)
+        if index < 0 or index >= len(alternatives):
+            raise ValueError("Seçilen kapak başlığı bulunamadı.")
+        if index == self._cover_selected_index(cover):
+            approved = self.approve_cover(session_id, manifest["revision"], current_hash)
+            return {
+                "manifest": approved, "qa_pass": True, "title_approved": True,
+                "cover": cover, "selected_index": index,
+            }
+        picked = alternatives[index]
+        picked_title = {key: picked.get(key, "") for key in ("ust", "alt", "vurgu")}
+        threads_hash_before = (
+            (manifest.get("artifacts") or {}).get("threads_state") or {}
+        ).get("sha256")
+        # The previous visual approval must not cover the new title/preview.
+        manifest = self.store.invalidate_artifacts(
+            session_id, manifest["revision"], [],
+            approvals=["cover", "cover_visual"],
+        )
+        metadata = manifest.get("metadata") or {}
+        video_state = self._load_json(session_id, "video_state")
+        fact_state = self._load_json(session_id, "fact_state")
+        editorial_state = self._load_json(session_id, "editorial_state")
+        reels_state = self._load_json(session_id, "reels_state")
+        duo_plan = self._load_json(session_id, "duo_plan")
+        duo_script = self._load_json(session_id, "duo_script")
+        caption_state = self._load_json(session_id, "caption_state")
+        threads_state = self._load_json(session_id, "threads_state")
+        context = self._load_json(session_id, "production_context")
+        # The preserved TTS artifact is a hard precondition: a title change
+        # must never fall back to producing audio again.
+        audio_path = self._artifact_path(manifest, "tts_audio")
+        previous_qa: dict[str, Any] = {}
+        try:
+            loaded_qa = self._load_json(session_id, "qa_state")
+            if isinstance(loaded_qa, dict):
+                previous_qa = loaded_qa
+        except SessionError:
+            previous_qa = {}
+        social_provenance = previous_qa.get("social_asset_provenance") or context.get(
+            "social_asset_provenance",
+        ) or {}
+        candidate = dict(reels_state) if isinstance(reels_state, dict) else {}
+        candidate["secilen_kapak"] = dict(picked_title)
+        candidate["kapak_secim"] = {
+            "kaynak": "manual_user", "status": "PENDING", "secilen_index": index,
+        }
+        families = candidate.get("hook_families")
+        if isinstance(families, list) and families and isinstance(families[0], dict):
+            candidate["hook_families"] = [
+                {**families[0], "kapak_ana": picked_title.get("ust", ""),
+                 "kapak_alt": picked_title.get("alt", "")},
+                *families[1:],
+            ]
+        qa_notes = "\n\n".join(filter(None, [
+            str(metadata.get("production_notes") or ""),
+            "KULLANICININ KAPAK BAŞLIĞI SEÇİMİ:\n"
+            f"{picked_title.get('ust', '')} — {picked_title.get('alt', '')}",
+        ]))
+        qa_state, _qa_model = pipeline_core._qa_calistir(
+            router, video_state, fact_state, editorial_state, candidate,
+            caption_state, threads_state, float(metadata["sure_saniye"]), log,
+            duo_plan, duo_script, metadata.get("content_tone") or "dengeli",
+            kullanici_notu=qa_notes, social_provenance=social_provenance,
+        )
+        qa_state = pipeline_core._otv_qa_zorla(
+            qa_state, candidate, caption_state, threads_state, fact_state, log,
+        )
+        expected_mode = pipeline_core._beklenen_gercek_mod(duo_plan, duo_script)
+        qa_state = pipeline_core._solo_duo_qa_korumasini_uygula(qa_state, expected_mode, log)
+        overall, supported_targets, failing_checks = pipeline_core._qa_sonucunu_coz(
+            qa_state, candidate, float(metadata["sure_saniye"]), log,
+            str(audio_path), expected_mode=expected_mode,
+        )
+        qa_state = dict(pipeline_core._object_state_or_empty(qa_state))
+        qa_state.setdefault("social_asset_provenance", social_provenance)
+        qa_state["overall"] = overall
+        qa_state["regeneration_targets"] = (
+            supported_targets if type(supported_targets) is list
+            else ["QA_INVALID_REGENERATION_TARGETS"]
+        )
+        qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
+        qa_pass = self._qa_state_passed(qa_state)
+        if qa_pass:
+            candidate, qa_state = pipeline_core._kapak_qa_durumunu_uygula(candidate, qa_state)
+            if pipeline_core._kapak_qa_adayi(candidate) != picked_title:
+                qa_pass = False
+        if not qa_pass:
+            # Keep-old-on-QA-fail: reels/QA/cover artifacts stay untouched;
+            # only the (already invalidated) approvals are gone, and the
+            # previous preview delivery record still allows re-approving
+            # the unchanged visual from the recovery message.
+            return {
+                "manifest": self.store.read(session_id), "qa_pass": False,
+                "qa_state": qa_state, "cover": cover,
+                "supported_targets": list(supported_targets) if type(supported_targets) is list else [],
+                "failing_checks": failing_checks,
+            }
+        manifest = self._register_json(session_id, "reels_state", candidate)
+        context = dict(context) if isinstance(context, dict) else {}
+        context["qa_dependencies"] = {
+            name: manifest["artifacts"][name]["sha256"]
+            for name in (
+                "tts_audio", "reels_state", "duo_plan", "duo_script",
+                "caption_state", "threads_state",
+            )
+        }
+        # QA is registered last and acts as the complete-package marker,
+        # exactly as in the initial C stage and cover reevaluation.
+        manifest = self._register_json(session_id, "production_context", context)
+        manifest = self._register_json(session_id, "qa_state", qa_state)
+        # The Threads artifact did not change; keep its PR #48 approval
+        # bound to this new PASS QA instead of the superseded one.
+        self._refresh_threads_approval_qa_binding(session_id, threads_hash_before)
+        prepared = self._prepare_cover_approval(
+            session_id, router, self.store.read(session_id), log, refresh=True,
+        )
+        return {
+            **prepared, "title_approved": False, "title_changed": True,
+            "selected_index": index,
+        }
 
     def run_render(
         self, session_id: str, router, *, reserve_bytes: int, log=None,
@@ -1478,7 +1843,8 @@ class ControlledPipeline:
 
         try:
             self._require_artifact_approval(manifest, "cover", "cover")
-            self._verify_cover_binding(manifest)
+            bound_cover = self._verify_cover_binding(manifest)
+            self._require_cover_preview_approved(manifest, bound_cover)
             self._verify_story_context(manifest, self._load_json(session_id, "story"))
             qa_state = self._load_json(session_id, "qa_state")
             if not self._qa_state_passed(qa_state):
