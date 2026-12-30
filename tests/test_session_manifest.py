@@ -787,7 +787,17 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
     with pytest.raises(InvalidTransition):
         flow.run_render(sid, router, reserve_bytes=0)
 
-    session = flow.approve_cover(sid, cover_result["manifest"]["revision"])
+    # PR #49: final cover approval requires the delivered-preview record
+    # and the hash-bound visual approval for this exact cover artifact.
+    package = flow.cover_review_package(sid)
+    flow.record_cover_preview_delivery(
+        sid, package["preview_jpg_sha256"], package["preview_png_sha256"],
+    )
+    current = store.read(sid)
+    flow.approve_cover_visual(
+        sid, current["revision"], current["artifacts"]["cover"]["sha256"],
+    )
+    session = flow.approve_cover(sid, store.read(sid)["revision"])
     assert session["status"] == "E_KUYRUKTA"
 
     rendered = tmp_path / "rendered.mp4"
@@ -1057,6 +1067,16 @@ def test_cover_note_regenerates_titles_and_rechecks_qa_without_rebuilding_audio(
         "kapak_secim": {"status": "VERIFIED"},
         "secilen_kapak": new_reels["kapak_basliklari"][0],
     }
+    generated_jpg = tmp_path / "generated-cover.jpg"
+    generated_png = tmp_path / "generated-layer.png"
+    generated_jpg.write_bytes(b"generated-cover-jpg")
+    generated_png.write_bytes(b"generated-cover-layer")
+    generated_asset = {
+        "kapak_jpg": str(generated_jpg), "katman_png": str(generated_png),
+        "genislik": 1080, "yukseklik": 1920, "saniye": 1.0,
+        "kare_kaynagi": "test", "kare_gerekcesi": "test gerekçesi",
+        "ust": "YENİ BAŞLIK", "alt": "Not dikkate alındı", "baslik_kaynagi": "test",
+    }
     with patch("core.controlled_pipeline.pipeline_core.kapaklari_yeniden_uret", return_value=new_reels) as cover_ai, \
          patch("core.controlled_pipeline.pipeline_core._kapak_qa_icin_sec", return_value=selected_reels) as cover_select, \
          patch("core.controlled_pipeline.pipeline_core._kapak_qa_adayi", return_value=new_reels["kapak_basliklari"][0]), \
@@ -1065,10 +1085,12 @@ def test_cover_note_regenerates_titles_and_rechecks_qa_without_rebuilding_audio(
          patch("core.controlled_pipeline.pipeline_core._solo_duo_qa_korumasini_uygula", side_effect=lambda state, *_a: state), \
          patch("core.controlled_pipeline.pipeline_core._qa_sonucunu_coz", return_value=("PASS", [], [])), \
          patch("core.controlled_pipeline.pipeline_core._kapak_qa_durumunu_uygula", side_effect=lambda reels, state: (reels, state)), \
-         patch.object(flow, "_prepare_cover_approval", return_value={"cover": "ready"}):
+         patch.object(flow, "_generate_cover_asset", return_value=generated_asset):
         result = flow.reevaluate_cover(sid, object(), "Daha çarpıcı başlık; eski bilgileri koru.")
 
-    assert result["cover"] == "ready"
+    assert result["qa_pass"] is True
+    assert result["cover"]["selected"] == new_reels["kapak_basliklari"][0]
+    assert result["cover"]["visual_preview"]["jpg_sha256"] == result["manifest"]["artifacts"]["cover_preview_jpg"]["sha256"]
     assert cover_ai.call_args.kwargs["qa_geri_bildirimi"] == "Daha çarpıcı başlık; eski bilgileri koru."
     assert cover_select.called
     expected_cover_note = "İlk video notu\n\nKULLANICININ KAPAK YENİDEN DEĞERLENDİRME NOTU:\nDaha çarpıcı başlık; eski bilgileri koru."

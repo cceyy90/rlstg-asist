@@ -4,6 +4,7 @@ Cloudflare Worker + GitHub Actions yerine geçer. Mevcut Reels üretim
 pipeline'ını değiştirmeden girdiyi kalıcı AUTO kuyruğuna alır ve tek worker
 olarak alt süreçte çalıştırır. İşler sırayla yürür.
 """
+import json
 import os
 import queue
 import re
@@ -199,6 +200,44 @@ def _threads_recovery_keyboard(store, manifest):
     return {"inline_keyboard": rows}
 
 
+def _cover_preview_recorded(store, session_id):
+    """True only when the manifest record matches the current cover preview.
+
+    Used by the parent completion check: a delivered ``sendPhoto`` ledger
+    entry alone is never proof that the user-visible preview was
+    registered, so the task completes only when this also holds for the
+    session's current cover artifacts.
+    """
+    try:
+        from core.controlled_pipeline import ControlledPipeline
+        package = ControlledPipeline(store).cover_review_package(session_id)
+        return bool(package.get("preview_delivered"))
+    except Exception:
+        return False
+
+
+def _cover_recovery_keyboard(store, manifest, sid=None):
+    """Cover-gate recovery buttons; approval only for the delivered preview."""
+    sid = str(sid or (manifest or {}).get("session_id") or "")
+    if not sid:
+        return {"inline_keyboard": []}
+    rows = []
+    try:
+        from core.controlled_pipeline import ControlledPipeline
+        package = ControlledPipeline(store).cover_review_package(sid)
+    except Exception:
+        # No verifiable current preview: never offer a direct approval.
+        return {"inline_keyboard": [[_button("🤖 Kapağı notla yeniden hazırla", "cover_ai", sid)]]}
+    token = _approval_token(package.get("manifest") or manifest, "cover")
+    if package.get("visual_approved"):
+        rows.append([_button("🏷️ Başlık seçeneklerini göster", "cov_titles", sid)])
+    elif package.get("preview_delivered") and token:
+        rows.append([_button("✅ Görseli onayla", "cov_ok", sid, token)])
+    rows.append([_button("🖼️ Kapak önizlemesini yeniden gönder", "cov_review", sid)])
+    rows.append([_button("🤖 Kapağı notla yeniden hazırla", "cover_ai", sid)])
+    return {"inline_keyboard": rows}
+
+
 def _scrub(metin):
     ham = str(metin or "")
     try:
@@ -240,9 +279,12 @@ def send(chat_id, text, **extra):
         return None
 
 
-def edit(chat_id, message_id, text):
+def edit(chat_id, message_id, text, keyboard=None):
     try:
-        api("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": text[:4096]})
+        params = {"chat_id": chat_id, "message_id": message_id, "text": text[:4096]}
+        if keyboard:
+            params["reply_markup"] = keyboard if isinstance(keyboard, str) else json.dumps(keyboard, ensure_ascii=False)
+        api("editMessageText", params)
     except Exception as exc:
         log(f"editMessageText hatası: {exc}")
 
@@ -818,6 +860,7 @@ def _manual_job_calistir(job, lease_context=None):
             "CONTROLLED_ACTION": str(job.get("action") or "run"),
             "CONTROLLED_NOTE": str(job.get("note") or ""),
             "CONTROLLED_SESSION_ID": str(job.get("session_id") or ""),
+            "CONTROLLED_COVER_HASH": str(job.get("cover_hash") or ""),
             "PYTHONUNBUFFERED": "1",
             "TMPDIR": str(work_dir),
         })
@@ -889,11 +932,7 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                     elif status == "THREADS_BEKLIYOR":
                         keyboard = _threads_recovery_keyboard(store, manifest)
                     elif status == "KAPAK_BEKLIYOR":
-                        cover_token = _approval_token(manifest, "cover")
-                        buttons = [_button("🤖 Kapağı notla yeniden hazırla", "cover_ai", sid)]
-                        if cover_token:
-                            buttons.append(_button("✅ Kapağı onayla", "cover_ok", sid, cover_token))
-                        keyboard = {"inline_keyboard": [buttons]}
+                        keyboard = _cover_recovery_keyboard(store, manifest)
             except Exception:
                 pass
             error_text = f"❌ Kontrollü üretim aşaması tamamlanamadı: {_scrub(str(exc))[:220]}"
@@ -905,8 +944,29 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
         final_asset = (current.get("assets") or {}).get("controlled_final_video") or {}
         final_status = final_asset.get("status")
         delivery_complete = current.get("overall") == "delivered"
-        stage_output_status = ((current.get("assets") or {}).get(f"controlled_stage_{task.get('stage')}") or {}).get("status")
+        assets_now = current.get("assets") or {}
+        stage_output_status = (assets_now.get(f"controlled_stage_{task.get('stage')}") or {}).get("status")
         session_id = str(job.get("session_id") or "")
+        # Cover-photo tasks have two independent success conditions: this
+        # task's dedicated ``controlled_cover_preview`` ledger entry must be
+        # delivered AND the manifest must carry the delivery record for the
+        # current preview hashes. Neither a delivered stage-C text, nor the
+        # photo alone, nor a zero child exit code substitutes for the other.
+        photo_status = (
+            (assets_now.get("controlled_cover_preview") or {}).get("status")
+            if task.get("stage") == "C" else None
+        )
+        photo_recorded = bool(
+            photo_status == "delivered" and session_id
+            and _cover_preview_recorded(_controlled_store(), session_id)
+        )
+        photo_unrecorded = photo_status == "delivered" and not photo_recorded
+        # ``cover_prepare`` has exactly one output -- the preview photo plus
+        # its manifest record -- so neither a stage-C text nor a zero exit
+        # code can ever complete it. (``cover_review`` may legitimately end
+        # with a delivered error text when no usable preview exists; that
+        # completion still never marks a preview as delivered.)
+        photo_only_action = str(job.get("action") or "") == "cover_prepare"
         if task.get("stage") == "E" and final_status == "delivered" and delivery_complete and session_id:
             try:
                 from core.session_manifest import SessionManifestStore
@@ -916,11 +976,23 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                     store.transition(session_id, manifest["revision"], "TESLIM_EDILDI")
             except Exception as exc:
                 log(f"MANUEL teslimat manifesti kurtarılamadı: {type(exc).__name__}: {exc}")
-        if (
-            (task.get("stage") != "E" and stage_output_status == "delivered")
-            or (task.get("stage") == "E" and delivery_complete)
-            or (code == 0 and task.get("stage") != "E")
-        ):
+        if task.get("stage") == "E":
+            task_complete = delivery_complete
+        elif photo_unrecorded:
+            # Photo sent but manifest record missing/mismatched: the task
+            # must not complete on child exit or ledger state alone.
+            task_complete = False
+        elif photo_status == "delivered":
+            task_complete = photo_recorded
+        elif photo_only_action:
+            task_complete = False
+        elif stage_output_status == "delivered":
+            task_complete = True
+        elif code == 0 and str(job.get("action") or "") != "cover_review":
+            task_complete = True
+        else:
+            task_complete = False
+        if task_complete:
             scheduler.complete(task_id, worker_id, task["lease_token"])
             try:
                 payload_store.delete(task_id)
@@ -995,6 +1067,27 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                         keyboard = {"inline_keyboard": [[{"text": "♻️ Güvenli aşamadan devam et", "callback_data": f"ctl:resume:{session_id}"}]]}
                     message_text = "❌ Kontrollü render/teslimat aşaması tamamlanamadı. Oturum kayıtları korundu; güvenli devam için düğmeyi kullan." if keyboard else "❌ Kontrollü render/teslimat aşaması tamamlanamadı. Oturum kayıtları korundu; hata incelenmeli."
                     send(job["chat_id"], message_text + suffix, reply_markup=keyboard)
+            elif photo_unrecorded and not parent_error_reported:
+                keyboard = _cover_recovery_keyboard(_controlled_store(), {}, sid=session_id)
+                send(job["chat_id"], "🖼️ Kapak fotoğrafı Telegram'a ulaştı ancak sistemdeki teslim kaydı tamamlanamadı. Görseli onaylayabilmek için aşağıdaki düğmeyle önizlemeyi yeniden göndererek kaydı güvenli biçimde tamamla; render kapalı kalacak.", reply_markup=keyboard)
+            elif (
+                task.get("stage") == "C" and session_id
+                and photo_status in {"failed_definitive", "ambiguous", "partial"}
+                and not parent_error_reported
+            ):
+                # The mandatory cover photo failed definitively or its
+                # outcome is uncertain: never leave the user locked out
+                # without a state-aware recovery path. The keyboard only
+                # offers earned actions (cov_review resend / cover_ai, or
+                # the current cov_ok when a real delivery record exists).
+                keyboard = _cover_recovery_keyboard(_controlled_store(), {}, sid=session_id)
+                if photo_status == "failed_definitive":
+                    message_text = "❌ Kapak fotoğrafı Telegram tarafından kesin olarak reddedildi; görsel teslim edilmedi ve onay verilemez. Aşağıdaki düğmelerle önizlemeyi yeniden göndermeyi deneyebilir veya kapağı notla yeniden hazırlatabilirsin; render kapalı kalacak."
+                else:
+                    message_text = "⚠️ Kapak fotoğrafının Telegram teslim sonucu belirsiz kaldı; fotoğrafın ulaşıp ulaşmadığı doğrulanamadı ve hiçbir onay kaydedilmedi. Aşağıdaki düğmelerle önizlemeyi yeniden göndererek kaydı güvenli biçimde tamamlayabilir veya kapağı notla yeniden hazırlatabilirsin; render kapalı kalacak."
+                sent = send(job["chat_id"], message_text, reply_markup=keyboard)
+                if sent is None:
+                    log(f"Kapak fotoğrafı kurtarma mesajı gönderilemedi (oturum={session_id}, photo_status={photo_status}); görev failed bırakıldı, payload ve oturum korundu.")
             elif stage_output_status != "delivered":
                 if current.get("overall") == "not_started" and not parent_error_reported:
                     detail = ""
@@ -1023,11 +1116,7 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                     elif status == "THREADS_BEKLIYOR":
                         keyboard = _threads_recovery_keyboard(_controlled_store(), failed_manifest)
                     elif status == "KAPAK_BEKLIYOR":
-                        cover_token = _approval_token(failed_manifest or {}, "cover")
-                        buttons = [_button("🤖 Kapağı notla yeniden hazırla", "cover_ai", session_id)]
-                        if cover_token:
-                            buttons.append(_button("✅ Kapağı onayla", "cover_ok", session_id, cover_token))
-                        keyboard = {"inline_keyboard": [buttons]}
+                        keyboard = _cover_recovery_keyboard(_controlled_store(), failed_manifest or {}, sid=session_id)
                     send(job["chat_id"], "❌ Kontrollü aşama tamamlanamadı. Oturum ve önceki onayların korundu; aşağıdaki düğmelerle güvenli biçimde devam edebilirsin." + suffix, reply_markup=keyboard)
                 elif current.get("overall") in {"ambiguous", "partial"} and not parent_error_reported:
                     send(job["chat_id"], "⚠️ Aşama mesajının bazı parçalarının teslim sonucu belirsiz. Çift gönderim yapmamak için otomatik tekrar durduruldu; sohbeti kontrol et.")
@@ -1222,16 +1311,37 @@ def _controlled_callback(callback):
         manifest = store.read(session_id)
         if manifest.get("chat_id") != str(chat_id) or (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
             raise ValueError("Oturum doğrulanamadı.")
+        if action == "cover_ok":
+            # Legacy pre-PR49 direct-approval button (``ctl:cover_ok:...``).
+            # It must never grant an approval or queue a render: the chat
+            # was verified above, and the user gets the current
+            # state-aware recovery keyboard for this exact session instead
+            # (current ``cov_ok`` only when the preview was delivered and
+            # recorded, ``cov_review`` resend, or ``cover_ai``). Editing the
+            # original message in place keeps double-clicks from stacking
+            # duplicate messages or tasks.
+            keyboard = _cover_recovery_keyboard(store, manifest)
+            text = "⌛ Bu eski kapak onay düğmesi artık geçerli değil; hiçbir onay verilmedi. Güncel kapak durumuna göre aşağıdaki düğmeleri kullan."
+            if message_id:
+                edit(chat_id, message_id, text, keyboard=keyboard)
+            else:
+                send(chat_id, text, reply_markup=keyboard)
+            try:
+                api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Eski düğme geçersiz; güncel seçenekleri kullan."})
+            except Exception:
+                pass
+            return
         flow = ControlledPipeline(store)
         approval_artifacts = {"story_ok": "story", "script_ok": "script_checkpoint",
-                              "cover_ok": "cover", "threads_ok": "threads_state",
+                              "cov_ok": "cover", "cov_pick": "cover",
+                              "threads_ok": "threads_state",
                               "thr_pick": "threads_state"}
         expected_artifact = approval_artifacts.get(action)
         if expected_artifact:
             record = (manifest.get("artifacts") or {}).get(expected_artifact) or {}
             expected_token = str(record.get("sha256") or "")[:16]
             supplied_token = parts[3] if len(parts) >= 4 else ""
-            expected_parts = 5 if action == "thr_pick" else 4
+            expected_parts = 5 if action in {"thr_pick", "cov_pick"} else 4
             if len(parts) != expected_parts or len(expected_token) != 16 or supplied_token != expected_token:
                 raise ValueError("Bu onay düğmesi eski veya içeriği değişmiş. Güncel mesajdaki onay düğmesini kullan.")
         elif len(parts) != 3:
@@ -1290,18 +1400,57 @@ def _controlled_callback(callback):
                     store.transition(session_id, current["revision"], "METIN_ONAYI_BEKLIYOR")
                 raise
             edit(chat_id, message_id, "✅ Seslendirme metni onaylandı. Seslendirme ve QA başlıyor...")
-        elif action == "cover_ok":
+        elif action == "cov_ok":
+            cover_hash = (manifest.get("artifacts") or {}).get("cover", {}).get("sha256")
+            if not cover_hash:
+                raise ValueError("Onaylanacak kapak görseli bulunamadı.")
             if (manifest.get("metadata") or {}).get("awaiting_input"):
                 manifest = store.set_interaction_state(session_id, manifest["revision"], None)
-            flow.approve_cover(session_id, manifest["revision"])
+            # Core re-verifies the delivered-preview record and this exact
+            # cover hash; a superseded preview's button is rejected there.
+            flow.approve_cover_visual(session_id, manifest["revision"], cover_hash)
+            _enqueue_manual_task(chat_id, session_id, "C", "cover_titles", update_id=callback.get("message", {}).get("message_id"))
+            edit(chat_id, message_id, "✅ Kapak görseli onaylandı. Başlık seçenekleri hazırlanıyor...")
+        elif action == "cov_titles":
+            _enqueue_manual_task(chat_id, session_id, "C", "cover_titles", update_id=callback.get("message", {}).get("message_id"))
+            edit(chat_id, message_id, "🏷️ Başlık seçenekleri gönderiliyor...")
+        elif action == "cov_review":
+            _enqueue_manual_task(chat_id, session_id, "C", "cover_review", update_id=callback.get("message", {}).get("message_id"))
+            edit(chat_id, message_id, "🖼️ Kapak önizlemesi yeniden gönderiliyor...")
+        elif action == "cov_pick":
             try:
-                _enqueue_manual_task(chat_id, session_id, "E", "render_delivery", update_id=callback.get("message", {}).get("message_id"))
-            except Exception:
-                current = store.read(session_id)
-                if current.get("status") == "E_KUYRUKTA":
-                    store.transition(session_id, current["revision"], "KAPAK_BEKLIYOR")
-                raise
-            edit(chat_id, message_id, "✅ Kapak onaylandı. Render ve teslimat kuyruğa alındı...")
+                pick_index = int(parts[4])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Geçersiz kapak başlığı seçimi.") from exc
+            if not 0 <= pick_index <= 9:
+                raise ValueError("Geçersiz kapak başlığı seçimi.")
+            cover_hash = (manifest.get("artifacts") or {}).get("cover", {}).get("sha256")
+            if not cover_hash:
+                raise ValueError("Seçilecek kapak başlığı bulunamadı.")
+            if (manifest.get("metadata") or {}).get("awaiting_input"):
+                manifest = store.set_interaction_state(session_id, manifest["revision"], None)
+            # Approving the title already on the approved preview is a
+            # core-only finalization the bot can complete synchronously
+            # (and then queue render); switching titles needs the worker's
+            # QA re-run and a fresh preview, so it stays a stage-C task.
+            package = flow.cover_review_package(session_id)
+            if package.get("selected_index") == pick_index:
+                flow.approve_cover(session_id, manifest["revision"], cover_hash)
+                try:
+                    _enqueue_manual_task(chat_id, session_id, "E", "render_delivery", update_id=callback.get("message", {}).get("message_id"))
+                except Exception:
+                    current = store.read(session_id)
+                    if current.get("status") == "E_KUYRUKTA":
+                        store.transition(session_id, current["revision"], "KAPAK_BEKLIYOR")
+                    raise
+                edit(chat_id, message_id, "✅ Kapak görseli ve başlık onaylandı. Render ve teslimat kuyruğa alındı...")
+            else:
+                _enqueue_manual_task(
+                    chat_id, session_id, "C", "cover_pick", note=str(pick_index),
+                    source_payload={"cover_hash": cover_hash},
+                    update_id=callback.get("message", {}).get("message_id"),
+                )
+                edit(chat_id, message_id, "🏷️ Seçtiğin başlık doğrulanıyor...")
         elif action == "threads_ok":
             threads_hash = (manifest.get("artifacts") or {}).get("threads_state", {}).get("sha256")
             if not threads_hash:
@@ -1345,6 +1494,7 @@ def _controlled_callback(callback):
                 "C_CALISIYOR": ("C", "audio_qa_cover"), "E_CALISIYOR": ("E", "render_delivery"),
                 "B_KUYRUKTA": ("B", "script_generate"), "C_KUYRUKTA": ("C", "audio_qa_cover"),
                 "E_KUYRUKTA": ("E", "render_delivery"),
+                "KAPAK_BEKLIYOR": ("C", "cover_review"),
             }.get(resumed.get("status"))
             if resume_stage is None and resumed.get("status") == "THREADS_BEKLIYOR":
                 # Approved but cover not yet prepared -> prepare it; otherwise
