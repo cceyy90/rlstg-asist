@@ -505,3 +505,172 @@ def test_bildirim_duserse_gorunur_log_ve_oturum_korunur(monkeypatch, tmp_path, o
     _buton_bas(ortam, sid, message_id=5501, monkeypatch=monkeypatch)
     ortam.gorev_calistir()
     assert ortam.kayit["worker"] and ortam.kayit["worker"][0]["CONTROLLED_STAGE"] == "B"
+
+
+# --- B-05 (devam): bildirim düşünce kullanıcının GERÇEKTEN ulaşabildiği yol -
+
+def _gonder_geri_ac(monkeypatch, ortam):
+    """``send`` yeniden çalışır hâle gelir (kullanıcı sonraki mesajı görür)."""
+    monkeypatch.setattr(
+        vds_bot, "send",
+        lambda chat_id, text, **ek: ortam.kayit["mesajlar"].append(
+            {"chat_id": chat_id, "text": text, "ek": ek}) or {"message_id": 7000},
+    )
+
+
+def test_bildirim_duserse_kontrollu_iptal_oturumu_gercekten_serbest_birakir(
+    monkeypatch, tmp_path, ortam,
+):
+    """B-05: bildirim ulaşmasa da /kontrollu_iptal gerçekten çalışır.
+
+    Kapasite engeli görevi bırakır (retry=False) ve oturum ``B_KUYRUKTA``
+    kalır; kuyrukta bu oturuma ait aktif görev yoktur. Bu yüzden kullanıcı
+    /kontrollu_iptal ile oturumu kapatıp yeniden başlatabilir. Log bu yolu
+    vaat ediyorsa, yol gerçekten yürünebilir olmalıdır.
+    """
+    store, _flow, sid = _kontrollu_oturum(ortam.store, tmp_path, hedef="B")
+    task_id = vds_bot._enqueue_manual_task(CHAT_ID, sid, "B", "script_generate", update_id=4601)
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)  # Telegram'a ulaşmadı
+    _kapasite(monkeypatch, yeterli=False)
+    ortam.gorev_calistir()
+
+    assert ortam.scheduler.get(task_id)["state"] == "failed"
+    assert store.read(sid)["status"] == "B_KUYRUKTA"
+    assert any("/kontrollu_iptal" in m for m in ortam.kayit["log"]), \
+        "log kullanıcının gerçekten kullanabileceği iptal yolunu belirtmeli"
+
+    # Gerçek komut yolu (``/kontrollu_iptal`` -> _controlled_cancel) çalışır.
+    _gonder_geri_ac(monkeypatch, ortam)
+    vds_bot._controlled_cancel(CHAT_ID)
+
+    assert store.read(sid)["status"] == "IPTAL", "kuyrukta bekleyen oturum iptal edilebilmeli"
+    assert "iptal edildi" in ortam.son_mesaj()["text"]
+    # İptalden sonra yeni bir MANUEL oturum başlatılabilir (terminal durum).
+    ikinci_kaynak = tmp_path / "ikinci.mp4"
+    ikinci_kaynak.write_bytes(b"ikinci-kaynak")
+    yeni = ControlledPipeline(store).create_session(
+        CHAT_ID, ikinci_kaynak, sure_saniye=30,
+        production_notes="", content_tone="dengeli", reserve_bytes=0,
+    )
+    assert yeni["session_id"] != sid
+
+
+def test_kontrollu_iptal_calisiyor_oturumu_ve_aktif_gorevi_korur(
+    monkeypatch, tmp_path, ortam,
+):
+    """İptal genişlemesi yarım dosya riski yaratmaz: çalışan aşama korunur."""
+    store, _flow, sid = _kontrollu_oturum(ortam.store, tmp_path, hedef="B")
+    manifest = store.read(sid)
+    store.transition(sid, manifest["revision"], "B_CALISIYOR")
+    _gonder_geri_ac(monkeypatch, ortam)
+    vds_bot._controlled_cancel(CHAT_ID)
+    assert store.read(sid)["status"] == "B_CALISIYOR", "çalışan aşama iptal edilmemeli"
+    assert "iptal etmedim" in ortam.son_mesaj()["text"]
+
+
+def test_kontrollu_iptal_kuyrukta_aktif_gorev_varsa_reddedilir(
+    monkeypatch, tmp_path, ortam,
+):
+    """*_KUYRUKTA iptal edilebilir; ama oturumun GERÇEK görevi varsa durur."""
+    store, _flow, sid = _kontrollu_oturum(ortam.store, tmp_path, hedef="B")
+    vds_bot._enqueue_manual_task(CHAT_ID, sid, "B", "script_generate", update_id=4602)
+    assert ortam.kuyrukta_bekleyen(), "test kurgusu: oturumun kuyrukta görevi olmalı"
+    _gonder_geri_ac(monkeypatch, ortam)
+    vds_bot._controlled_cancel(CHAT_ID)
+    assert store.read(sid)["status"] == "B_KUYRUKTA"
+    assert "kuyrukta veya çalışan bir işlem var" in ortam.son_mesaj()["text"]
+
+
+def test_kapasite_logu_ulasilamayan_iptal_yolunu_vaat_etmez(
+    monkeypatch, tmp_path, ortam,
+):
+    """Oturum çalışıyorsa /kontrollu_iptal çalışmaz; log bunu doğru söyler."""
+    store, _flow, sid = _kontrollu_oturum(ortam.store, tmp_path, hedef="B")
+    manifest = store.read(sid)
+    store.transition(sid, manifest["revision"], "B_CALISIYOR")
+    vds_bot._enqueue_manual_task(CHAT_ID, sid, "B", "script_generate", update_id=4603)
+    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
+    _kapasite(monkeypatch, yeterli=False)
+    ortam.gorev_calistir()
+
+    ikaz = [m for m in ortam.kayit["log"] if "ulaşmadı" in m]
+    assert ikaz, "bildirim düşerse görünür log yazılmalı"
+    log_metni = " ".join(ortam.kayit["log"])
+    assert "/kontrollu_iptal iptal etmez" in log_metni, \
+        "log, çalışmayan iptal yolunu kullanılabilir gibi sunmamalı"
+
+    # Log'un "iptal etmez" dediği durumda komut gerçekten iptal etmiyor olmalı.
+    _gonder_geri_ac(monkeypatch, ortam)
+    vds_bot._controlled_cancel(CHAT_ID)
+    assert store.read(sid)["status"] == "B_CALISIYOR"
+
+
+# --- B-04 (MANUEL): teslim edilmiş aşama kapasite engeline takılmaz ---------
+
+def test_teslim_edilmis_manuel_e_gorevi_yeniden_calismaz_ve_tamamlanir(
+    monkeypatch, tmp_path, ortam,
+):
+    """Teslim edilmiş MANUEL E görevi ne yeniden üretir ne terminal hata alır."""
+    store, _flow, sid = _kontrollu_oturum(ortam.store, tmp_path, hedef="E")
+    manifest = store.read(sid)
+    manifest = store.transition(sid, manifest["revision"], "E_CALISIYOR")
+    manifest = store.transition(sid, manifest["revision"], "TESLIM_HAZIR")
+    store.transition(sid, manifest["revision"], "GONDERILIYOR")
+
+    # Görev kapanmadan önce teslimat defteri videoyu "delivered" işaretlemiş.
+    ledger = DeliveryLedger(ortam.scheduler.root, f"controlled_{sid}_E")
+    ledger.initialize_assets({"controlled_final_video": "pending"})
+    ledger.begin("controlled_final_video", 0, 1, lease_valid=lambda: True)
+    ledger.finish("controlled_final_video", 0, "delivered", message_id=11)
+
+    task_id = vds_bot._enqueue_manual_task(CHAT_ID, sid, "E", "render_delivery", update_id=4701)
+    # Teslimat manifesti de aynı (gerçek) depoya yazılsın.
+    monkeypatch.setattr("core.session_manifest.SessionManifestStore", lambda *a, **k: store)
+    _kapasite(monkeypatch, yeterli=False)
+    ortam.gorev_calistir()
+
+    assert ortam.kayit["worker"] == [], "teslim edilmiş video yeniden üretilmemeli"
+    assert ortam.kapasite_mesajlari() == [], "yanlış terminal kapasite hatası olmamalı"
+    assert ortam.scheduler.get(task_id)["state"] == "completed"
+    assert store.read(sid)["status"] == "TESLIM_EDILDI", "teslim edilmiş oturum kapanmalı"
+
+
+def test_manuel_gorev_teslim_edilmemisse_kapasite_engeli_uygulanir(
+    monkeypatch, tmp_path, ortam,
+):
+    """Idempotency yalnız görevin KENDİ çıktısı teslim edilmişse devreye girer."""
+    store, _flow, sid = _kontrollu_oturum(ortam.store, tmp_path, hedef="E")
+    # Başka bir aşamanın metni teslim edilmiş; video değil.
+    ledger = DeliveryLedger(ortam.scheduler.root, f"controlled_{sid}_E")
+    ledger.initialize_assets({"controlled_stage_C": "pending", "controlled_final_video": "pending"})
+    ledger.begin("controlled_stage_C", 0, 1, lease_valid=lambda: True)
+    ledger.finish("controlled_stage_C", 0, "delivered", message_id=12)
+
+    task_id = vds_bot._enqueue_manual_task(CHAT_ID, sid, "E", "render_delivery", update_id=4702)
+    _kapasite(monkeypatch, yeterli=False)
+    ortam.gorev_calistir()
+
+    assert ortam.kayit["worker"] == []
+    assert ortam.scheduler.get(task_id)["state"] == "failed"
+    assert ortam.scheduler.get(task_id)["last_error"] == "capacity_reserve_blocked"
+    assert ortam.kapasite_mesajlari(), "teslim edilmemiş iş için engel mesajı gitmeli"
+    assert store.read(sid)["status"] == "E_KUYRUKTA"
+
+
+def test_kapasite_mesaji_ulasilamayan_iptal_yolunu_kullaniciya_vaat_etmez(
+    monkeypatch, tmp_path, ortam,
+):
+    """Devam düğmesi de iptal de yoksa mesaj yalnız korunan kayıtları söyler."""
+    store, _flow, sid = _kontrollu_oturum(ortam.store, tmp_path, hedef="E")
+    manifest = store.read(sid)
+    manifest = store.transition(sid, manifest["revision"], "E_CALISIYOR")
+    store.transition(sid, manifest["revision"], "TESLIM_HAZIR")
+    vds_bot._enqueue_manual_task(CHAT_ID, sid, "E", "render_delivery", update_id=4801)
+    _kapasite(monkeypatch, yeterli=False)
+    ortam.gorev_calistir()
+
+    mesaj = ortam.kapasite_mesajlari()[-1]["text"]
+    assert "/kontrollu_iptal" not in mesaj, "TESLIM_HAZIR'da iptal komutu çalışmaz"
+    assert "devam düğmesi üretilemedi" in mesaj
+    assert "kayıtları korunuyor" in mesaj
+    assert store.read(sid)["status"] == "TESLIM_HAZIR"

@@ -691,6 +691,17 @@ def _kapasite_engeli():
     return None
 
 
+# ``/kontrollu_iptal`` komutunun gerçekten iptal edebildiği durumlar (tek kaynak).
+# *_KUYRUKTA dâhildir: aşama henüz başlamadığı için dosya riski yoktur; oturumun
+# kuyrukta/çalışan görevi varsa ``_controlled_cancel`` içindeki scheduler kontrolü
+# iptali yine reddeder. TESLIM_BELIRSIZ ayrı ele alınır (kullanıcı doğrulaması).
+IPTAL_EDILEBILIR_DURUMLAR = frozenset({
+    "HIKAYE_BEKLIYOR", "METIN_ONAYI_BEKLIYOR", "THREADS_BEKLIYOR",
+    "KAPAK_BEKLIYOR", "QA_KALDI", "HATA_KURTARILABILIR",
+    "A_KUYRUKTA", "B_KUYRUKTA", "C_KUYRUKTA", "E_KUYRUKTA",
+})
+
+
 def _kapasite_engelini_bildir(task, job, scheduler, worker_id, kapasite_engeli):
     """Kapasite engelini kullanıcıya iletir ve görevi güvenli biçimde bırakır.
 
@@ -727,13 +738,26 @@ def _kapasite_engelini_bildir(task, job, scheduler, worker_id, kapasite_engeli):
                 log(f"Kapasite engelinde kontrollü oturum okunamadı: {type(exc).__name__}: {exc}")
         if manifest and (manifest.get("metadata") or {}).get("controlled_pipeline") is True:
             klavye = _kontrollu_kurtarma_klavyesi(store, manifest)
+            durum = str(manifest.get("status") or "")
+            if klavye:
+                ek = ""
+            elif durum in IPTAL_EDILEBILIR_DURUMLAR:
+                # Bu durumda devam düğmesi yok ama /kontrollu_iptal gerçekten çalışır.
+                ek = (" Bu oturum durumu için devam düğmesi üretilemedi; oturum kayıtları "
+                      "korunuyor, oturumu /kontrollu_iptal ile kapatıp yeniden başlatabilirsin.")
+            elif durum == "TESLIM_BELIRSIZ":
+                ek = (" Teslimat sonucu belirsiz; /kontrollu_iptal komutu teslimatı "
+                      "doğrulama seçeneklerini gösterir.")
+            else:
+                # Ne devam düğmesi ne iptal var: var olmayan bir yol vaat edilmez.
+                ek = (" Bu aşama için devam düğmesi üretilemedi; oturum kayıtları korunuyor.")
             bildirim = disk_guard.engel_mesaji(
                 kapasite_engeli,
                 yonlendirme=(
                     "Kontrollü oturum ve önceki onayların korundu; kaynak temizliğinden "
                     "sonra aşağıdaki düğmeyle aynı aşamadan güvenli biçimde devam edebilirsin."
-                    + ("" if klavye else " Bu oturum durumu için devam düğmesi üretilemedi; "
-                       "oturum kayıtları korunuyor, sonraki aşama mesajıyla ilerleyebilirsin.")
+                    if klavye else
+                    "Kontrollü oturum ve önceki onayların korundu." + ek
                 ),
             )
         else:
@@ -759,8 +783,19 @@ def _kapasite_engelini_bildir(task, job, scheduler, worker_id, kapasite_engeli):
         # B-05: bildirim düşse bile görev kaydı ve oturumun kurtarma yolu korunur;
         # başarısızlık görünür biçimde loglanır (sessiz kaybolma yok).
         log(f"⚠️ Kapasite engeli bildirimi Telegram'a ulaşmadı (görev={task_id}); "
-            f"görev capacity_reserve_blocked olarak kayıtlı, oturum kurtarma yolu korunuyor."
-            + (" Kullanıcı /kontrollu_iptal veya sonraki aşama mesajıyla ilerleyebilir." if manifest else ""))
+            f"görev capacity_reserve_blocked olarak kayıtlı, oturum kayıtları korunuyor.")
+        if manifest:
+            # Ulaşılabilirliği doğrulanmış yolları yaz: /kontrollu_iptal yalnız
+            # kuyrukta bekleyen/onay bekleyen oturumlarda çalışır.
+            durum = str(manifest.get("status") or "")
+            if durum in IPTAL_EDILEBILIR_DURUMLAR:
+                log(f"   Oturum {durum}; kullanıcı /kontrollu_iptal ile oturumu kapatıp "
+                    f"yeniden başlatabilir (bu görev zaten bırakıldı, aktif görev yok).")
+            elif durum == "TESLIM_BELIRSIZ":
+                log(f"   Oturum {durum}; kullanıcı /kontrollu_iptal ile teslimatı doğrulayabilir.")
+            else:
+                log(f"   Oturum {durum}; bu durumda /kontrollu_iptal iptal etmez, kullanıcıya "
+                    f"ulaşan bir sonraki aşama/onay mesajı beklenmeli.")
     try:
         delete_message(chat_id, job.get("progress_message_id"))
     except Exception as exc:
@@ -1078,6 +1113,28 @@ def _manual_job_calistir(job, lease_context=None):
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def _gorev_cikti_teslim_edilmis_mi(ledger, task):
+    """Görevin kendi çıktısı teslimat defterinde zaten teslim edilmiş mi?
+
+    Kapasite kontrolünden ÖNCE bakılır: teslim edilmiş bir aşamanın yeniden
+    çalıştırılması ne yeni kaynak tüketmeli ne de yanlışlıkla terminal bir
+    ``capacity_reserve_blocked`` hatası üretmelidir. Yalnız bu görevin ürettiği
+    anahtar (E -> video, B/C -> aşama metni) teslim edilmişse True döner; kısmi
+    teslimat yeniden çalıştırmayı engellemez, çünkü mevcut aşama mantığı eksik
+    parçayı tamamlamak zorunda olabilir. Defter okunamazsa kapasite kontrolü
+    normal biçimde uygulanır.
+    """
+    stage = str(task.get("stage") or "").upper()
+    anahtar = "controlled_final_video" if stage == "E" else f"controlled_stage_{stage}"
+    try:
+        durum = ledger.recover()
+    except Exception as exc:
+        log(f"Teslimat defteri okunamadı, kapasite kontrolü uygulanacak "
+            f"(görev={task.get('task_id')}): {type(exc).__name__}: {exc}")
+        return False
+    return ((durum.get("assets") or {}).get(anahtar) or {}).get("status") == "delivered"
+
+
 def _scheduled_task_run(task, scheduler, payload_store, worker_id):
     task_id = task["task_id"]
     ledger = DeliveryLedger(TASK_QUEUE_ROOT, task_id)
@@ -1095,32 +1152,42 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
         ledger = DeliveryLedger(TASK_QUEUE_ROOT, str(job["delivery_task_id"]))
     if task.get("mode") == "MANUEL":
         parent_error_reported = False
-        # Yeni ağır üretim aşaması başlamadan önce disk/inode rezervi kontrol edilir.
-        # Rezerv yetersizse aşama hiç başlatılmaz; kullanıcıya oturumun gerçek
-        # durumuna uygun kurtarma düğmesiyle yeni bir mesaj gider.
-        kapasite_engeli = _kapasite_engeli()
-        if kapasite_engeli:
-            _kapasite_engelini_bildir(task, job, scheduler, worker_id, kapasite_engeli)
-            return
-        try:
-            code = _manual_job_calistir(job, lease)
-        except Exception as exc:
-            code = 1
-            parent_error_reported = True
-            log(f"MANUEL aşama hatası: {type(exc).__name__}: {exc}")
-            keyboard = None
+        # Idempotency önce (B-04): çıktısı teslim defterinde zaten teslim
+        # edilmiş bir MANUEL aşaması yeniden ÇALIŞTIRILMAZ. Bu durumda yeni
+        # kaynak tüketilmediği için kapasite rezervi de aranmaz; aksi hâlde
+        # tekrar işlenen tamamlanmış bir görev yanlışlıkla terminal
+        # ``capacity_reserve_blocked`` hatası alırdı. Görev, mevcut kapanış
+        # mantığıyla (code=0 -> teslimat durumuna göre) kapatılır.
+        if _gorev_cikti_teslim_edilmis_mi(ledger, task):
+            log(f"Teslim edilmiş MANUEL aşama yeniden çalıştırılmadı: {task_id}")
+            code = 0
+        else:
+            # Yeni ağır üretim aşaması başlamadan önce disk/inode rezervi kontrol
+            # edilir. Rezerv yetersizse aşama hiç başlatılmaz; kullanıcıya oturumun
+            # gerçek durumuna uygun kurtarma düğmesiyle yeni bir mesaj gider.
+            kapasite_engeli = _kapasite_engeli()
+            if kapasite_engeli:
+                _kapasite_engelini_bildir(task, job, scheduler, worker_id, kapasite_engeli)
+                return
             try:
-                store = _controlled_store()
-                manifest = store.read(str(job.get("session_id") or "")) if job.get("session_id") else store.active_session(job["chat_id"])
-                if manifest and (manifest.get("metadata") or {}).get("controlled_pipeline") is True:
-                    keyboard = _kontrollu_kurtarma_klavyesi(store, manifest)
-            except Exception:
-                pass
-            error_text = f"❌ Kontrollü üretim aşaması tamamlanamadı: {_scrub(str(exc))[:220]}"
-            if keyboard:
-                send(job["chat_id"], error_text, reply_markup=keyboard)
-            else:
-                send(job["chat_id"], error_text)
+                code = _manual_job_calistir(job, lease)
+            except Exception as exc:
+                code = 1
+                parent_error_reported = True
+                log(f"MANUEL aşama hatası: {type(exc).__name__}: {exc}")
+                keyboard = None
+                try:
+                    store = _controlled_store()
+                    manifest = store.read(str(job.get("session_id") or "")) if job.get("session_id") else store.active_session(job["chat_id"])
+                    if manifest and (manifest.get("metadata") or {}).get("controlled_pipeline") is True:
+                        keyboard = _kontrollu_kurtarma_klavyesi(store, manifest)
+                except Exception:
+                    pass
+                error_text = f"❌ Kontrollü üretim aşaması tamamlanamadı: {_scrub(str(exc))[:220]}"
+                if keyboard:
+                    send(job["chat_id"], error_text, reply_markup=keyboard)
+                else:
+                    send(job["chat_id"], error_text)
         current = ledger.recover()
         final_asset = (current.get("assets") or {}).get("controlled_final_video") or {}
         final_status = final_asset.get("status")
@@ -1453,11 +1520,17 @@ def _controlled_cancel(chat_id):
             reply_markup=keyboard,
         )
         return
-    if status not in {"HIKAYE_BEKLIYOR", "METIN_ONAYI_BEKLIYOR", "THREADS_BEKLIYOR", "KAPAK_BEKLIYOR", "QA_KALDI", "HATA_KURTARILABILIR"}:
+    # *_KUYRUKTA = aşama kuyruğa alındı, henüz başlamadı (bkz.
+    # ``IPTAL_EDILEBILIR_DURUMLAR``). Bu durumda dosya üretilmediği için iptal
+    # güvenlidir; oturumun kuyrukta/çalışan görevi varsa aşağıdaki scheduler
+    # kontrolü iptali yine reddeder. Bu yol, kapasite engeliyle görevi
+    # bırakılmış bir MANUEL oturumun kilitli kalmaması için gereklidir.
+    if status not in IPTAL_EDILEBILIR_DURUMLAR:
         send(
             chat_id,
-            "⚠️ Bu aşama kuyrukta veya çalışıyor. Çift işlem/yarım dosya riskini önlemek için "
-            "şu anda iptal etmedim; aşama tamamlanınca /kontrollu_iptal komutunu tekrar kullan.",
+            "⚠️ Bu aşama şu anda çalışıyor ya da teslimata hazırlanıyor. "
+            "Çift işlem/yarım dosya riskini önlemek için şu anda iptal etmedim; "
+            "aşama tamamlanınca /kontrollu_iptal komutunu tekrar kullan.",
         )
         return
     try:
