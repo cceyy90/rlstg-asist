@@ -23,6 +23,7 @@ import requests
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from telegram.telegram_webhook_intake import _safe_filename  # noqa: E402
+from core import disk_guard  # noqa: E402
 from core.production_scheduler import ProductionScheduler, LeaseError, TaskNotFound  # noqa: E402
 from telegram.delivery_ledger import DeliveryLedger, TaskPayloadStore  # noqa: E402
 
@@ -37,6 +38,10 @@ JOB_TIMEOUT_SECONDS = 30 * 60
 # Başlangıç temizliği yalnızca sahibi ÖLMÜŞ klasörlere dokunur; yaşayan bir bot
 # örneğinin (aktif işin) dosyaları asla silinmez.
 IS_KLASORU_ONEKI = "rlstg_is_"
+# Kontrollü (MANUEL) E aşamasının onaylı kapak render klasörü. TMPDIR ayarlıysa
+# iş klasörünün İÇİNDE açılır; bot dışından başlatılan aşamalarda sistem geçici
+# klasörüne düşebilir ve rlstg_is_* taraması bunları görmez.
+ONAYLI_KAPAK_ONEKI = "rlstg-approved-cover-"
 PENDING_TTL_SECONDS = 24 * 60 * 60
 # Sert kapanmada data/ altında kalan indirilmiş orijinaller için güvenli yaş sınırı.
 ORIJINAL_TTL_SECONDS = 24 * 60 * 60
@@ -521,6 +526,40 @@ def _eski_orijinal_videolari_temizle(log_ekle=None, simdi=None):
     return silinen
 
 
+def _eski_onayli_kapak_klasorlerini_temizle(log_ekle=None, simdi=None):
+    """Sahipsiz kalmış onaylı kapak render klasörlerini yaş sınırıyla siler.
+
+    Bu klasör TMPDIR ayarlı çalışan işlerde iş klasörünün içinde açılır ve onunla
+    birlikte silinir. Yalnızca bot dışından başlatılan bir aşama sert kapatılırsa
+    doğrudan sistem geçici klasöründe kalabilir; rlstg_is_* taraması bunları
+    görmediği için ayrıca yaş kontrolüyle temizlenir.
+
+    Klasör adı PID taşımaz; bu yüzden tek güvence yaştır: klasör, render adımının
+    hemen önünde açıldığından JOB_TIMEOUT'un 2 katından eski bir klasör hiçbir
+    canlı işe ait olamaz. Başka uygulamaların dosyalarına dokunulmaz (yalnızca
+    bu önek taranır).
+    """
+    silinen = []
+    simdi = time.time() if simdi is None else simdi
+    try:
+        adaylar = list(Path(tempfile.gettempdir()).glob(f"{ONAYLI_KAPAK_ONEKI}*"))
+    except OSError:
+        return silinen
+    for eski in adaylar:
+        try:
+            if eski.is_symlink() or not eski.is_dir():
+                continue
+            if simdi - _son_etkinlik(eski) < JOB_TIMEOUT_SECONDS * 2:
+                continue  # taze: hâlâ kullanılıyor olabilir
+            shutil.rmtree(eski, ignore_errors=True)
+            silinen.append(eski.name)
+        except OSError:
+            continue
+    if silinen and callable(log_ekle):
+        log_ekle(f"🧹 Eski kapak render klasörleri temizlendi ({len(silinen)}): {', '.join(silinen[:5])}")
+    return silinen
+
+
 def _eski_kalici_gorevleri_temizle(log_ekle=None):
     """Prune only terminal scheduler records older than the retention window."""
     scheduler, payload_store, _worker_id = _scheduler_components()
@@ -573,12 +612,44 @@ def _gerekirse_gecici_temizlik_yap(son_temizlik, log_ekle=None, simdi=None):
         return son_temizlik
     _eski_is_klasorlerini_temizle(log_ekle, simdi=simdi)
     _eski_orijinal_videolari_temizle(log_ekle, simdi=simdi)
+    _eski_onayli_kapak_klasorlerini_temizle(log_ekle, simdi=simdi)
     try:
         _eski_kalici_gorevleri_temizle(log_ekle)
     except Exception as exc:
         if callable(log_ekle):
             log_ekle(f"Kalıcı görev temizlik hatası (üretim etkilenmedi): {type(exc).__name__}: {exc}")
     return simdi
+
+
+def _kapasite_engeli():
+    """Yeni ağır üretim işi başlamadan önce disk ve inode rezervini kontrol eder.
+
+    Tek seferlik ve ucuz bir ölçümdür (iş başına birkaç statvfs); sürekli çalışan
+    bir izleme değildir ve render/FFmpeg akışına dokunmaz. Bu fonksiyon yalnızca
+    yeni iş BAŞLAMADAN çağrılır; çalışan üretim hiçbir koşulda yarıda kesilmez.
+
+    Dönüş: kullanıcıya gösterilecek engel mesajı ya da None (üretim başlayabilir).
+    Ölçüm yapılamazsa üretim sebepsiz yere engellenmez (fail-open); yalnızca log
+    yazılır. Rezerv değerleri core.disk_guard içinde VDS kapasitesine göre
+    oransal belirlenir.
+    """
+    yollar = [tempfile.gettempdir(), str(DATA_DIR)]
+    try:
+        durumlar = disk_guard.kapasite_kontrolu(yollar)
+    except Exception as exc:  # beklenmeyen ölçüm hatası: üretim durdurulmaz
+        log(f"Kapasite kontrolü yapılamadı (üretim etkilenmedi): {type(exc).__name__}: {exc}")
+        return None
+    engel = None
+    for durum in durumlar:
+        if durum.olculemedi:
+            log(f"Kapasite ölçülemedi ({durum.yol}): {durum.hata}; üretim engellenmedi.")
+            continue
+        if not durum.yeterli and engel is None:
+            log(f"Kapasite rezervi altında ({durum.yol}): boş alan {durum.bos_byte} bayt "
+                f"(rezerv {durum.rezerv_byte}), boş inode {durum.bos_inode} "
+                f"(rezerv {durum.rezerv_inode}); yeni üretim başlatılmadı.")
+            engel = disk_guard.engel_mesaji(durum)
+    return engel
 
 
 def _surec_grubunu_sonlandir(proc, bekleme=10):
@@ -905,6 +976,25 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
         send(task["chat_id"], "❌ Kuyruk kaydı bulundu ancak iş verisi okunamadı. Güvenlik için üretim başlatılmadı.")
         return
     job["chat_id"] = task["chat_id"]
+    # Yeni ağır üretim işi başlamadan önce disk/inode rezervi kontrol edilir.
+    # Rezervin altındaysa iş hiç başlatılmaz (çalışan üretim etkilenmez) ve
+    # kullanıcıya tek, anlaşılır bir mesaj gider; görev tekrar denenmez.
+    kapasite_engeli = _kapasite_engeli()
+    if kapasite_engeli:
+        log(f"Kapasite engeli: {task_id} başlatılmadı.")
+        scheduler.release(task_id, worker_id, task["lease_token"], retry=False,
+                          error="capacity_reserve_blocked")
+        bildirim = kapasite_engeli
+        if task.get("mode") == "MANUEL":
+            bildirim += (" Kontrollü oturum ve önceki onayların korundu; kaynak "
+                         "temizliğinden sonra aynı aşamadan güvenli biçimde devam edebilirsin.")
+        # Bildirim hatası görevi kilitli bırakmaz: görev yukarıda bırakıldı.
+        try:
+            send(task["chat_id"], bildirim)
+            delete_message(job.get("chat_id"), job.get("progress_message_id"))
+        except Exception as exc:
+            log(f"Kapasite engeli bildirimi gönderilemedi: {type(exc).__name__}: {exc}")
+        return
     if task.get("mode") == "MANUEL" and job.get("delivery_task_id"):
         ledger = DeliveryLedger(TASK_QUEUE_ROOT, str(job["delivery_task_id"]))
     if task.get("mode") == "MANUEL":
