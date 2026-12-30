@@ -273,7 +273,12 @@ def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log
     kesilecek_sure = max(0.0, ses_sure - hedef_sure)
     if kesilecek_sure > 0.05 and video_hiz <= MIN_VIDEO_YAVASLATMA + 1e-9:
         if kesilecek_sure <= MAKS_DONDURULMUS_UZATMA:
-            video_filtresi = f"{speed_filter},tpad=stop_mode=clone:stop_duration={kesilecek_sure + 0.5:.3f}"
+            # tpad, setpts'ten SONRA gelirse yavaşlatılmış PTS aralığı yüzünden
+            # stop_duration çıkış saniyesine karşılık gelmez (0.5x'te pratikte
+            # hiç kare eklenmez) ve video ses kuyruğundan erken biter. tpad'i
+            # setpts'ten ÖNCE uygula; girdi zamanındaki uzatma = çıkış uzatması × hız.
+            uzatma_saniye = (kesilecek_sure + 0.5) * video_hiz
+            video_filtresi = f"tpad=stop_mode=clone:stop_duration={uzatma_saniye:.3f},{speed_filter}"
             hedef_sure = ses_sure
             log_ekle(f"🎥 Video son kare dondurularak {kesilecek_sure:.1f}s uzatılıyor; ses kuyruğu (kapanış dahil) tamamen korunuyor.")
         else:
@@ -306,8 +311,14 @@ def video_ve_sesi_birlestir(video_yolu: str, ses_yolu: str, cikti_yolu: str, log
             log_ekle(f"🎬 FFmpeg render süresi: {render_suresi:.2f}s (başarısız)")
             return False
         log_ekle(f"🎬 FFmpeg render süresi: {render_suresi:.2f}s")
-        medya_raporu(cikti_yolu, "OUTPUT", log_ekle)
-        return os.path.exists(cikti_yolu) and os.path.getsize(cikti_yolu) > 0
+        cikti_bilgi = medya_raporu(cikti_yolu, "OUTPUT", log_ekle)
+        # Bozuk/boş çıktı başarı gibi sunulmasın (ek ffprobe çağrısı yok:
+        # medya_raporu zaten aynı bilgiyi ölçtü).
+        return (
+            os.path.exists(cikti_yolu)
+            and os.path.getsize(cikti_yolu) > 0
+            and cikti_bilgi.get("duration", 0.0) > 0
+        )
     except Exception as e:
         render_bitis = time.perf_counter()
         render_suresi = render_bitis - render_baslangic
