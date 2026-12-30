@@ -173,8 +173,18 @@ def engelleyen(durumlar) -> KapasiteDurumu | None:
     return None
 
 
-def engel_mesaji(durum: KapasiteDurumu) -> str:
-    """Rezerv altındaki durum için kullanıcıya gönderilecek anlaşılır mesaj."""
+VARSAYILAN_YONLENDIRME = (
+    "Disk/inode temizliğinden sonra videoyu veya metni tekrar gönderebilirsin."
+)
+
+
+def engel_mesaji(durum: KapasiteDurumu, *, yonlendirme: str | None = None) -> str:
+    """Rezerv altındaki durum için kullanıcıya gönderilecek anlaşılır mesaj.
+
+    `yonlendirme` verilmezse varsayılan (girdiyi yeniden gönder) metni eklenir.
+    MANUEL oturum gibi gerçek bir kurtarma yolu bulunan durumlarda çağıran taraf
+    kendi yönlendirmesini verir; böylece var olmayan bir imkân vaat edilmez.
+    """
     satirlar = []
     if durum.disk_yetersiz:
         satirlar.append(
@@ -188,6 +198,6 @@ def engel_mesaji(durum: KapasiteDurumu) -> str:
     ayrinti = "; ".join(satirlar) or "kaynak durumu bilinmiyor"
     return (
         "❌ Yeni üretim güvenli biçimde başlatılmadı: sunucuda yeterli kaynak kalmadı "
-        f"({ayrinti}). Çalışan işler durdurulmadı. Disk/inode temizliğinden sonra "
-        "videoyu veya metni tekrar gönderebilirsin."
+        f"({ayrinti}). Çalışan işler durdurulmadı. "
+        f"{VARSAYILAN_YONLENDIRME if yonlendirme is None else yonlendirme}"
     )

@@ -21,6 +21,7 @@ os.environ.setdefault("TELEGRAM_BOT_TOKEN", "123456789:test-only-token-value")
 os.environ.setdefault("GEMINI_API_KEY", "test-only-not-a-real-key")
 
 from core import disk_guard  # noqa: E402
+from core.session_manifest import SessionManifestStore  # noqa: E402
 from telegram import vds_bot  # noqa: E402
 
 GIB = 1024 ** 3
@@ -158,7 +159,10 @@ def _gorev_kos(monkeypatch, tmp_path, durumlar, mod="AUTO"):
     monkeypatch.setattr(vds_bot.disk_guard, "kapasite_kontrolu", lambda _yollar: tuple(durumlar))
     monkeypatch.setattr(vds_bot, "job_calistir",
                         lambda _job, lease_context=None: kayit["calisti"].append(lease_context) or 0)
-    monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_k: kayit["mesajlar"].append(text))
+    monkeypatch.setattr(vds_bot, "send",
+                        lambda _chat, text, **_k: kayit["mesajlar"].append(text) or {"message_id": 999})
+    monkeypatch.setattr(vds_bot, "_controlled_store",
+                        lambda: SessionManifestStore(tmp_path / "oturumlar"))
     monkeypatch.setattr(vds_bot, "delete_message", lambda _chat, _mid: kayit["silinen"].append(_mid))
 
     vds_bot._scheduled_task_run(
@@ -206,16 +210,19 @@ def test_inode_rezerv_altinda_yeni_is_guvenli_bicimde_engellenir(monkeypatch, tm
     assert kayit["birakilan"][0][1]["retry"] is False
 
 
-def test_manuel_gorevde_kapasite_engeli_oturumun_korundugunu_soyler(monkeypatch, tmp_path):
-    """MANUEL aşamada iş başlatılmaz ama kullanıcı oturumunun korunduğunu bilir."""
+def test_oturumsuz_manuel_gorevde_kapasite_engeli_kurtarma_vaat_etmez(monkeypatch, tmp_path):
+    """B-03: oturum henüz yoksa 'onaylar korundu' denmez; yeniden gönderim istenir."""
     engelli = disk_guard.KapasiteDurumu(
         yol="/tmp", bos_byte=1 * GIB, toplam_byte=40 * GIB,
         bos_inode=2_400_000, toplam_inode=2_600_000,
         rezerv_byte=3 * GIB, rezerv_inode=52_000,
     )
     kayit = _gorev_kos(monkeypatch, tmp_path, [engelli], mod="MANUEL")
+    mesaj = kayit["mesajlar"][0]
     assert kayit["calisti"] == [], "rezerv altında MANUEL aşama da başlatılmamalı"
-    assert "Kontrollü oturum" in kayit["mesajlar"][0]
+    assert "Kontrollü oturum ve önceki onayların korundu" not in mesaj
+    assert "henüz kontrollü oturum oluşmadı" in mesaj
+    assert "yeniden göndermen gerekir" in mesaj
     assert kayit["birakilan"][0][1]["error"] == "capacity_reserve_blocked"
 
 
