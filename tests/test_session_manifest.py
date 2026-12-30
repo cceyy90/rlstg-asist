@@ -557,6 +557,18 @@ def test_controlled_session_requires_hash_bound_story_text_and_cover_approvals(t
     session = _register_and_approve_text(store, session)
     session = store.transition(sid, session["revision"], "C_KUYRUKTA")
     session = store.transition(sid, session["revision"], "C_CALISIYOR")
+    with pytest.raises(InvalidTransition):
+        store.transition(sid, session["revision"], "KAPAK_BEKLIYOR")
+    threads_path = store._session_dir(sid) / "threads_state.json"
+    threads_path.write_text('{"threads_aciklamasi":"Threads"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "threads_state", threads_path)
+    qa_path = store._session_dir(sid) / "qa_state.json"
+    qa_path.write_text('{"overall":"PASS"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "qa_state", qa_path)
+    session = store.transition(sid, session["revision"], "THREADS_BEKLIYOR")
+    with pytest.raises(InvalidTransition):
+        store.transition(sid, session["revision"], "KAPAK_BEKLIYOR")
+    session = store.approve_threads(sid, session["revision"])
     session = store.transition(sid, session["revision"], "KAPAK_BEKLIYOR")
 
     with pytest.raises(InvalidTransition):
@@ -615,6 +627,15 @@ def test_story_and_cover_approvals_survive_harmless_activity_touches(tmp_path):
     session = _register_and_approve_text(store, session)
     session = store.transition(sid, session["revision"], "C_KUYRUKTA")
     session = store.transition(sid, session["revision"], "C_CALISIYOR")
+    threads_path = store._session_dir(sid) / "threads_state.json"
+    threads_path.write_text('{"threads_aciklamasi":"Threads"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "threads_state", threads_path)
+    qa_path = store._session_dir(sid) / "qa_state.json"
+    qa_path.write_text('{"overall":"PASS"}', encoding="utf-8")
+    session = store.register_artifact(sid, session["revision"], "qa_state", qa_path)
+    session = store.transition(sid, session["revision"], "THREADS_BEKLIYOR")
+    session = store.approve_threads(sid, session["revision"])
+    session = store.touch_user_activity(sid, session["revision"])
     session = store.transition(sid, session["revision"], "KAPAK_BEKLIYOR")
 
     cover_path = store._session_dir(sid) / "cover.json"
@@ -747,7 +768,13 @@ def test_controlled_pipeline_holds_tts_and_render_behind_user_approvals(tmp_path
              patch("core.controlled_pipeline.pipeline_core._kapak_qa_adayi", return_value={"ust": "TEST KAPAK", "alt": "Alt başlık", "vurgu": ""}), \
              patch("core.controlled_pipeline.pipeline_core.KAPAK_AKTIF", True), \
              patch("core.controlled_pipeline.pipeline_core.kapak_hazirla", side_effect=fake_cover):
-            cover_result = flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
+            threads_result = flow.run_audio_qa_cover(sid, router, reserve_bytes=0)
+            assert threads_result["manifest"]["status"] == "THREADS_BEKLIYOR"
+            assert threads_result["threads_review"] is True
+            assert threads_result["threads_state"] == threads_state
+            threads_hash = threads_result["manifest"]["artifacts"]["threads_state"]["sha256"]
+            flow.approve_threads(sid, threads_result["manifest"]["revision"], threads_hash)
+            cover_result = flow.prepare_cover_after_threads_approval(sid, router)
         assert len(agentic.call_args_list) == tts_calls_before_resume
         assert cover_result["manifest"]["status"] == "KAPAK_BEKLIYOR"
         assert cover_result["cover"]["reels_state_hash"] == cover_result["manifest"]["artifacts"]["reels_state"]["sha256"]
@@ -1019,7 +1046,9 @@ def test_cover_note_regenerates_titles_and_rechecks_qa_without_rebuilding_audio(
         for name in ("tts_audio", "reels_state", "duo_plan", "duo_script", "caption_state", "threads_state")
     }}
     flow._register_json(sid, "production_context", context)
-    session = store.transition(sid, store.read(sid)["revision"], "KAPAK_BEKLIYOR")
+    session = store.transition(sid, store.read(sid)["revision"], "THREADS_BEKLIYOR")
+    session = store.approve_threads(sid, session["revision"])
+    session = store.transition(sid, session["revision"], "KAPAK_BEKLIYOR")
 
     new_reels = {"kapak_basliklari": [{"ust": "YENİ BAŞLIK", "alt": "Not dikkate alındı"}]}
     qa = {"overall": "PASS", "qa_unavailable": False}

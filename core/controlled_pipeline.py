@@ -227,7 +227,53 @@ class ControlledPipeline:
         ):
             raise SessionError(f"Güncel {approval_key} onayı doğrulanamadı.")
 
+    def _require_threads_approval(self, manifest: dict[str, Any]) -> None:
+        """Require a Threads approval bound to the current threads/QA artifacts."""
+        approval = (manifest.get("approvals") or {}).get("threads")
+        artifact_hash = approval.get("artifact_hash") if isinstance(approval, dict) else None
+        record = (manifest.get("artifacts") or {}).get("threads_state")
+        qa_record = (manifest.get("artifacts") or {}).get("qa_state")
+        if (
+            not approval
+            or approval.get("approved") is not True
+            or approval.get("input_hash") != manifest.get("input_hash")
+            or approval.get("artifact_name") != "threads_state"
+            or not isinstance(record, dict)
+            or record.get("sha256") != artifact_hash
+            or approval.get("qa_state_hash") != (qa_record or {}).get("sha256")
+            or self.store._verified_named_artifact(manifest, "threads_state", artifact_hash) != "threads_state"
+            or self.store._verified_named_artifact(
+                manifest, "qa_state", approval.get("qa_state_hash")
+            ) != "qa_state"
+        ):
+            raise SessionError("Güncel Threads onayı doğrulanamadı.")
+
+    def _has_valid_threads_approval(self, manifest: dict[str, Any]) -> bool:
+        try:
+            self._require_threads_approval(manifest)
+        except SessionError:
+            return False
+        return True
+
+    def _threads_gate_satisfied(self, manifest: dict[str, Any]) -> bool:
+        """Threads gate for cover/render, with a bounded legacy migration path.
+
+        Sessions created after this gate require a hash-bound Threads
+        approval. A session that already reached the cover stage before the
+        gate existed has no Threads approval record at all; the store-level
+        transition guards make it impossible for a post-gate session to
+        re-enter KAPAK_BEKLIYOR/E_* without an approval, so only those
+        pre-gate sessions are grandfathered here.
+        """
+        approval = (manifest.get("approvals") or {}).get("threads")
+        if approval:
+            self._require_threads_approval(manifest)
+            return True
+        return manifest.get("status") in {"KAPAK_BEKLIYOR", "E_KUYRUKTA", "E_CALISIYOR"}
+
     def _verify_cover_binding(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        if not self._threads_gate_satisfied(manifest):
+            raise SessionError("Kapak onayı öncesi Threads onayı doğrulanamadı.")
         cover = self._load_json(manifest["session_id"], "cover")
         qa_record = (manifest.get("artifacts") or {}).get("qa_state")
         qa_hash = cover.get("qa_state_hash")
@@ -431,7 +477,7 @@ class ControlledPipeline:
         manifest = self.store.update_stage_feedback(session_id, manifest["revision"], "story", note)
         manifest = self.store.invalidate_artifacts(
             session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
-            approvals=["text", "cover"],
+            approvals=["text", "cover", "threads"],
         )
         video_state = self._load_json(session_id, "video_state")
         fact_state = self._load_json(session_id, "fact_state")
@@ -500,7 +546,7 @@ class ControlledPipeline:
         )
         manifest = self.store.invalidate_artifacts(
             session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
-            approvals=["text", "cover"],
+            approvals=["text", "cover", "threads"],
         )
         previous_editorial_path = self._artifact_path(manifest, "editorial_state")
         manifest = self._register_json(session_id, "editorial_state", editorial)
@@ -612,7 +658,7 @@ class ControlledPipeline:
                 # replacement checkpoint exists; failed model calls remain recoverable.
                 manifest = self.store.invalidate_artifacts(
                     session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
-                    approvals=["text", "cover"],
+                    approvals=["text", "cover", "threads"],
                 )
             manifest = self._register_json(session_id, "script_checkpoint", checkpoint)
             manifest = self._register_json(session_id, "reels_state", reels_state)
@@ -702,7 +748,7 @@ class ControlledPipeline:
                       "yorum_tetikleyici_soru": prepared_script.get("yorum_tetikleyici_soru") or ""}
         manifest = self.store.invalidate_artifacts(
             session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
-            approvals=["text", "cover"],
+            approvals=["text", "cover", "threads"],
         )
         manifest = self.store.clear_stage_feedback(session_id, manifest["revision"], "script")
         if manifest["status"] == "QA_KALDI":
@@ -825,15 +871,19 @@ class ControlledPipeline:
                         error="Kayıtlı QA paketi PASS koşullarını karşılamıyor; render kapalı.",
                     )
                     return {"manifest": manifest, "qa_pass": False, "qa_state": recovered_qa}
-                try:
-                    existing_cover = self._load_json(session_id, "cover")
-                except SessionError:
-                    existing_cover = None
-                if existing_cover is not None:
-                    self._verify_cover_binding(current_manifest)
-                    manifest = self.store.transition(session_id, current_manifest["revision"], "KAPAK_BEKLIYOR")
-                    return {"manifest": manifest, "qa_pass": True, "cover": existing_cover}
-                return self._prepare_cover_approval(session_id, router, current_manifest, log)
+                # The recovered QA package is complete and PASS, but the
+                # Threads review gate still comes first: never prepare the
+                # cover (or render) from a Threads text the user has not
+                # seen. Recovery therefore resumes at THREADS_BEKLIYOR with
+                # the durable artifacts intact and no TTS/QA re-run.
+                manifest = self.store.transition(
+                    session_id, current_manifest["revision"], "THREADS_BEKLIYOR",
+                )
+                return {
+                    "manifest": manifest, "qa_pass": True, "threads_review": True,
+                    "threads_state": self._load_json(session_id, "threads_state"),
+                    "qa_state": recovered_qa,
+                }
 
             metadata = manifest.get("metadata") or {}
             video_state = self._load_json(session_id, "video_state")
@@ -1009,7 +1059,17 @@ class ControlledPipeline:
                     "supported_targets": list(supported_targets) if type(supported_targets) is list else [],
                     "failing_checks": failing_checks,
                 }
-            return self._prepare_cover_approval(session_id, router, manifest, log)
+            # QA PASS commits the Threads text to the review gate. The cover
+            # is prepared only after the user approves this exact artifact
+            # (see prepare_cover_after_threads_approval), so a Threads
+            # regeneration never invalidates an already-approved cover.
+            manifest = self.store.transition(
+                session_id, manifest["revision"], "THREADS_BEKLIYOR",
+            )
+            return {
+                "manifest": manifest, "qa_pass": True, "threads_review": True,
+                "threads_state": threads_state, "qa_state": qa_state,
+            }
         except Exception as exc:
             cancel_future = getattr(threads_future, "cancel", None)
             if callable(cancel_future):
@@ -1116,6 +1176,286 @@ class ControlledPipeline:
         manifest = self._register_json(session_id, "production_context", context)
         manifest = self._register_json(session_id, "qa_state", qa_state)
         return self._prepare_cover_approval(session_id, router, manifest, log, refresh=True)
+
+    @staticmethod
+    def _threads_alternatives(threads_state: Any) -> list[str]:
+        """Extract selectable alternative texts when the artifact carries any.
+
+        The current Threads producer emits a single ``threads_aciklamasi``
+        and no alternatives; this only reads an alternatives list if a
+        future/manual artifact provides one. It never invents alternatives.
+        """
+        if not isinstance(threads_state, dict):
+            return []
+        raw = threads_state.get("alternatives") or threads_state.get("threads_alternatifleri") or []
+        if not isinstance(raw, list):
+            return []
+        texts: list[str] = []
+        for item in raw:
+            if isinstance(item, dict):
+                value = item.get("threads_aciklamasi") or item.get("text") or ""
+            else:
+                value = item
+            value = str(value or "").strip()
+            if value:
+                texts.append(value)
+        return texts
+
+    def _threads_review_artifacts(self, session_id: str, manifest: dict[str, Any]):
+        """Load the durable Threads/QA pair; QA must be bound to this Threads hash."""
+        threads_state = self._load_json(session_id, "threads_state")
+        try:
+            qa_state = self._load_json(session_id, "qa_state")
+        except SessionError:
+            qa_state = None
+        package = self._load_verified_qa_package(session_id, manifest)
+        qa_pass = package is not None and self._qa_state_passed(package[1])
+        return threads_state, qa_state, qa_pass
+
+    def threads_review_package(self, session_id: str) -> dict[str, Any]:
+        """Return the exact durable Threads text awaiting review (no generation)."""
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "THREADS_BEKLIYOR":
+            raise InvalidTransition("Threads inceleme paketi yalnız Threads onay aşamasında açılır.")
+        threads_state, qa_state, qa_pass = self._threads_review_artifacts(session_id, manifest)
+        return {
+            "manifest": manifest, "qa_pass": qa_pass, "qa_state": qa_state,
+            "threads_state": threads_state,
+            "alternatives": self._threads_alternatives(threads_state),
+        }
+
+    def _apply_threads_candidate(
+        self, session_id: str, router, candidate_threads: Any, model_threads: Any,
+        qa_note: str, log, *, clear_threads_feedback: bool = False,
+    ) -> dict[str, Any]:
+        """QA one Threads candidate against the preserved audio package.
+
+        Mirrors the reevaluate_cover integrity rule: the candidate (and its
+        QA result) are registered only when QA passes. On QA failure the
+        previously reviewed Threads artifact and its QA package stay intact
+        in the manifest, so the text shown to the user, the text that can
+        be approved, and the QA result always describe the same content.
+        The Threads approval itself is invalidated by the caller before
+        this runs, so no stale approval can cover the new candidate.
+        TTS audio and any render artifact are never touched here.
+        """
+        log = self._log(log)
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "THREADS_BEKLIYOR":
+            raise InvalidTransition("Threads yeniden üretimi yalnız Threads onay aşamasında çalışır.")
+        if not isinstance(candidate_threads, dict) or not str(
+            candidate_threads.get("threads_aciklamasi") or ""
+        ).strip():
+            raise SessionError("Yeni Threads metni boş; önceki metin korundu.")
+        metadata = manifest.get("metadata") or {}
+        video_state = self._load_json(session_id, "video_state")
+        fact_state = self._load_json(session_id, "fact_state")
+        editorial_state = self._load_json(session_id, "editorial_state")
+        reels_state = self._load_json(session_id, "reels_state")
+        duo_plan = self._load_json(session_id, "duo_plan")
+        duo_script = self._load_json(session_id, "duo_script")
+        caption_state = self._load_json(session_id, "caption_state")
+        previous_threads = self._load_json(session_id, "threads_state")
+        context = self._load_json(session_id, "production_context")
+        # The preserved TTS artifact is a hard precondition: Threads work
+        # must never fall back to producing audio again.
+        audio_path = self._artifact_path(manifest, "tts_audio")
+        previous_qa: dict[str, Any] = {}
+        try:
+            loaded_qa = self._load_json(session_id, "qa_state")
+            if isinstance(loaded_qa, dict):
+                previous_qa = loaded_qa
+        except SessionError:
+            previous_qa = {}
+        previous_provenance = previous_qa.get("social_asset_provenance") or {}
+        caption_state, candidate_threads = pipeline_core._otv_sosyal_kilitle(
+            reels_state, caption_state, candidate_threads, fact_state, log,
+        )
+        if not str((candidate_threads or {}).get("threads_aciklamasi") or "").strip():
+            raise SessionError("Yeni Threads metni ÖTV kilidi sonrasında boş kaldı; önceki metin korundu.")
+        social_provenance = {
+            "caption": previous_provenance.get("caption") or pipeline_core._social_producer_info(
+                "caption", context.get("model_caption") or "agentic",
+            ),
+            "threads": pipeline_core._social_producer_info("threads", model_threads),
+        }
+        qa_notes = "\n\n".join(filter(None, [
+            str(metadata.get("production_notes") or ""),
+            (f"KULLANICININ THREADS YENİDEN DEĞERLENDİRME NOTU:\n{qa_note}") if qa_note else "",
+        ]))
+        qa_state, _qa_model = pipeline_core._qa_calistir(
+            router, video_state, fact_state, editorial_state, reels_state,
+            caption_state, candidate_threads, float(metadata["sure_saniye"]), log,
+            duo_plan, duo_script, metadata.get("content_tone") or "dengeli",
+            kullanici_notu=qa_notes, social_provenance=social_provenance,
+        )
+        qa_state = pipeline_core._otv_qa_zorla(
+            qa_state, reels_state, caption_state, candidate_threads, fact_state, log,
+        )
+        expected_mode = pipeline_core._beklenen_gercek_mod(duo_plan, duo_script)
+        qa_state = pipeline_core._solo_duo_qa_korumasini_uygula(qa_state, expected_mode, log)
+        overall, supported_targets, failing_checks = pipeline_core._qa_sonucunu_coz(
+            qa_state, reels_state, float(metadata["sure_saniye"]), log,
+            str(audio_path), expected_mode=expected_mode,
+        )
+        qa_state = dict(pipeline_core._object_state_or_empty(qa_state))
+        qa_state.setdefault("social_asset_provenance", social_provenance)
+        qa_state["overall"] = overall
+        qa_state["regeneration_targets"] = (
+            supported_targets if type(supported_targets) is list
+            else ["QA_INVALID_REGENERATION_TARGETS"]
+        )
+        qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
+        qa_pass = self._qa_state_passed(qa_state)
+        if qa_pass:
+            reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(reels_state, qa_state)
+        if not qa_pass:
+            return {
+                "manifest": self.store.read(session_id), "qa_pass": False,
+                "qa_state": qa_state, "threads_state": previous_threads,
+                "alternatives": self._threads_alternatives(previous_threads),
+                "supported_targets": list(supported_targets) if type(supported_targets) is list else [],
+                "failing_checks": failing_checks,
+            }
+        manifest = self._register_json(session_id, "reels_state", reels_state)
+        manifest = self._register_json(session_id, "caption_state", caption_state)
+        manifest = self._register_json(session_id, "threads_state", candidate_threads)
+        context = dict(context) if isinstance(context, dict) else {}
+        context["model_threads"] = model_threads
+        context["social_asset_provenance"] = social_provenance
+        context["qa_dependencies"] = {
+            name: manifest["artifacts"][name]["sha256"]
+            for name in (
+                "tts_audio", "reels_state", "duo_plan", "duo_script",
+                "caption_state", "threads_state",
+            )
+        }
+        # QA is registered last and acts as the complete-package marker,
+        # exactly as in the initial C stage.
+        manifest = self._register_json(session_id, "production_context", context)
+        manifest = self._register_json(session_id, "qa_state", qa_state)
+        if clear_threads_feedback:
+            manifest = self.store.clear_stage_feedback(
+                session_id, manifest["revision"], "threads",
+            )
+        return {
+            "manifest": manifest, "qa_pass": True, "threads_state": candidate_threads,
+            "alternatives": self._threads_alternatives(candidate_threads),
+            "model_threads": model_threads,
+        }
+
+    def reevaluate_threads(self, session_id: str, router, note: str, log=None) -> dict[str, Any]:
+        """Regenerate only Threads from user feedback and re-run QA on it.
+
+        The preserved TTS artifact (and any not-yet-rendered state) is
+        reused as-is: this method never calls the TTS-capable agentic
+        pipeline and never renders. The previous Threads approval is
+        invalidated before generation so it cannot cover new content.
+        """
+        log = self._log(log)
+        note = str(note or "").strip()
+        if not note:
+            raise ValueError("Threads yeniden üretim notu boş olamaz.")
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "THREADS_BEKLIYOR":
+            raise InvalidTransition("Threads notu yalnız Threads onay aşamasında gönderilebilir.")
+        # Invalidate-before-generate: even a failed regeneration must not
+        # leave the previous approval usable for unseen new content.
+        manifest = self.store.update_stage_feedback(
+            session_id, manifest["revision"], "threads", note,
+        )
+        metadata = manifest.get("metadata") or {}
+        video_state = self._load_json(session_id, "video_state")
+        fact_state = self._load_json(session_id, "fact_state")
+        editorial_state = self._load_json(session_id, "editorial_state")
+        new_threads, model_threads = pipeline_core._threads_calistir(
+            router, video_state, fact_state, editorial_state, log,
+            metadata.get("content_tone") or "dengeli",
+            qa_geri_bildirimi=note,
+            kullanici_notu=metadata.get("production_notes") or "",
+        )
+        if not isinstance(new_threads, dict) or not str(
+            new_threads.get("threads_aciklamasi") or ""
+        ).strip():
+            raise SessionError("Threads modeli geçerli bir metin üretmedi; önceki metin korundu.")
+        return self._apply_threads_candidate(
+            session_id, router, new_threads, model_threads, note, log,
+            clear_threads_feedback=True,
+        )
+
+    def select_threads_alternative(self, session_id: str, router, index: int, log=None) -> dict[str, Any]:
+        """Select a carried alternative, then re-run QA exactly like a regeneration."""
+        log = self._log(log)
+        if type(index) is not int:
+            raise ValueError("Threads alternatifi indeksi tam sayı olmalı.")
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "THREADS_BEKLIYOR":
+            raise InvalidTransition("Threads alternatifi yalnız Threads onay aşamasında seçilebilir.")
+        threads_state = self._load_json(session_id, "threads_state")
+        alternatives = self._threads_alternatives(threads_state)
+        if index < 0 or index >= len(alternatives):
+            raise ValueError("Seçilen Threads alternatifi bulunamadı.")
+        # The previous approval must not cover the selected content.
+        self.store.invalidate_artifacts(
+            session_id, manifest["revision"], [], approvals=["threads"],
+        )
+        candidate = pipeline_core._threads_state_normalize(alternatives[index])
+        return self._apply_threads_candidate(
+            session_id, router, candidate, "alternative", "", log,
+        )
+
+    def approve_threads(self, session_id: str, expected_revision: int, threads_hash: str) -> dict[str, Any]:
+        """Approve the exact Threads artifact currently awaiting review.
+
+        The supplied hash must be the current ``threads_state`` artifact
+        and the verified QA package bound to it must PASS; a callback for
+        a superseded generation is rejected here even if it reaches core.
+        """
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "THREADS_BEKLIYOR":
+            raise InvalidTransition("Threads yalnız onay bekleme durumunda onaylanabilir.")
+        record = (manifest.get("artifacts") or {}).get("threads_state")
+        current_hash = record.get("sha256") if isinstance(record, dict) else None
+        if not current_hash or str(threads_hash or "") != current_hash:
+            raise SessionError("Bu Threads onayı eski veya değişmiş içeriğe ait; güncel metni onayla.")
+        package = self._load_verified_qa_package(session_id, manifest)
+        if package is None or not self._qa_state_passed(package[1]):
+            raise SessionError("Güncel Threads metni için PASS vermiş QA paketi doğrulanamadı.")
+        return self.store.approve_threads(session_id, expected_revision)
+
+    def prepare_cover_after_threads_approval(
+        self, session_id: str, router, log=None,
+    ) -> dict[str, Any]:
+        """Prepare the cover only after the current Threads approval verifies."""
+        log = self._log(log)
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "THREADS_BEKLIYOR":
+            raise InvalidTransition("Kapak hazırlığı yalnız Threads onay aşamasından sonra çalışır.")
+        self._require_threads_approval(manifest)
+        package = self._load_verified_qa_package(session_id, manifest)
+        if package is None or not self._qa_state_passed(package[1]):
+            raise SessionError("Kapak hazırlığı için güncel QA paketi doğrulanamadı.")
+        try:
+            existing_cover = self._load_json(session_id, "cover")
+            self._verify_cover_binding(manifest)
+        except SessionError:
+            existing_cover = None
+        if existing_cover is not None:
+            manifest = self.store.transition(
+                session_id, manifest["revision"], "KAPAK_BEKLIYOR",
+            )
+            return {
+                "manifest": manifest, "qa_pass": True, "cover": existing_cover,
+                "reels_state": self._load_json(session_id, "reels_state"),
+                "qa_state": package[1],
+            }
+        return self._prepare_cover_approval(session_id, router, manifest, log)
 
     def approve_cover(self, session_id: str, expected_revision: int) -> dict[str, Any]:
         manifest = self.store.read(session_id)

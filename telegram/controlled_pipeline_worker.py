@@ -220,6 +220,47 @@ def _existing_render_package(flow, session_id, manifest, log):
     return None
 
 
+def _threads_text(result):
+    threads_state = result.get("threads_state") or {}
+    text = str(threads_state.get("threads_aciklamasi") or "").strip()
+    lines = ["🧵 THREADS ONAYI", ""]
+    if text:
+        lines.extend([text, ""])
+    else:
+        lines.extend(["Threads metni boş; onaylanamaz.", ""])
+    alternatives = result.get("alternatives") or []
+    if alternatives:
+        lines.append("Alternatifler:")
+        for index, item in enumerate(alternatives[:5], 1):
+            lines.append(f"{index}. {item}")
+        lines.append("")
+    if not result.get("qa_pass", True):
+        lines.append("⚠️ Bu metin için güncel QA PASS bulunamadı; onay kapalı.")
+    return "\n".join(lines).strip()
+
+
+def _send_threads_review(chat_id, result, session_id, store=None,
+                         delivery_key="controlled_stage_C"):
+    """Send the exact durable Threads artifact with its hash-bound buttons."""
+    if store is None:
+        from core.session_manifest import SessionManifestStore
+        store = SessionManifestStore()
+    approval_manifest = store.read(session_id)
+    token = _approval_token(approval_manifest, "threads_state")
+    rows = []
+    if result.get("qa_pass", True):
+        rows.append([_button("✅ Threads'i onayla", "threads_ok", session_id, token)])
+    rows.append([_button("🤖 Notla yeniden üret", "threads_ai", session_id)])
+    alternatives = result.get("alternatives") or []
+    for index in range(min(len(alternatives), 5)):
+        pick = f"ctl:thr_pick:{session_id}:{token}:{index}"
+        if len(pick.encode("utf-8")) > 64:
+            continue
+        rows.append([{"text": f"{index + 1}. alternatifi seç", "callback_data": pick}])
+    keyboard = {"inline_keyboard": rows}
+    _send_long_text(chat_id, _threads_text(result), keyboard, delivery_key=delivery_key)
+
+
 def _send_cover(chat_id, result, session_id, store=None):
     from telegram.telegram_pipeline_worker import _delivery_context, _delivery_initialize_assets, _tracked_telegram_request
 
@@ -372,8 +413,62 @@ def _main():
         return
 
     if stage == "C":
+        if action == "threads_review":
+            # Delivery-only resend of the durable review package: no Threads,
+            # TTS, QA or render work is repeated here.
+            result = flow.threads_review_package(session_id)
+            if not result.get("qa_pass", True):
+                _tracked_send(chat_id, "❌ Threads metni için güncel QA PASS bulunamadı. Onay kapalı; notla yeniden üretebilirsin.",
+                              {"inline_keyboard": [[_button("🤖 Threads'i notla yeniden üret", "threads_ai", session_id)]]}, stage_key)
+            else:
+                _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
+            return
+        if action in {"threads_ai", "threads_pick"}:
+            if action == "threads_ai":
+                result = flow.reevaluate_threads(session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log)
+            else:
+                result = flow.select_threads_alternative(
+                    session_id, router, int(os.environ.get("CONTROLLED_NOTE", "")), log,
+                )
+            if not result.get("qa_pass", True):
+                # Keep-old-on-QA-fail: the message below re-offers approval
+                # only for the unchanged previous text (its QA still
+                # passes); the rejected candidate was never registered.
+                current = store.read(session_id)
+                keyboard_rows = [[_button("🤖 Threads'i yeni notla yeniden üret", "threads_ai", session_id)]]
+                try:
+                    previous = flow.threads_review_package(session_id)
+                    if previous.get("qa_pass", True):
+                        keyboard_rows.insert(0, [_button(
+                            "✅ Önceki Threads metnini onayla", "threads_ok", session_id,
+                            _approval_token(current, "threads_state"),
+                        )])
+                except Exception:
+                    pass
+                _tracked_send(chat_id, "❌ Yeni Threads QA kontrolünden geçmedi; önceki metin ve QA sonucu korundu. Önceki metni onaylayabilir veya başka bir notla yeniden üretebilirsin; render kapalı.",
+                              {"inline_keyboard": keyboard_rows}, stage_key)
+            else:
+                _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
+            return
+        if action == "cover_prepare":
+            result = flow.prepare_cover_after_threads_approval(session_id, router, log)
+            _send_cover(chat_id, result, session_id, store=store)
+            return
         if action == "cover_ai":
             result = flow.reevaluate_cover(session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log)
+        elif action == "audio_qa_cover" and manifest.get("status") == "THREADS_BEKLIYOR":
+            current = store.read(session_id)
+            if flow._has_valid_threads_approval(current):
+                result = flow.prepare_cover_after_threads_approval(session_id, router, log)
+                _send_cover(chat_id, result, session_id, store=store)
+            else:
+                result = flow.threads_review_package(session_id)
+                if not result.get("qa_pass", True):
+                    _tracked_send(chat_id, "❌ Threads metni için güncel QA PASS bulunamadı. Onay kapalı; notla yeniden üretebilirsin.",
+                                  {"inline_keyboard": [[_button("🤖 Threads'i notla yeniden üret", "threads_ai", session_id)]]}, stage_key)
+                else:
+                    _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
+            return
         elif action == "audio_qa_cover" and manifest.get("status") in {"KAPAK_BEKLIYOR", "QA_KALDI"}:
             qa_state = flow._load_json(session_id, "qa_state")
             if flow._qa_state_passed(qa_state):
@@ -392,6 +487,9 @@ def _main():
                                   _button("🤖 Senaryoyu notla düzelt", "script_ai", session_id),
                                   _button("✍️ Senaryoyu elle düzenle", "script_manual", session_id),
                               ]]}, stage_key)
+            return
+        if result.get("threads_review"):
+            _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
             return
         _send_cover(chat_id, result, session_id, store=store)
         return
