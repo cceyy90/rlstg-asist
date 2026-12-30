@@ -14,6 +14,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+# The cover photo has its own ledger asset: a delivered stage-C *text*
+# (Threads/QA/title messages share ``controlled_stage_C``) must never prove
+# that the preview photo reached Telegram, and vice versa. The parent
+# worker additionally requires the manifest delivery record before it
+# completes a task whose photo was delivered.
+COVER_PREVIEW_KEY = "controlled_cover_preview"
+
+
 def _token():
     return os.environ["TELEGRAM_BOT_TOKEN"]
 
@@ -203,7 +211,8 @@ def _existing_render_package(flow, session_id, manifest, log):
     try:
         # Reuse only while the original cover approval, QA binding and story context remain valid.
         flow._require_artifact_approval(manifest, "cover", "cover")
-        flow._verify_cover_binding(manifest)
+        legacy_continuation = flow._legacy_cover_continuation_ok(manifest)
+        flow._verify_cover_binding(manifest, allow_legacy=legacy_continuation)
         story = flow._load_json(session_id, "story")
         flow._verify_story_context(manifest, story)
         qa_state = flow._load_json(session_id, "qa_state")
@@ -322,14 +331,14 @@ def _send_cover(chat_id, result, session_id, store=None):
     image_path = paths["cover_preview_jpg"]
     context = _delivery_context()
     if context:
-        _delivery_initialize_assets({"controlled_stage_C": "pending"})
+        _delivery_initialize_assets({COVER_PREVIEW_KEY: "pending"})
         with image_path.open("rb") as handle:
             _tracked_telegram_request(
                 "sendPhoto",
                 data={"chat_id": chat_id, "caption": text[:900],
                       "reply_markup": json.dumps(keyboard, ensure_ascii=False)},
                 files={"photo": (image_path.name, handle, "image/jpeg")},
-                delivery_key="controlled_stage_C",
+                delivery_key=COVER_PREVIEW_KEY,
             )
     else:
         with image_path.open("rb") as handle:
@@ -339,27 +348,82 @@ def _send_cover(chat_id, result, session_id, store=None):
     return {"jpg_sha256": jpg_hash, "png_sha256": png_hash}
 
 
+def _record_cover_preview_with_retry(flow, session_id, jpg_sha256, png_sha256):
+    """Persist the delivery record for an already-sent photo, bounded retries.
+
+    Photo delivery and the manifest record are separate success conditions:
+    a transient write failure (revision conflict from a concurrent
+    callback, a brief local I/O error) is retried against a fresh manifest
+    read without ever resending the photo. Persistent failure raises so
+    the stage task stays incomplete and the parent offers the explicit
+    ``cov_review`` recovery path.
+    """
+    import time
+
+    from core.session_manifest import RevisionConflict
+
+    last_exc = None
+    for attempt in range(3):
+        try:
+            return flow.record_cover_preview_delivery(
+                session_id, jpg_sha256, png_sha256,
+            )
+        except (RevisionConflict, OSError) as exc:
+            last_exc = exc
+            if attempt == 2:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+    raise last_exc  # pragma: no cover - loop always returns or raises
+
+
 def _send_cover_and_record(flow, chat_id, result, session_id, store=None):
     """Send the preview photo, then persist the delivery record.
 
     If sending fails, nothing is recorded and no approval is possible. If
-    sending succeeds but the manifest write fails, the exception surfaces
-    and recovery (same-task ledger retry or explicit resend) records the
-    same hashes without relying on a duplicate photo.
+    the ledger already proves this task delivered the photo (scheduler
+    retry of the same task), the photo is not resent; only the missing
+    manifest record is completed with the exact sent hashes. If sending
+    succeeds but the manifest write still fails after bounded retries, the
+    exception surfaces so the task does not complete on the photo alone.
     """
+    from telegram.telegram_pipeline_worker import _delivery_context
+
+    cover = result.get("cover") or {}
+    preview = cover.get("visual_preview") or {}
+    expected = {
+        "jpg_sha256": str(preview.get("jpg_sha256") or ""),
+        "png_sha256": str(preview.get("png_sha256") or ""),
+    }
+    if _stage_output_already_delivered(_delivery_context(), COVER_PREVIEW_KEY):
+        if not expected["jpg_sha256"] or not expected["png_sha256"]:
+            raise RuntimeError(
+                "Kapak fotoğrafı teslim edilmiş ancak gönderilen görselin "
+                "özetleri doğrulanamadı; kayıt tamamlanamadı."
+            )
+        _record_cover_preview_with_retry(
+            flow, session_id, expected["jpg_sha256"], expected["png_sha256"],
+        )
+        return expected
     sent = _send_cover(chat_id, result, session_id, store=store)
-    flow.record_cover_preview_delivery(
-        session_id, sent["jpg_sha256"], sent["png_sha256"],
+    _record_cover_preview_with_retry(
+        flow, session_id, sent["jpg_sha256"], sent["png_sha256"],
     )
     return sent
 
 
 def _record_delivered_cover_preview(flow, session_id):
-    """Recovery: ledger says stage C delivered; complete the manifest record."""
-    try:
-        flow.record_cover_preview_delivery(session_id)
-    except Exception as exc:
-        print(f"Kapak önizleme teslim kaydı kurtarılamadı: {type(exc).__name__}: {exc}", flush=True)
+    """Recovery: this task's ledger delivered the photo; complete the record.
+
+    Hashes come from the current durable cover package and are verified
+    against the registered preview artifacts by core before anything is
+    written. Failures propagate: without the manifest record the task must
+    not be reported as delivered.
+    """
+    package = flow.cover_review_package(session_id)
+    _record_cover_preview_with_retry(
+        flow, session_id,
+        package["preview_jpg_sha256"], package["preview_png_sha256"],
+    )
 
 
 def _cover_titles_text(package):
@@ -445,12 +509,15 @@ def _main():
     if manifest.get("chat_id") != str(chat_id):
         raise RuntimeError("Kontrollü oturum bu Telegram sohbetine ait değil.")
     stage_key = f"controlled_stage_{stage}"
+    if stage == "C" and _stage_output_already_delivered(delivery_context, COVER_PREVIEW_KEY):
+        # This task's tracked photo already reached Telegram; if a previous
+        # attempt crashed before the manifest delivery record was written,
+        # complete that record now (bounded retry, explicit hashes) without
+        # resending. A delivered stage-C *text* proves nothing about the
+        # photo, so the two ledger assets are checked separately.
+        _record_delivered_cover_preview(flow, session_id)
+        return
     if stage in {"A", "B", "C"} and _stage_output_already_delivered(delivery_context, stage_key):
-        if stage == "C":
-            # The tracked photo already reached Telegram in this task; if a
-            # previous attempt crashed before the manifest delivery record
-            # was written, complete that record now without resending.
-            _record_delivered_cover_preview(flow, session_id)
         return
 
     if stage == "A":

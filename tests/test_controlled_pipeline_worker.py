@@ -142,8 +142,11 @@ def test_stage_e_delivery_retry_reuses_existing_final_video_without_rendering(tm
         def _require_artifact_approval(self, *_args):
             return None
 
-        def _verify_cover_binding(self, *_args):
+        def _verify_cover_binding(self, *_args, **_kwargs):
             return None
+
+        def _legacy_cover_continuation_ok(self, _manifest):
+            return False
 
         def _verify_story_context(self, *_args):
             return None
@@ -194,7 +197,8 @@ def test_stage_e_reuse_transitions_real_manifest_to_delivery_ready(tmp_path):
 
     flow = ControlledPipeline(store)
     flow._require_artifact_approval = lambda *_args: None
-    flow._verify_cover_binding = lambda *_args: None
+    flow._verify_cover_binding = lambda *_args, **_kwargs: None
+    flow._legacy_cover_continuation_ok = lambda _manifest: False
     flow._verify_story_context = lambda *_args: None
     flow._qa_state_passed = lambda _state: True
     flow._load_json = lambda _session_id, name: (

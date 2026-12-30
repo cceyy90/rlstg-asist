@@ -4,6 +4,7 @@ Cloudflare Worker + GitHub Actions yerine geçer. Mevcut Reels üretim
 pipeline'ını değiştirmeden girdiyi kalıcı AUTO kuyruğuna alır ve tek worker
 olarak alt süreçte çalıştırır. İşler sırayla yürür.
 """
+import json
 import os
 import queue
 import re
@@ -199,6 +200,22 @@ def _threads_recovery_keyboard(store, manifest):
     return {"inline_keyboard": rows}
 
 
+def _cover_preview_recorded(store, session_id):
+    """True only when the manifest record matches the current cover preview.
+
+    Used by the parent completion check: a delivered ``sendPhoto`` ledger
+    entry alone is never proof that the user-visible preview was
+    registered, so the task completes only when this also holds for the
+    session's current cover artifacts.
+    """
+    try:
+        from core.controlled_pipeline import ControlledPipeline
+        package = ControlledPipeline(store).cover_review_package(session_id)
+        return bool(package.get("preview_delivered"))
+    except Exception:
+        return False
+
+
 def _cover_recovery_keyboard(store, manifest, sid=None):
     """Cover-gate recovery buttons; approval only for the delivered preview."""
     sid = str(sid or (manifest or {}).get("session_id") or "")
@@ -262,9 +279,12 @@ def send(chat_id, text, **extra):
         return None
 
 
-def edit(chat_id, message_id, text):
+def edit(chat_id, message_id, text, keyboard=None):
     try:
-        api("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": text[:4096]})
+        params = {"chat_id": chat_id, "message_id": message_id, "text": text[:4096]}
+        if keyboard:
+            params["reply_markup"] = keyboard if isinstance(keyboard, str) else json.dumps(keyboard, ensure_ascii=False)
+        api("editMessageText", params)
     except Exception as exc:
         log(f"editMessageText hatası: {exc}")
 
@@ -924,8 +944,29 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
         final_asset = (current.get("assets") or {}).get("controlled_final_video") or {}
         final_status = final_asset.get("status")
         delivery_complete = current.get("overall") == "delivered"
-        stage_output_status = ((current.get("assets") or {}).get(f"controlled_stage_{task.get('stage')}") or {}).get("status")
+        assets_now = current.get("assets") or {}
+        stage_output_status = (assets_now.get(f"controlled_stage_{task.get('stage')}") or {}).get("status")
         session_id = str(job.get("session_id") or "")
+        # Cover-photo tasks have two independent success conditions: this
+        # task's dedicated ``controlled_cover_preview`` ledger entry must be
+        # delivered AND the manifest must carry the delivery record for the
+        # current preview hashes. Neither a delivered stage-C text, nor the
+        # photo alone, nor a zero child exit code substitutes for the other.
+        photo_status = (
+            (assets_now.get("controlled_cover_preview") or {}).get("status")
+            if task.get("stage") == "C" else None
+        )
+        photo_recorded = bool(
+            photo_status == "delivered" and session_id
+            and _cover_preview_recorded(_controlled_store(), session_id)
+        )
+        photo_unrecorded = photo_status == "delivered" and not photo_recorded
+        # ``cover_prepare`` has exactly one output -- the preview photo plus
+        # its manifest record -- so neither a stage-C text nor a zero exit
+        # code can ever complete it. (``cover_review`` may legitimately end
+        # with a delivered error text when no usable preview exists; that
+        # completion still never marks a preview as delivered.)
+        photo_only_action = str(job.get("action") or "") == "cover_prepare"
         if task.get("stage") == "E" and final_status == "delivered" and delivery_complete and session_id:
             try:
                 from core.session_manifest import SessionManifestStore
@@ -935,11 +976,23 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                     store.transition(session_id, manifest["revision"], "TESLIM_EDILDI")
             except Exception as exc:
                 log(f"MANUEL teslimat manifesti kurtarılamadı: {type(exc).__name__}: {exc}")
-        if (
-            (task.get("stage") != "E" and stage_output_status == "delivered")
-            or (task.get("stage") == "E" and delivery_complete)
-            or (code == 0 and task.get("stage") != "E")
-        ):
+        if task.get("stage") == "E":
+            task_complete = delivery_complete
+        elif photo_unrecorded:
+            # Photo sent but manifest record missing/mismatched: the task
+            # must not complete on child exit or ledger state alone.
+            task_complete = False
+        elif photo_status == "delivered":
+            task_complete = photo_recorded
+        elif photo_only_action:
+            task_complete = False
+        elif stage_output_status == "delivered":
+            task_complete = True
+        elif code == 0 and str(job.get("action") or "") != "cover_review":
+            task_complete = True
+        else:
+            task_complete = False
+        if task_complete:
             scheduler.complete(task_id, worker_id, task["lease_token"])
             try:
                 payload_store.delete(task_id)
@@ -1014,6 +1067,9 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
                         keyboard = {"inline_keyboard": [[{"text": "♻️ Güvenli aşamadan devam et", "callback_data": f"ctl:resume:{session_id}"}]]}
                     message_text = "❌ Kontrollü render/teslimat aşaması tamamlanamadı. Oturum kayıtları korundu; güvenli devam için düğmeyi kullan." if keyboard else "❌ Kontrollü render/teslimat aşaması tamamlanamadı. Oturum kayıtları korundu; hata incelenmeli."
                     send(job["chat_id"], message_text + suffix, reply_markup=keyboard)
+            elif photo_unrecorded and not parent_error_reported:
+                keyboard = _cover_recovery_keyboard(_controlled_store(), {}, sid=session_id)
+                send(job["chat_id"], "🖼️ Kapak fotoğrafı Telegram'a ulaştı ancak sistemdeki teslim kaydı tamamlanamadı. Görseli onaylayabilmek için aşağıdaki düğmeyle önizlemeyi yeniden göndererek kaydı güvenli biçimde tamamla; render kapalı kalacak.", reply_markup=keyboard)
             elif stage_output_status != "delivered":
                 if current.get("overall") == "not_started" and not parent_error_reported:
                     detail = ""
@@ -1237,6 +1293,26 @@ def _controlled_callback(callback):
         manifest = store.read(session_id)
         if manifest.get("chat_id") != str(chat_id) or (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
             raise ValueError("Oturum doğrulanamadı.")
+        if action == "cover_ok":
+            # Legacy pre-PR49 direct-approval button (``ctl:cover_ok:...``).
+            # It must never grant an approval or queue a render: the chat
+            # was verified above, and the user gets the current
+            # state-aware recovery keyboard for this exact session instead
+            # (current ``cov_ok`` only when the preview was delivered and
+            # recorded, ``cov_review`` resend, or ``cover_ai``). Editing the
+            # original message in place keeps double-clicks from stacking
+            # duplicate messages or tasks.
+            keyboard = _cover_recovery_keyboard(store, manifest)
+            text = "⌛ Bu eski kapak onay düğmesi artık geçerli değil; hiçbir onay verilmedi. Güncel kapak durumuna göre aşağıdaki düğmeleri kullan."
+            if message_id:
+                edit(chat_id, message_id, text, keyboard=keyboard)
+            else:
+                send(chat_id, text, reply_markup=keyboard)
+            try:
+                api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Eski düğme geçersiz; güncel seçenekleri kullan."})
+            except Exception:
+                pass
+            return
         flow = ControlledPipeline(store)
         approval_artifacts = {"story_ok": "story", "script_ok": "script_checkpoint",
                               "cov_ok": "cover", "cov_pick": "cover",

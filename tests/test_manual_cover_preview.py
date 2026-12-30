@@ -208,8 +208,16 @@ def _pick_patches(*, qa_result=("PASS", [], [])):
     return stack, calls
 
 
+def _record_preview(flow, sid):
+    """Teslim kaydını fotoğrafın gerçek JPG/PNG özetleriyle yazar (PR #49+)."""
+    package = flow.cover_review_package(sid)
+    return flow.record_cover_preview_delivery(
+        sid, package["preview_jpg_sha256"], package["preview_png_sha256"],
+    )
+
+
 def _deliver_and_approve_visual(store, flow, sid):
-    flow.record_cover_preview_delivery(sid)
+    _record_preview(flow, sid)
     current = store.read(sid)
     return flow.approve_cover_visual(
         sid, current["revision"], current["artifacts"]["cover"]["sha256"],
@@ -251,9 +259,9 @@ def test_delivery_record_idempotent_and_visual_approval_hash_bound(tmp_path):
     # Önizleme gönderilmeden görsel onaylanamaz.
     with pytest.raises(SessionError, match="gönderilmeden"):
         flow.approve_cover_visual(sid, current["revision"], cover_hash)
-    flow.record_cover_preview_delivery(sid)
+    _record_preview(flow, sid)
     revision_after_record = store.read(sid)["revision"]
-    again = flow.record_cover_preview_delivery(sid)
+    again = _record_preview(flow, sid)
     assert again["revision"] == revision_after_record  # idempotent: tekrar yazım yok
     # Eski/yanlış hash ile onay reddedilir.
     with pytest.raises(SessionError, match="eski"):
@@ -451,9 +459,12 @@ def test_title_pick_qa_failure_keeps_previous_cover_package(tmp_path):
     after = store.read(sid)
     assert {name: after["artifacts"][name]["sha256"] for name in preserved} == preserved
     assert flow._load_json(sid, "cover")["selected"] == _norm(_titles("a")[0])
-    # Görsel onayı seçim denemesinde düşürüldü ama eski önizlemenin teslim
-    # kaydı hâlâ geçerli: kullanıcı önceki görseli yeniden onaylayabilir.
-    assert "cover_visual" not in after["approvals"]
+    # PR #49 sonrası düzeltme (B-05/B-06): QA başarısızsa hiçbir şey
+    # yazılmaz -- görsel onayı ve teslim kaydı aynen korunur, manifest
+    # revision'ı bile değişmez; kullanıcı önceki görseli olduğu gibi
+    # onaylamaya devam edebilir.
+    assert after["revision"] == before["revision"]
+    assert after["approvals"]["cover_visual"]["artifact_hash"] == cover_hash
     assert flow.cover_review_package(sid)["preview_delivered"] is True
     flow.approve_cover_visual(sid, after["revision"], cover_hash)
     assert "cover_visual" in store.read(sid)["approvals"]
@@ -477,7 +488,7 @@ def test_other_session_cover_hash_is_rejected(tmp_path):
 
 def test_bot_cov_ok_success_stale_other_chat_and_legacy_cover_ok(tmp_path, monkeypatch):
     store, flow, sid = _kapak_session(tmp_path)
-    flow.record_cover_preview_delivery(sid)
+    _record_preview(flow, sid)
     digest = store.read(sid)["artifacts"]["cover"]["sha256"]
     queued, edits, responses = [], [], []
 
@@ -493,17 +504,21 @@ def test_bot_cov_ok_success_stale_other_chat_and_legacy_cover_ok(tmp_path, monke
     monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
     monkeypatch.setattr(vds_bot, "api",
                         lambda method, params=None, **_k: responses.append((method, params or {})))
-    monkeypatch.setattr(vds_bot, "edit", lambda _c, _m, text: edits.append(text))
+    monkeypatch.setattr(vds_bot, "edit", lambda _c, _m, text, **_k: edits.append(text))
     monkeypatch.setattr(vds_bot, "_enqueue_manual_task", lambda *a, **k: queued.append((a, k)))
     monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
     base = {"id": "cb", "message": {"message_id": 5, "chat": {"id": 42}}}
     # Eski token: önce core stub bile çağrılmadan bot reddeder.
     vds_bot._controlled_callback({**base, "data": f"ctl:cov_ok:{sid}:{'0' * 16}"})
     assert queued == [] and "eski" in responses[-1][1].get("text", "").lower()
-    # Legacy cover_ok aksiyonu artık bilinmiyor: reddedilir.
+    # Legacy cover_ok: onay vermez, görev kuyruğa almaz; mesajı güncel
+    # kurtarma klavyesi ve açıklamasıyla yerinde düzenler (B-04).
     responses.clear()
+    edits.clear()
     vds_bot._controlled_callback({**base, "data": f"ctl:cover_ok:{sid}:{digest[:16]}"})
     assert queued == [] and responses
+    assert edits and "eski kapak onay" in edits[0]
+    assert "cover_visual" not in store.read(sid)["approvals"]
     # Başka sohbetten gelen callback uygulanmaz.
     responses.clear()
     vds_bot._controlled_callback({
@@ -518,7 +533,7 @@ def test_bot_cov_ok_success_stale_other_chat_and_legacy_cover_ok(tmp_path, monke
     vds_bot._controlled_callback({**base, "data": f"ctl:cov_ok:{sid}:{digest[:16]}"})
     assert "cover_visual" in store.read(sid)["approvals"]
     assert queued and queued[0][0][2:4] == ("C", "cover_titles")
-    assert edits and "görseli onaylandı" in edits[0]
+    assert any("görseli onaylandı" in text for text in edits)
 
 
 def test_bot_cov_pick_enqueues_with_full_cover_hash(tmp_path, monkeypatch):
@@ -615,7 +630,7 @@ def test_recovery_keyboard_never_offers_unearned_approval(tmp_path):
     assert any("cov_review" in cb for cb in found)
     assert any("cover_ai" in cb for cb in found)
 
-    flow.record_cover_preview_delivery(sid)
+    _record_preview(flow, sid)
     keyboard = vds_bot._cover_recovery_keyboard(store, store.read(sid))
     found = callbacks(keyboard)
     digest = store.read(sid)["artifacts"]["cover"]["sha256"]
