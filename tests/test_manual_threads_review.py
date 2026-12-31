@@ -478,6 +478,16 @@ def test_threads_feedback_reply_routes_to_threads_ai_and_unrelated_text_falls_th
                 manifest["metadata"].pop("awaiting_input_message_id", None)
             return dict(manifest)
 
+        def request_stage_revision(self, _session_id, _revision, stage, *, task_id="", kind=""):
+            manifest["metadata"].setdefault("pending_revisions", {})[stage] = {
+                "task_id": task_id, "kind": kind,
+            }
+            return dict(manifest)
+
+        def clear_pending_revision(self, _session_id, _revision, stage):
+            (manifest["metadata"].get("pending_revisions") or {}).pop(stage, None)
+            return dict(manifest)
+
     monkeypatch.setattr(vds_bot, "_controlled_store", Store)
     monkeypatch.setattr(vds_bot, "_enqueue_manual_task", lambda *a, **k: queued.append((a, k)))
     monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)

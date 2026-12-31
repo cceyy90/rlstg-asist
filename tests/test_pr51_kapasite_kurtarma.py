@@ -562,6 +562,11 @@ def test_kontrollu_iptal_calisiyor_oturumu_ve_aktif_gorevi_korur(
     store, _flow, sid = _kontrollu_oturum(ortam.store, tmp_path, hedef="B")
     manifest = store.read(sid)
     store.transition(sid, manifest["revision"], "B_CALISIYOR")
+    # Gerçekten çalışan aşama: oturumun aktif görevi var. PR #55/F1 sonrası
+    # görevsiz (askıda kalmış) B_CALISIYOR iptal edilebilir; aktif görevli
+    # aşama yine korunur.
+    vds_bot._enqueue_manual_task(CHAT_ID, sid, "B", "script_generate", update_id=4609)
+    assert ortam.kuyrukta_bekleyen(), "test kurgusu: oturumun aktif görevi olmalı"
     _gonder_geri_ac(monkeypatch, ortam)
     vds_bot._controlled_cancel(CHAT_ID)
     assert store.read(sid)["status"] == "B_CALISIYOR", "çalışan aşama iptal edilmemeli"
@@ -584,7 +589,8 @@ def test_kontrollu_iptal_kuyrukta_aktif_gorev_varsa_reddedilir(
 def test_kapasite_logu_ulasilamayan_iptal_yolunu_vaat_etmez(
     monkeypatch, tmp_path, ortam,
 ):
-    """Oturum çalışıyorsa /kontrollu_iptal çalışmaz; log bunu doğru söyler."""
+    """PR #55/F1: görevi bırakılmış B_CALISIYOR oturumu askıda kalmaz;
+    /kontrollu_iptal onu kurtarıp kapatabilir ve log bunu doğru söyler."""
     store, _flow, sid = _kontrollu_oturum(ortam.store, tmp_path, hedef="B")
     manifest = store.read(sid)
     store.transition(sid, manifest["revision"], "B_CALISIYOR")
@@ -596,13 +602,14 @@ def test_kapasite_logu_ulasilamayan_iptal_yolunu_vaat_etmez(
     ikaz = [m for m in ortam.kayit["log"] if "ulaşmadı" in m]
     assert ikaz, "bildirim düşerse görünür log yazılmalı"
     log_metni = " ".join(ortam.kayit["log"])
-    assert "/kontrollu_iptal iptal etmez" in log_metni, \
-        "log, çalışmayan iptal yolunu kullanılabilir gibi sunmamalı"
+    assert "/kontrollu_iptal ile askıda kalan oturumu kurtarıp kapatabilir" in log_metni, \
+        "log, gerçekten çalışabilen iptal yolunu doğru belirtmeli"
 
-    # Log'un "iptal etmez" dediği durumda komut gerçekten iptal etmiyor olmalı.
+    # Log'un dediği yol gerçekten çalışmalı: aktif görev kalmadığı için
+    # askıda kalan oturum iptal edilir.
     _gonder_geri_ac(monkeypatch, ortam)
     vds_bot._controlled_cancel(CHAT_ID)
-    assert store.read(sid)["status"] == "B_CALISIYOR"
+    assert store.read(sid)["status"] == "IPTAL"
 
 
 # --- B-04 (MANUEL): teslim edilmiş aşama kapasite engeline takılmaz ---------

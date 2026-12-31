@@ -592,15 +592,22 @@ def test_exhausted_lease_task_is_notified_once(monkeypatch, tmp_path):
     class Scheduler:
         def get(self, _task_id):
             return {"state": "failed", "last_error": "worker_lease_expired"}
+        def tasks_with_state(self, state):
+            assert state == "failed"
+            return [{"task_id": task_id, "state": "failed",
+                     "last_error": "worker_lease_expired", "chat_id": "42",
+                     "mode": "AUTO", "stage": "PIPELINE", "session_id": "tg_36"}]
     class Payloads:
         def list(self):
             return [(task_id, payload)]
+        def get(self, _task_id):
+            return payload
 
     sent = []
     monkeypatch.setattr(vds_bot, "_scheduler_components",
                         lambda: (Scheduler(), Payloads(), "worker"))
     monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", tmp_path)
-    monkeypatch.setattr(vds_bot, "send",
+    monkeypatch.setattr(vds_bot, "api",
                         lambda *_a, **_k: sent.append(True) or {"message_id": 900})
     vds_bot._notify_exhausted_tasks()
     vds_bot._notify_exhausted_tasks()
@@ -694,11 +701,16 @@ def test_exhausted_lease_notice_does_not_retry_definitively_rejected_message(mon
     class Scheduler:
         def get(self, _task_id):
             return {"state": "failed", "last_error": "worker_lease_expired"}
+        def tasks_with_state(self, state):
+            assert state == "failed"
+            return [{"task_id": task_id, "state": "failed",
+                     "last_error": "worker_lease_expired", "chat_id": "42",
+                     "mode": "AUTO", "stage": "PIPELINE", "session_id": "tg_41"}]
 
     sent = []
     monkeypatch.setattr(vds_bot, "_scheduler_components",
                         lambda: (Scheduler(), store, "worker"))
     monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", tmp_path)
-    monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: sent.append(True))
+    monkeypatch.setattr(vds_bot, "api", lambda *_a, **_k: sent.append(True))
     vds_bot._notify_exhausted_tasks()
     assert not sent

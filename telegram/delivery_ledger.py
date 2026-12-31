@@ -332,11 +332,17 @@ class DeliveryLedger:
                 raise DeliveryConflict(f"Delivery outcome is already fixed/uncertain: {key}[{part_index}]")
             if previous_status == "failed_definitive" and not allow_retry:
                 raise DeliveryConflict(f"Definitively rejected part requires explicit fallback: {key}[{part_index}]")
-            parts[part_key] = {
+            new_part = {
                 "status": "sending",
                 "attempt": int(previous.get("attempt", 0)) + 1,
                 "updated_at": time.time(),
             }
+            # A known 413-rejected size bound (record_rejected_size) must
+            # survive the next attempt's begin(); otherwise a resume could
+            # not reuse it after the fallback attempt replaced this part.
+            if type(previous.get("rejected_size_bytes")) is int:
+                new_part["rejected_size_bytes"] = previous["rejected_size_bytes"]
+            parts[part_key] = new_part
             asset["status"] = "sending"
             state["updated_at"] = time.time()
 
@@ -365,6 +371,34 @@ class DeliveryLedger:
             if error_type:
                 part["error_type"] = str(error_type)[:100]
             self._refresh_asset(asset)
+            state["updated_at"] = time.time()
+
+        self._store.mutate(self._initial(), update)
+
+    def record_rejected_size(self, key: str, part_index: int, size_bytes: int) -> None:
+        """Remember the byte size Telegram definitively rejected for a part.
+
+        Additive part detail (existing readers ignore unknown fields): the
+        MANUEL Stage E retry uses it to avoid re-uploading a file size that
+        is already known to draw HTTP 413 (PR #55 / P2-1). The smallest
+        rejected size wins so resume attempts progress monotonically.
+        """
+        size = int(size_bytes)
+        if size < 0:
+            raise ValueError("Invalid rejected size.")
+
+        def update(state):
+            self._validate(state)
+            asset = (state.get("assets") or {}).get(key)
+            if not isinstance(asset, dict):
+                raise DeliveryLedgerError(f"Unknown delivery asset: {key}")
+            part = (asset.get("parts") or {}).get(str(part_index))
+            if not isinstance(part, dict):
+                raise DeliveryLedgerError(f"Unknown delivery part: {key}[{part_index}]")
+            previous = part.get("rejected_size_bytes")
+            part["rejected_size_bytes"] = (
+                size if type(previous) is not int else min(previous, size)
+            )
             state["updated_at"] = time.time()
 
         self._store.mutate(self._initial(), update)
