@@ -63,9 +63,10 @@ def _belirsiz() -> dict:
 class _Telegram:
     """Telegram HTTP katmanını kontrollü outcome listesiyle taklit eder."""
 
-    def __init__(self, outcomes, watch=None):
+    def __init__(self, outcomes, watch=None, probe=None):
         self.outcomes = list(outcomes)
         self.posts = []
+        self.probe = probe
         self.watch = Path(watch) if watch else None
         # Her HTTP çağrısı anında orijinal artifact'ın SHA256'sı kaydedilir.
         self.watch_hashes = []
@@ -75,13 +76,15 @@ class _Telegram:
         video = (files or {}).get("video")
         if self.watch is not None and self.watch.is_file():
             self.watch_hashes.append(sha256_file(self.watch))
+        outcome = self.outcomes[min(index, len(self.outcomes) - 1)] if self.outcomes else _basari()
         self.posts.append({
             "url": url,
             "data": data,
             "file": Path(video[1].name) if video else None,
             "size": os.path.getsize(video[1].name) if video else None,
+            "attempt": self.probe() if self.probe else None,
+            "status": outcome.get("status_code"),
         })
-        outcome = self.outcomes[min(index, len(self.outcomes) - 1)] if self.outcomes else _basari()
         if isinstance(outcome, Exception):
             raise outcome
         return _Response(**outcome)
@@ -344,6 +347,8 @@ class _ManuelEOrtam:
         )
         self.ledger = DeliveryLedger(tmp_path / "queue", f"controlled_{self.session_id}_E")
         self.api_calls = []
+        self.telegram_calismalari = []
+        self.telegram = None
         self._monkeypatch = monkeypatch
         monkeypatch.setattr(session_manifest, "SessionManifestStore", lambda *a, **k: self.store)
         monkeypatch.setattr(pipeline_worker, "_DELIVERY_CONTEXT", (self.ledger, lambda: True))
@@ -360,10 +365,20 @@ class _ManuelEOrtam:
         self.api_calls.append({"method": method, "data": data, "files": files})
         return {"ok": True, "result": {"message_id": 9000 + len(self.api_calls)}}
 
+    def _video_attempt(self):
+        part = self.ledger.summary()["assets"]["controlled_final_video"].get("parts", {}).get("0") or {}
+        return part.get("attempt")
+
     def yeni_outcomes(self, outcomes):
-        self.telegram = _Telegram(outcomes, watch=self.final_video)
+        """Yeni bir Telegram çalıştırması başlatır; her çalıştırma ayrı kaydedilir."""
+        self.telegram = _Telegram(outcomes, watch=self.final_video, probe=self._video_attempt)
+        self.telegram_calismalari.append(self.telegram)
         self._monkeypatch.setattr(pipeline_worker.requests, "post", self.telegram.post)
         return self.telegram
+
+    def tum_gonderimler(self):
+        """Tüm çalıştırmaların gönderimleri, çalıştırma indeksiyle birlikte (son nesneye bağımlı değil)."""
+        return [(i, post) for i, calisma in enumerate(self.telegram_calismalari) for post in calisma.posts]
 
     def manifest(self):
         return self.store.read(self.session_id)
@@ -829,26 +844,43 @@ def test_limit_alti_orijinal_413_413_ucuncu_gonderim_yok_ve_temizlik(izole_tmp, 
 @requires_ffmpeg
 def test_stage_e_gercek_akis_413_kurtarma_ve_resume(izole_tmp, tmp_path, monkeypatch, gercek_limit_alti_video):
     """Gerçek Stage E (manifest + ledger + worker.main). Yalnızca render paketi doğrulaması
-    (_existing_render_package) taklit edilir; teslimat yolu gerçektir."""
+    (_existing_render_package) taklit edilir; teslimat yolu gerçektir.
+
+    Beklenen sıra:
+      Çalıştırma 1: [413, 413]  -> orijinal (attempt 1), fallback (attempt 2), ikisi de 413
+      Çalıştırma 2 (resume): [413, 200] -> orijinal (attempt 3, 413), fallback (attempt 4, 200)
+    Her iki çalıştırmanın gönderimleri ayrı ayrı ve toplam olarak doğrulanır.
+    """
     orijinal = gercek_limit_alti_video
     hash_once = sha256_file(orijinal)
     ortam = _ManuelEOrtam(tmp_path, monkeypatch, [_dort_yuz_on_uc(), _dort_yuz_on_uc()],
                           video_bytes=orijinal.read_bytes())
     orijinal_kayit = ortam.artifact_kaydi()
 
+    # --- Çalıştırma 1 ---
     with pytest.raises(pipeline_worker.TelegramDeliveryError):
         worker.main()
-
+    calisma1 = ortam.telegram_calismalari[0]
     m1 = ortam.manifest()
     assert m1["status"] == "HATA_KURTARILABILIR"
     assert m1.get("resume_state") == "E_CALISIYOR"
-    assert str(m1.get("last_error", "")).startswith(("RuntimeError", "TelegramDeliveryError")) or m1.get("last_error")
-    assert len(ortam.telegram.posts) == 2
+    # main() genel işleyicisi last_error'ı üzerine yazar; 413 nedeni orada görünmelidir.
+    assert "413" in str(m1.get("last_error", ""))
+    assert m1["artifacts"]["final_video"] == orijinal_kayit, "çalıştırma 1 sonrası artifact kaydı değişmemeli"
+    assert len(calisma1.posts) == 2
+    assert [p["status"] for p in calisma1.posts] == [413, 413]
+    assert [p["attempt"] for p in calisma1.posts] == [1, 2]
+    assert calisma1.posts[0]["file"] == ortam.final_video
+    assert calisma1.posts[1]["size"] < calisma1.posts[0]["size"]
+    assert calisma1.watch_hashes == [hash_once, hash_once], "çalıştırma 1 orijinal hash'i değiştirmemeli"
+    ilk_gonderim_boyutu_1 = calisma1.posts[0]["size"]
+    ortam_ledger_1 = ortam.ledger.summary()["assets"]["controlled_final_video"]["parts"]["0"]
+    assert ortam_ledger_1["status"] == "failed_definitive"
+    assert ortam_ledger_1["attempt"] == 2
+    assert ortam_ledger_1["http_status"] == 413
     assert ortam.ledger.summary()["overall"] == "failed"
-    run1_ilk_boyut = ortam.telegram.posts[0]["size"]
 
-    # Kurtarma: kullanıcı yeniden dener (resume). Render paketi doğrulaması taklit,
-    # teslimat gerçek. Yeniden deneme: ilk 413, fallback 200.
+    # --- Çalıştırma 2: kullanıcı yeniden dener (resume) ---
     ortam.store.transition(ortam.session_id, m1["revision"], "E_CALISIYOR")
 
     def dogrulanmis_paket(flow, session_id, current, log):
@@ -858,17 +890,43 @@ def test_stage_e_gercek_akis_413_kurtarma_ve_resume(izole_tmp, tmp_path, monkeyp
     monkeypatch.setattr(worker, "_existing_render_package", dogrulanmis_paket)
     ortam.yeni_outcomes([_dort_yuz_on_uc(), _basari()])
     worker.main()
+    calisma2 = ortam.telegram_calismalari[1]
 
-    assert ortam.manifest()["status"] == "TESLIM_EDILDI"
-    assert ortam.ledger.summary()["overall"] == "delivered"
-    assert ortam.ledger.summary()["assets"]["controlled_final_video"]["status"] == "delivered"
-    assert len(ortam.telegram.posts) <= 2, "resume tek denemede sınırlı kalmalı"
-    assert ortam.telegram.posts[-1]["size"] < run1_ilk_boyut, "kurtarma kopyası ilk gönderimden küçük olmalı"
-    assert ortam.artifact_kaydi() == orijinal_kayit, "manifest artifact yolu/hash'i değişmemeli"
-    # TESLIM_EDILDI sonrası mevcut cleanup_media oturum medyasını bilerek siler (değiştirilmedi);
-    # bu yüzden bütünlük, kaynak dosya hash'i ve manifest kaydıyla doğrulanır.
+    # Çalıştırma 2 gönderimleri. NOT: ilk gönderim, çalıştırma 1'de 413 alan orijinal
+    # dosyanın tekrarıdır (attempt 3). Bu, P2-1 açık davranışının kanıtıdır;
+    # istenen davranış test_p2_1_... (strict xfail) ile ayrıca belgelenmiştir.
+    assert [p["status"] for p in calisma2.posts] == [413, 200]
+    assert [p["attempt"] for p in calisma2.posts] == [3, 4]
+    assert calisma2.posts[0]["file"] == ortam.final_video
+    assert calisma2.posts[0]["size"] == ilk_gonderim_boyutu_1
+    assert calisma2.posts[1]["file"] != ortam.final_video
+    assert calisma2.posts[1]["size"] < calisma2.posts[0]["size"], "kurtarma kopyası ilk gönderimden küçük olmalı"
+    assert calisma2.watch_hashes == [hash_once, hash_once], "çalıştırma 2 orijinal hash'i değiştirmemeli"
+
+    # --- Toplam ve son durum: yalnızca son nesneye değil, tüm çalıştırmalara bakılır ---
+    assert len(ortam.telegram_calismalari) == 2
+    tum = ortam.tum_gonderimler()
+    assert len(tum) == 4, "iki çalıştırmanın toplam gönderimi 4 olmalı"
+    assert [(i, p["status"], p["attempt"]) for i, p in tum] == [
+        (0, 413, 1), (0, 413, 2), (1, 413, 3), (1, 200, 4),
+    ]
+    assert sum(1 for _, p in tum if p["status"] == 200) == 1, "yalnızca bir başarılı video gönderimi olmalı"
+    assert tum[1][1]["file"] != ortam.final_video and tum[1][1]["file"] is not None
+
+    m2 = ortam.manifest()
+    assert m2["status"] == "TESLIM_EDILDI"
+    assert m2["artifacts"]["final_video"] == orijinal_kayit, "çalıştırma 2 sonrası artifact kaydı değişmemeli"
+    summary = ortam.ledger.summary()
+    assert summary["overall"] == "delivered"
+    part = summary["assets"]["controlled_final_video"]["parts"]["0"]
+    assert part["status"] == "delivered"
+    assert part["attempt"] == 4
+    assert part["http_status"] == 200
+
+    # Orijinal artifact: kaynak dosya hash'i iki çalıştırma boyunca korunur.
+    # TESLIM_EDILDI sonrası mevcut cleanup_media oturum medyasını bilerek siler (değiştirilmedi).
     assert sha256_file(orijinal) == hash_once
-    assert _tmp_icerigi(izole_tmp) == set(), "gerçek akış sonrası geçici kopya kalmamalı"
+    assert _tmp_icerigi(izole_tmp) == set(), "iki çalıştırma sonrası geçici kopya kalmamalı"
 
 
 @requires_ffmpeg
