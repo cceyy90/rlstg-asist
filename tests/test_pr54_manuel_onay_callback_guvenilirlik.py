@@ -226,6 +226,10 @@ def _marker_sil(store, sid, *, stage="script"):
     return store._write_update(sid, manifest["revision"], mutate)
 
 
+def _prompt_id(ortam, sid):
+    return ortam.store.read(sid)["metadata"]["awaiting_input_message_id"]
+
+
 def _notu_gonder(ortam, sid, *, metin, prompt_id, message_id=611):
     assert vds_bot._controlled_text_input(CHAT_ID, {
         "message_id": message_id, "text": metin,
@@ -275,7 +279,9 @@ def test_f3_duzeltme_tamamlaninca_yeni_onay_calisir_eski_onay_reddedilir(ortam):
     ortam.tamamla(gorev["task_id"])
 
     with patch("core.controlled_pipeline.agentic_icerik_uretimi", return_value=_duzeltme_sonucu()):
-        flow.reevaluate_script(sid, object(), "Fiyatı 12.499 TL olarak düzelt.")
+        flow.reevaluate_script(
+            sid, object(), "Fiyatı 12.499 TL olarak düzelt.", task_id=gorev["task_id"],
+        )
 
     sonrasi = ortam.store.read(sid)
     assert "script" not in (sonrasi["metadata"].get("pending_revisions") or {}), "commit kaydı düşürmeli"
@@ -294,6 +300,62 @@ def test_f3_duzeltme_tamamlaninca_yeni_onay_calisir_eski_onay_reddedilir(ortam):
     assert final["status"] == "C_KUYRUKTA"
     assert final["approvals"]["text"]["checkpoint_hash"] == final["artifacts"]["script_checkpoint"]["sha256"]
     assert [task["stage"] for task in ortam.gorevler(sid)] == ["B", "C"]
+
+
+def test_f3_ikinci_duzeltme_markerini_ilk_gorev_silemez(ortam):
+    """C-1: biten ilk düzeltme, kuyruktaki ikinci düzeltmenin marker'ını silemez."""
+    flow, sid = _metin_oturumu(ortam.store, ortam.kok)
+
+    # 1) İlk düzeltme talebi: görev kuyruğa alınır, marker onu gösterir.
+    ortam.bas(f"ctl:script_ai:{sid}", message_id=700)
+    _notu_gonder(
+        ortam, sid, metin="İlk düzeltme notu.", prompt_id=_prompt_id(ortam, sid), message_id=701,
+    )
+    ilk = ortam.gorevler(sid)[0]
+    assert ortam.store.read(sid)["metadata"]["pending_revisions"]["script"]["task_id"] == ilk["task_id"]
+
+    # 2) İkinci düzeltme talebi, ilk görev hâlâ kuyruktayken.
+    ortam.bas(f"ctl:script_ai:{sid}", message_id=702)
+    _notu_gonder(
+        ortam, sid, metin="İkinci düzeltme notu.", prompt_id=_prompt_id(ortam, sid), message_id=703,
+    )
+    gorevler = ortam.gorevler(sid)
+    assert [(g["task_id"], g["state"]) for g in gorevler] == [
+        (ilk["task_id"], "queued"), (gorevler[1]["task_id"], "queued"),
+    ]
+    ikinci = gorevler[1]
+
+    # 3) Marker ikinci görevi gösterir.
+    marker = ortam.store.read(sid)["metadata"]["pending_revisions"]["script"]
+    assert marker["task_id"] == ikinci["task_id"] != ilk["task_id"]
+
+    # 4) İlk görev kendi commit'ini tamamlar.
+    ortam.tamamla(ilk["task_id"])
+    with patch("core.controlled_pipeline.agentic_icerik_uretimi", return_value=_duzeltme_sonucu("v1")):
+        flow.reevaluate_script(sid, object(), "İlk düzeltme notu.", task_id=ilk["task_id"])
+
+    # 5-6) İlk commit ikinci görevin marker'ını silmedi.
+    orta = ortam.store.read(sid)
+    assert orta["metadata"]["pending_revisions"]["script"]["task_id"] == ikinci["task_id"]
+
+    # 7) Koruma devam ediyor: güncel metnin onayı bile kuyruktaki düzeltme varken reddedilir.
+    orta_token = orta["artifacts"]["script_checkpoint"]["sha256"][:16]
+    ortam.bas(f"ctl:script_ok:{sid}:{orta_token}", message_id=704)
+    korunan = ortam.store.read(sid)
+    assert korunan["status"] == "METIN_ONAYI_BEKLIYOR" and "text" not in korunan["approvals"]
+    assert "düzeltme" in ortam.son_cevap().lower()
+    assert korunan["metadata"]["pending_revisions"]["script"]["task_id"] == ikinci["task_id"]
+
+    # 8) İkinci görev commit eder: yalnız kendi marker'ı temizlenir, onay açılır.
+    ortam.tamamla(ikinci["task_id"])
+    with patch("core.controlled_pipeline.agentic_icerik_uretimi", return_value=_duzeltme_sonucu("v2")):
+        flow.reevaluate_script(sid, object(), "İkinci düzeltme notu.", task_id=ikinci["task_id"])
+    final = ortam.store.read(sid)
+    assert "script" not in (final["metadata"].get("pending_revisions") or {})
+
+    final_token = final["artifacts"]["script_checkpoint"]["sha256"][:16]
+    ortam.bas(f"ctl:script_ok:{sid}:{final_token}", message_id=705)
+    assert ortam.store.read(sid)["status"] == "C_KUYRUKTA"
 
 
 def test_f3_tamamlanmis_duzeltme_kaydi_onayi_kilitlemez(ortam):
@@ -338,8 +400,16 @@ def test_f3_durable_kayit_commit_ile_atomik_temizlenir(tmp_path):
     assert yazilan["metadata"]["pending_revisions"]["script"]["task_id"] == "tg_man_42_x"
     assert yazilan["approvals"]["story"]["approved"] is True, "kayıt mevcut onayları silmemeli"
 
+    # Yabancı bir görevin commit'i bu kaydı silemez (sahiplik sözleşmesi).
+    korunan = store.invalidate_artifacts(
+        sid, yazilan["revision"], ["script_checkpoint"],
+        stages=["script"], stage_owner="tg_man_42_baska_gorev",
+    )
+    assert korunan["metadata"]["pending_revisions"]["script"]["task_id"] == "tg_man_42_x"
+
     temiz = store.invalidate_artifacts(
-        sid, yazilan["revision"], ["script_checkpoint"], stages=["script"],
+        sid, korunan["revision"], ["script_checkpoint"],
+        stages=["script"], stage_owner="tg_man_42_x",
     )
     assert "pending_revisions" not in temiz["metadata"]
     assert temiz["approvals"]["story"]["approved"] is True

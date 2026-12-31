@@ -1094,6 +1094,9 @@ def _manual_job_calistir(job, lease_context=None):
         env.pop("TEXT_INPUT", None)
         if lease_context:
             env.update({
+                # The running stage task's own identity: a commit may only
+                # clear the pending-revision record this very task created.
+                "CONTROLLED_TASK_ID": lease_context["task_id"],
                 "DELIVERY_TASK_ID": lease_context["task_id"],
                 "DELIVERY_LEDGER_ID": str(job.get("delivery_task_id") or lease_context["task_id"]),
                 "DELIVERY_WORKER_ID": lease_context["worker_id"],

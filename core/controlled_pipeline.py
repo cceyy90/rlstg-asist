@@ -826,7 +826,8 @@ class ControlledPipeline:
             raise
         return {"manifest": manifest, "story": story}
 
-    def run_script(self, session_id: str, router, log=None, *, feedback: str = "", force: bool = False) -> dict[str, Any]:
+    def run_script(self, session_id: str, router, log=None, *, feedback: str = "",
+                   force: bool = False, task_id: str = "") -> dict[str, Any]:
         log = self._log(log)
         manifest = self.store.read(session_id)
         self._require_controlled(manifest)
@@ -911,7 +912,7 @@ class ControlledPipeline:
                 manifest = self.store.invalidate_artifacts(
                     session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
                     approvals=["text", "cover", "cover_visual", "threads"],
-                    stages=["script"],
+                    stages=["script"], stage_owner=task_id,
                 )
             manifest = self._register_json(session_id, "script_checkpoint", checkpoint)
             manifest = self._register_json(session_id, "reels_state", reels_state)
@@ -937,7 +938,8 @@ class ControlledPipeline:
             self._mark_recoverable(session_id, exc)
             raise
 
-    def reevaluate_script(self, session_id: str, router, note: str, log=None) -> dict[str, Any]:
+    def reevaluate_script(self, session_id: str, router, note: str, log=None, *,
+                          task_id: str = "") -> dict[str, Any]:
         note = str(note or "").strip()
         if not note:
             raise ValueError("Senaryo yeniden değerlendirme notu boş olamaz.")
@@ -946,9 +948,9 @@ class ControlledPipeline:
         if manifest.get("status") not in {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}:
             raise InvalidTransition("Senaryo notu yalnız metin onay veya QA düzeltme aşamasında gönderilebilir.")
         manifest = self.store.update_stage_feedback(session_id, manifest["revision"], "script", note)
-        return self.run_script(session_id, router, log, feedback=note, force=True)
+        return self.run_script(session_id, router, log, feedback=note, force=True, task_id=task_id)
 
-    def set_manual_script(self, session_id: str, text: str) -> dict[str, Any]:
+    def set_manual_script(self, session_id: str, text: str, *, task_id: str = "") -> dict[str, Any]:
         """Replace the complete voiceover while preserving the existing TTS/QA gate."""
         from core.manual_script import parse_manual_script
 
@@ -1002,7 +1004,7 @@ class ControlledPipeline:
         manifest = self.store.invalidate_artifacts(
             session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
             approvals=["text", "cover", "cover_visual", "threads"],
-            stages=["script"],
+            stages=["script"], stage_owner=task_id,
         )
         manifest = self.store.clear_stage_feedback(session_id, manifest["revision"], "script")
         if manifest["status"] == "QA_KALDI":

@@ -461,12 +461,26 @@ class SessionManifestStore:
     CONTROLLED_STAGES = frozenset({"story", "script", "cover", "threads"})
 
     @staticmethod
-    def _drop_pending_revisions(manifest: dict[str, Any], stages: set[str]) -> None:
+    def _drop_pending_revisions(manifest: dict[str, Any], stages: set[str],
+                                owner: str | None = None) -> None:
+        """Drop the recorded revision requests of ``stages``.
+
+        With ``owner`` set only the request created by that same task is
+        dropped: a finishing correction may never clear the request of a newer
+        correction that is still queued.
+        """
         metadata = dict(manifest.get("metadata") or {})
         pending = metadata.get("pending_revisions")
-        if not isinstance(pending, dict) or not pending or not (set(pending) & stages):
+        if not isinstance(pending, dict) or not pending:
             return
-        remaining = {key: value for key, value in pending.items() if key not in stages}
+        removable = {
+            stage for stage in stages
+            if isinstance(pending.get(stage), dict)
+            and (owner is None or str((pending[stage] or {}).get("task_id") or "") == str(owner))
+        }
+        if not removable:
+            return
+        remaining = {key: value for key, value in pending.items() if key not in removable}
         if remaining:
             metadata["pending_revisions"] = remaining
         else:
@@ -517,17 +531,21 @@ class SessionManifestStore:
 
     def invalidate_artifacts(self, session_id: str, expected_revision: int,
                              names: list[str], *, approvals: list[str] | None = None,
-                             stages: list[str] | None = None) -> dict[str, Any]:
+                             stages: list[str] | None = None,
+                             stage_owner: str = "") -> dict[str, Any]:
         """Forget selected derived artifact registrations without deleting files.
 
         ``stages`` additionally drops the recorded revision request of those
-        stages: the caller is committing a replacement package for them, so no
-        correction is "in flight" any more and the rebuilt artifacts can be
-        approved again.
+        stages, but only when ``stage_owner`` is the task that wrote it: the
+        caller is committing a replacement package for them, so its own request
+        is no longer "in flight" and the rebuilt artifacts can be approved
+        again. A request owned by another (still queued) correction is
+        preserved, and an unknown owner drops nothing.
         """
         clean_names = {str(name).strip() for name in names if str(name).strip()}
         clean_approvals = {str(name).strip() for name in (approvals or []) if str(name).strip()}
         clean_stages = {str(stage).strip().lower() for stage in (stages or []) if str(stage).strip()}
+        clean_owner = str(stage_owner or "").strip()
 
         def mutate(manifest):
             artifacts = manifest.setdefault("artifacts", {})
@@ -536,8 +554,8 @@ class SessionManifestStore:
             approval_map = manifest.setdefault("approvals", {})
             for name in clean_approvals:
                 approval_map.pop(name, None)
-            if clean_stages:
-                self._drop_pending_revisions(manifest, clean_stages)
+            if clean_stages and clean_owner:
+                self._drop_pending_revisions(manifest, clean_stages, owner=clean_owner)
             manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
 

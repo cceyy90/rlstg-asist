@@ -695,10 +695,17 @@ def _main():
         return
 
     if stage == "B":
+        # A finishing correction may only clear the pending-revision record it
+        # created itself (see ControlledPipeline.run_script/set_manual_script).
+        task_id = os.environ.get("CONTROLLED_TASK_ID", "").strip()
         if action == "script_ai":
-            result = flow.reevaluate_script(session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log)
+            result = flow.reevaluate_script(
+                session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log, task_id=task_id,
+            )
         elif action == "script_manual":
-            result = flow.set_manual_script(session_id, os.environ.get("CONTROLLED_NOTE", ""))
+            result = flow.set_manual_script(
+                session_id, os.environ.get("CONTROLLED_NOTE", ""), task_id=task_id,
+            )
         elif action == "script_generate" and manifest.get("status") == "METIN_ONAYI_BEKLIYOR":
             current = store.read(session_id)
             result = {
