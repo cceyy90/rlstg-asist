@@ -421,6 +421,59 @@ def test_p1_1_ilk_asama_gorevi_calisirken_iptal_kaynak_videoyu_silmez(ortam):
     assert tamamlanan["state"] == "completed"
 
 
+
+def test_p1_1_ikinci_iptal_kapisi_a_kuyrukta_gorevi_ve_kaynagi_korur(ortam):
+    """P1-1 NOT-1: A_KUYRUKTA ilk kurtarma kapısını atlar; ikinci kapı
+    tg_* kimlikli aktif MANUEL görevi görüp iptali reddetmelidir."""
+    uid = "9102"
+    vds_bot.PENDING[uid] = {
+        "type": "video", "file_id": "dosya-2", "filename": "kaynak-a-kuyrukta.mp4",
+        "note": "", "chat_id": CHAT_ID, "update_id": uid,
+    }
+    try:
+        # İlk Stage A görevi gerçek buton_isle yoluyla tg_<update_id> olarak eklenir.
+        vds_bot.buton_isle({
+            "id": "cb-p1-1-a-kuyrukta", "data": f"manual:dengeli:{uid}",
+            "message": {"message_id": 911, "chat": {"id": CHAT_ID}},
+        })
+    finally:
+        vds_bot.PENDING.pop(uid, None)
+
+    task_id = f"tg_man_{CHAT_ID}_{uid}"
+    task = ortam.scheduler.get(task_id)
+    assert task["session_id"] == f"tg_{uid}"
+    assert task["mode"] == "MANUEL" and task["state"] == "queued"
+    running = ortam.scheduler.claim_next("worker-1")
+    assert running["task_id"] == task_id and running["state"] == "running"
+
+    # Worker manifesti farklı UUID ile açılmış, ancak henüz A_CALISIYOR'a geçmemiştir.
+    source = ortam.kok / "kaynak-a-kuyrukta.mp4"
+    source.write_bytes(b"a-kuyrukta-kaynak-icerigi")
+    manifest = ortam.store.create_session(
+        CHAT_ID, source_path=source,
+        metadata={"controlled_pipeline": True}, reserve_bytes=0,
+    )
+    sid = manifest["session_id"]
+    assert sid != task["session_id"]
+    ortam.store._write_update(
+        sid, manifest["revision"], lambda current: current.update(status="A_KUYRUKTA"),
+    )
+    kaynak_yolu = ortam.store.verify_source(sid)
+    assert kaynak_yolu is not None
+    assert kaynak_yolu.read_bytes() == b"a-kuyrukta-kaynak-icerigi"
+
+    # A_KUYRUKTA ilk kapıyı çalıştırmaz; bu çağrı özellikle ikinci kapıyı sınar.
+    vds_bot._controlled_cancel(CHAT_ID)
+
+    sonra = ortam.store.read(sid)
+    assert sonra["status"] == "A_KUYRUKTA", "aktif tg_* görevi varken ikinci kapı iptali reddetmeli"
+    assert ortam.store.verify_source(sid) == kaynak_yolu
+    assert kaynak_yolu.read_bytes() == b"a-kuyrukta-kaynak-icerigi", "kaynak video korunmalı"
+    assert any("kuyrukta veya çalışan" in t.lower() for t in ortam.tum_bildirimler())
+
+    tamamlanan = ortam.scheduler.complete(task_id, "worker-1", running["lease_token"])
+    assert tamamlanan["state"] == "completed"
+
 def test_p1_1_chat_bazli_aktif_manuel_kontrolu_ayrimi(ortam):
     """Chat kontrolü yalnız aynı sohbetin queued/running MANUEL görevini görür."""
     assert ortam.scheduler.has_active_manual_chat_tasks("42") is False
