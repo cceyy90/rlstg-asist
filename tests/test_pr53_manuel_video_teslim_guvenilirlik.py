@@ -77,17 +77,42 @@ class _Telegram:
         if self.watch is not None and self.watch.is_file():
             self.watch_hashes.append(sha256_file(self.watch))
         outcome = self.outcomes[min(index, len(self.outcomes) - 1)] if self.outcomes else _basari()
+        # Önce tip kontrolü: Exception outcome'ta .get() çağrısı AttributeError üretip
+        # asıl hatayı maskelemesin. Exception için HTTP status yoktur (None).
+        status = outcome.get("status_code") if isinstance(outcome, dict) else None
         self.posts.append({
             "url": url,
             "data": data,
             "file": Path(video[1].name) if video else None,
             "size": os.path.getsize(video[1].name) if video else None,
             "attempt": self.probe() if self.probe else None,
-            "status": outcome.get("status_code"),
+            "status": status,
         })
-        if isinstance(outcome, Exception):
+        if isinstance(outcome, BaseException):
             raise outcome
         return _Response(**outcome)
+
+
+def test_telegram_sahte_outcome_tipi_guvenli_ve_istisna_orijinal(tmp_path):
+    """Exception outcome: status None, gönderim kaydı var, orijinal istisna aynen yükselir.
+    Dict outcome: mevcut HTTP status kaydı korunur."""
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"video")
+    hata = TimeoutError("sahte zaman aşımı")
+    istisna_telegram = _Telegram([hata])
+    with video.open("rb") as fh:
+        with pytest.raises(TimeoutError) as yakalanan:
+            istisna_telegram.post("u", data={}, files={"video": ("v.mp4", fh)})
+    assert yakalanan.value is hata, "orijinal istisna maskelenmemeli"
+    assert len(istisna_telegram.posts) == 1
+    assert istisna_telegram.posts[0]["status"] is None
+    assert istisna_telegram.posts[0]["file"] == video
+
+    dict_telegram = _Telegram([_dort_yuz_on_uc()])
+    with video.open("rb") as fh:
+        yanit = dict_telegram.post("u", data={}, files={"video": ("v.mp4", fh)})
+    assert yanit.status_code == 413
+    assert dict_telegram.posts[0]["status"] == 413
 
 
 def _sahte_boyut(orijinal, orijinal_mb, kopya_mb):
