@@ -138,35 +138,229 @@ def _recover_durable_payloads():
             log(f"Payload görev durumu doğrulanamadı ({task_id}): {type(exc).__name__}: {exc}")
 
 
-def _notify_exhausted_tasks():
-    """Notify once when expired leases exhaust the scheduler's retry budget."""
-    scheduler, payload_store, _worker_id = _scheduler_components()
-    for task_id, payload in payload_store.list():
+# Bounded notification retry (N6): only the exhausted-task notice below uses
+# this. At most 3 attempts, only for transient classes (HTTP 429/5xx explicit
+# responses and connect-phase failures where the request demonstrably never
+# reached Telegram); never for definitive 4xx or read timeouts (ambiguous).
+_EXHAUSTED_NOTICE_MAX_ATTEMPTS = 3
+_EXHAUSTED_NOTICE_RETRY_DELAYS = (0.5, 1.0)
+
+
+def _notice_is_transient(exc) -> bool:
+    """True only when retrying cannot duplicate an already-delivered notice."""
+    status = getattr(exc, "status_code", None)
+    if status == 429 or (type(status) is int and 500 <= status < 600):
+        # Telegram answered with an explicit error response; the message was
+        # not accepted, so a bounded retry cannot create a duplicate.
+        return True
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return True
+    if isinstance(exc, requests.exceptions.ConnectionError) and getattr(exc, "response", None) is None:
+        # Retry only connect-phase failures (DNS/connect), never a reset
+        # while reading the response, which stays ambiguous.
+        seen = set()
+        current = exc
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            if type(current).__name__ in {
+                "NewConnectionError", "NameResolutionError", "ConnectTimeoutError",
+            }:
+                return True
+            current = current.__cause__ or current.__context__
+    return False
+
+
+def _send_exhausted_notice(chat_id, text, keyboard=None):
+    """Send one notice with the bounded N6 retry.
+
+    Returns ``(message_id, definitive_http_status, error_type)`` where
+    exactly one outcome is meaningful: a positive message id (delivered),
+    a definitive 4xx status (never retry), or neither (ambiguous: the
+    ledger record prevents any later resend).
+    """
+    attempts = max(1, int(_EXHAUSTED_NOTICE_MAX_ATTEMPTS))
+    delays = tuple(_EXHAUSTED_NOTICE_RETRY_DELAYS or ())
+    for attempt in range(attempts):
         try:
-            task = scheduler.get(task_id)
-        except Exception:
+            params = {"chat_id": chat_id, "text": str(text)[:4096]}
+            if keyboard:
+                params["reply_markup"] = keyboard
+            result = api("sendMessage", params)
+            message_id = result.get("message_id") if isinstance(result, dict) else None
+            if type(message_id) is int and message_id > 0:
+                return message_id, None, None
+            return None, None, "unverified_response"
+        except Exception as exc:
+            if _notice_is_transient(exc) and attempt < attempts - 1:
+                delay = delays[min(attempt, len(delays) - 1)] if delays else 0
+                if delay:
+                    time.sleep(delay)
+                continue
+            status = getattr(exc, "status_code", None)
+            definitive = status if (
+                type(status) is int and 400 <= status < 500 and status != 429
+            ) else None
+            return None, definitive, type(exc).__name__
+    return None, None, "attempts_exhausted"
+
+
+_MANUEL_EXHAUSTED_STAGE_STATUSES = {
+    "A": frozenset({"A_KUYRUKTA", "A_CALISIYOR"}),
+    "B": frozenset({"B_KUYRUKTA", "B_CALISIYOR"}),
+    "C": frozenset({"C_KUYRUKTA", "C_CALISIYOR"}),
+    "E": frozenset({"E_KUYRUKTA", "E_CALISIYOR", "GONDERILIYOR"}),
+}
+
+
+def _recover_exhausted_manual_session(scheduler, task, payload):
+    """Move a MANUEL session off ``*_CALISIYOR`` after lease exhaustion (F1).
+
+    Only the exhausted task's own session is touched, and only when the
+    session is still in that task's stage, that task's chat owns the
+    session, no other MANUEL task for the session is queued/running, and
+    the session is not terminal. A delivery in ``GONDERILIYOR`` whose
+    outcome is uncertain becomes ``TESLIM_BELIRSIZ`` instead of being made
+    retryable. Returns the refreshed manifest, or None when recovery does
+    not apply (AUTO tasks, pre-session first-stage failures, mismatches).
+
+    Deployment assumption (C-3): a single dispatcher process runs this
+    recovery; multi-instance dispatch is not supported or added here. The
+    scheduler lease fencing still protects task execution itself.
+    """
+    try:
+        if str(task.get("mode") or "") != "MANUEL":
+            return None
+        session_id = str(task.get("session_id") or "")
+        if not session_id or str((payload or {}).get("session_id") or "") != session_id:
+            return None
+        stage = str(task.get("stage") or "").upper()
+        expected_statuses = _MANUEL_EXHAUSTED_STAGE_STATUSES.get(stage)
+        if not expected_statuses:
+            return None
+        store = _controlled_store()
+        manifest = store.read(session_id)
+        if manifest.get("chat_id") != str(task.get("chat_id") or ""):
+            return None
+        if (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
+            return None
+        status = str(manifest.get("status") or "")
+        if status not in expected_statuses:
+            return None
+        if scheduler.has_active_manual_session_tasks(session_id):
+            return None
+        fresh = store.read(session_id)
+        # Re-verify on the fresh revision: a concurrent callback must not
+        # let this recovery move a session that has since advanced stage.
+        if (
+            str(fresh.get("status") or "") != status
+            or fresh.get("chat_id") != str(task.get("chat_id") or "")
+            or (fresh.get("metadata") or {}).get("controlled_pipeline") is not True
+        ):
+            return None
+        if status == "GONDERILIYOR":
+            ledger_id = str(
+                (payload or {}).get("delivery_task_id") or f"controlled_{session_id}_E"
+            )
+            summary = DeliveryLedger(TASK_QUEUE_ROOT, ledger_id).recover()
+            assets = summary.get("assets") or {}
+            uncertain = summary.get("overall") == "ambiguous" or any(
+                (asset or {}).get("status") in {"ambiguous", "sending"}
+                for asset in assets.values()
+            )
+            if uncertain:
+                # A send may already have reached Telegram; never make it
+                # silently retryable (operator resolution stays available).
+                store.transition(
+                    session_id, fresh["revision"], "TESLIM_BELIRSIZ",
+                    error="Telegram teslimatı belirsiz: worker kesintisi gönderim sırasında oldu.",
+                )
+            else:
+                store.transition(
+                    session_id, fresh["revision"], "HATA_KURTARILABILIR",
+                    error="Kontrollü Stage E: worker kesintileri deneme sınırına ulaştı; "
+                          "kesin ret/başlamamış teslimat güvenli aşamadan yeniden denenebilir.",
+                )
+        else:
+            store.transition(
+                session_id, fresh["revision"], "HATA_KURTARILABILIR",
+                error="Worker kesintileri deneme sınırına ulaştı; oturum güvenli aşamadan devam edebilir.",
+            )
+        return store.read(session_id)
+    except Exception as exc:
+        log(f"Tükenmiş MANUEL oturum kurtarılamadı ({task.get('task_id')}): "
+            f"{type(exc).__name__}: {exc}")
+        return None
+
+
+def _notify_exhausted_tasks():
+    """Notify once when expired leases exhaust the scheduler's retry budget.
+
+    N5: candidates come from one locked queue read (``tasks_with_state``);
+    task payloads are fetched only for exhausted tasks instead of listing
+    and re-reading every durable payload on every dispatcher loop.
+    """
+    scheduler, payload_store, _worker_id = _scheduler_components()
+    try:
+        exhausted = [
+            task for task in scheduler.tasks_with_state("failed")
+            if task.get("last_error") == "worker_lease_expired"
+        ]
+    except Exception as exc:
+        log(f"Tükenmiş görev taraması yapılamadı: {type(exc).__name__}: {exc}")
+        return
+    for task in exhausted:
+        task_id = task["task_id"]
+        try:
+            payload = payload_store.get(task_id)
+        except Exception as exc:
+            log(f"Tükenmiş görev verisi okunamadı ({task_id}): {type(exc).__name__}")
             continue
-        if task.get("state") != "failed" or task.get("last_error") != "worker_lease_expired":
-            continue
+        # F1: recover this task's own MANUEL session before notifying, so the
+        # notice can carry the working resume button for the real state.
+        recovered = _recover_exhausted_manual_session(scheduler, task, payload)
         try:
             ledger = DeliveryLedger(TASK_QUEUE_ROOT, task_id)
             summary = ledger.recover()
             notice = summary.get("assets", {}).get("scheduler_failure_notice", {})
             if notice.get("status") in {"delivered", "ambiguous", "sending", "failed_definitive"}:
                 continue
+            keyboard = None
+            if recovered is not None and recovered.get("status") == "HATA_KURTARILABILIR":
+                text = (
+                    "⚠️ Üretim görevi worker kesintileri nedeniyle 3 denemede tamamlanamadı. "
+                    "Oturum ve önceki onayların korundu; aşağıdaki düğmeyle güvenli kaldığı "
+                    "aşamadan devam edebilirsin."
+                )
+                try:
+                    keyboard = _kontrollu_kurtarma_klavyesi(_controlled_store(), recovered)
+                except Exception:
+                    keyboard = None
+            elif recovered is not None and recovered.get("status") == "TESLIM_BELIRSIZ":
+                text = (
+                    "⚠️ Üretim görevi worker kesintileri nedeniyle 3 denemede tamamlanamadı "
+                    "ve Telegram teslimatının sonucu belirsiz kaldı. Çift gönderimi önlemek "
+                    "için otomatik tekrar yapılmadı; sohbeti kontrol et, gerekirse "
+                    "/kontrollu_iptal ile teslimatı doğrulayabilirsin."
+                )
+            else:
+                text = (
+                    "⚠️ Üretim görevi worker kesintileri nedeniyle 3 denemede tamamlanamadı. "
+                    "İş verisi korundu; yeniden başlatmak için videoyu/metni tekrar gönderebilirsin."
+                )
             ledger.initialize_assets({"scheduler_failure_notice": "pending"})
             ledger.begin("scheduler_failure_notice", 0, 1, lease_valid=lambda: True)
-            response = send(
-                payload.get("chat_id"),
-                "⚠️ Üretim görevi worker kesintileri nedeniyle 3 denemede tamamlanamadı. "
-                "İş verisi korundu; yeniden başlatmak için videoyu/metni tekrar gönderebilirsin.",
+            message_id, definitive_status, error_type = _send_exhausted_notice(
+                payload.get("chat_id") or task.get("chat_id"), text, keyboard,
             )
-            message_id = response.get("message_id") if isinstance(response, dict) else None
-            ledger.finish(
-                "scheduler_failure_notice", 0,
-                "delivered" if type(message_id) is int and message_id > 0 else "ambiguous",
-                message_id=message_id if type(message_id) is int and message_id > 0 else None,
-            )
+            if message_id is not None:
+                ledger.finish("scheduler_failure_notice", 0, "delivered",
+                              message_id=message_id)
+            elif definitive_status is not None:
+                ledger.finish("scheduler_failure_notice", 0, "failed_definitive",
+                              http_status=definitive_status, error_type=error_type)
+            else:
+                ledger.finish("scheduler_failure_notice", 0, "ambiguous",
+                              error_type=error_type)
         except Exception as exc:
             log(f"Başarısız görev bildirimi kaydedilemedi ({task_id}): {type(exc).__name__}")
 
@@ -309,9 +503,16 @@ def api(method, params=None, timeout=60):
     try:
         data = r.json()
     except Exception:
-        raise RuntimeError(f"{method}: HTTP {r.status_code}")
+        error = RuntimeError(f"{method}: HTTP {r.status_code}")
+        error.status_code = r.status_code
+        raise error
     if not data.get("ok"):
-        raise RuntimeError(f"{method}: {data.get('description')}")
+        error = RuntimeError(f"{method}: {data.get('description')}")
+        # Additive only: lets the bounded notification retry (N6) classify
+        # definitive 4xx vs transient 429/5xx responses. Existing callers
+        # that catch RuntimeError are unaffected.
+        error.status_code = r.status_code
+        raise error
     return data["result"]
 
 
@@ -786,12 +987,17 @@ def _kapasite_engelini_bildir(task, job, scheduler, worker_id, kapasite_engeli):
         log(f"⚠️ Kapasite engeli bildirimi Telegram'a ulaşmadı (görev={task_id}); "
             f"görev capacity_reserve_blocked olarak kayıtlı, oturum kayıtları korunuyor.")
         if manifest:
-            # Ulaşılabilirliği doğrulanmış yolları yaz: /kontrollu_iptal yalnız
-            # kuyrukta bekleyen/onay bekleyen oturumlarda çalışır.
+            # Ulaşılabilirliği doğrulanmış yolları yaz: /kontrollu_iptal
+            # kuyrukta bekleyen/onay bekleyen oturumlarda çalışır; PR #55/F1
+            # sonrası görevi bırakılmış ``*_CALISIYOR`` oturumu da önce
+            # kurtarılabilir duruma alıp kapatabilir.
             durum = str(manifest.get("status") or "")
             if durum in IPTAL_EDILEBILIR_DURUMLAR:
                 log(f"   Oturum {durum}; kullanıcı /kontrollu_iptal ile oturumu kapatıp "
                     f"yeniden başlatabilir (bu görev zaten bırakıldı, aktif görev yok).")
+            elif durum in {"A_CALISIYOR", "B_CALISIYOR", "C_CALISIYOR", "E_CALISIYOR"}:
+                log(f"   Oturum {durum}; bu görev bırakıldığı için aktif görev yok, "
+                    f"kullanıcı /kontrollu_iptal ile askıda kalan oturumu kurtarıp kapatabilir.")
             elif durum == "TESLIM_BELIRSIZ":
                 log(f"   Oturum {durum}; kullanıcı /kontrollu_iptal ile teslimatı doğrulayabilir.")
             else:
@@ -1518,9 +1724,29 @@ def _enqueue_manual_task(chat_id, session_id, stage, action, *, note="", source_
 
 
 # Stage actions that replace a stage's package carry a durable revision request
-# for that stage. Only the script gate needs it today: an old "metni onayla"
-# button must never skip a correction the user already sent for redaction.
-_STAGE_ACTION_REVISION_STAGE = {"script_ai": "script", "script_manual": "script"}
+# for that stage: an old approval button must never skip a correction the user
+# already sent for redaction. PR #55 (C-2) extends the PR #54 script marker to
+# the story/threads/cover gates, which share the same reachable race (the
+# correction task stays queued while the previous review message and its
+# approval button remain live in the same waiting status).
+_STAGE_ACTION_REVISION_STAGE = {
+    "script_ai": "script", "script_manual": "script",
+    "story_ai": "story", "story_manual": "story",
+    "threads_ai": "threads", "cover_ai": "cover",
+}
+
+# Approval/selection buttons that must not overtake a queued correction of
+# their stage (C-2). The marker check runs before any approval is recorded;
+# a finished correction's stale marker is cleared by ``_stage_revision_state``
+# so the current package can then be approved normally.
+_REVISION_GATED_CALLBACKS = {
+    "story_ok": ("story", "Hikâye"),
+    "script_ok": ("script", "Senaryo"),
+    "threads_ok": ("threads", "Threads"),
+    "thr_pick": ("threads", "Threads"),
+    "cov_ok": ("cover", "Kapak"),
+    "cov_pick": ("cover", "Kapak"),
+}
 
 
 def _pending_revision_entry(manifest, stage):
@@ -1593,6 +1819,21 @@ def _controlled_cancel(chat_id):
             reply_markup=keyboard,
         )
         return
+    # F1: worker kesintileriyle sahipsiz kalan ``*_CALISIYOR`` oturumu önce
+    # kurtarılabilir duruma alınır; böylece iptal de (ve resume da) doğru
+    # oturum üzerinden çalışır. Oturumun gerçekten kuyrukta/çalışan görevi
+    # varsa kurtarma yapılmaz ve aşağıdaki ret mesajı aynen geçerlidir.
+    if status in {"A_CALISIYOR", "B_CALISIYOR", "C_CALISIYOR", "E_CALISIYOR"}:
+        try:
+            scheduler, _payload_store, _worker_id = _scheduler_components()
+            if not scheduler.has_active_manual_session_tasks(session_id):
+                manifest = store.transition(
+                    session_id, manifest["revision"], "HATA_KURTARILABILIR",
+                    error="Worker kesintisi sonrası kalan oturum kurtarılabilir duruma alındı.",
+                )
+                status = str(manifest.get("status") or "")
+        except Exception as exc:
+            log(f"Askıda kalan MANUEL oturum kurtarılamadı: {type(exc).__name__}: {exc}")
     # *_KUYRUKTA = aşama kuyruğa alındı, henüz başlamadı (bkz.
     # ``IPTAL_EDILEBILIR_DURUMLAR``). Bu durumda dosya üretilmediği için iptal
     # güvenlidir; oturumun kuyrukta/çalışan görevi varsa aşağıdaki scheduler
@@ -1774,12 +2015,14 @@ def _controlled_callback(callback):
         # session: a button from an older message of this session is rejected
         # before it can change state or enqueue a task.
         _require_callback_stage(action, manifest)
-        if action == "script_ok":
-            in_flight, manifest = _stage_revision_state(store, session_id, manifest, "script")
+        gated = _REVISION_GATED_CALLBACKS.get(action)
+        if gated:
+            stage_key, stage_label = gated
+            in_flight, manifest = _stage_revision_state(store, session_id, manifest, stage_key)
             if in_flight:
                 raise ValueError(
-                    "Senaryo için yeni bir düzeltme işi kuyrukta veya çalışıyor; "
-                    "bu eski onay geçersiz. Yeni metin geldiğinde güncel düğmeyle onayla."
+                    f"{stage_label} için yeni bir düzeltme işi kuyrukta veya çalışıyor; "
+                    "bu eski onay geçersiz. Yeni paket geldiğinde güncel düğmeyle onayla."
                 )
         selection_identity = _callback_selection_identity(manifest, action)
         if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai", "threads_ai"}:

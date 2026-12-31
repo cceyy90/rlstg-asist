@@ -1084,7 +1084,13 @@ def test_controlled_cancel_does_not_interrupt_a_running_stage(monkeypatch):
         def transition(self, *_args, **_kwargs):
             pytest.fail("Çalışan aşama iptal edilmemeli")
 
+    class Scheduler:
+        def has_active_manual_session_tasks(self, session_id):
+            assert session_id == manifest["session_id"]
+            return True
+
     monkeypatch.setattr(vds_bot, "_controlled_store", Store)
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (Scheduler(), None, "worker"))
     monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_kwargs: messages.append(text))
 
     vds_bot._controlled_cancel(42)

@@ -495,10 +495,23 @@ class ControlledPipeline:
         preview = cover.get("visual_preview") or {}
         if not isinstance(title, dict) or not title:
             return False
-        return (
-            str(title.get("ust") or "") == str(preview.get("ust") or "")
-            and str(title.get("alt") or "") == str(preview.get("alt") or "")
-        )
+        if (
+            str(title.get("ust") or "") != str(preview.get("ust") or "")
+            or str(title.get("alt") or "") != str(preview.get("alt") or "")
+        ):
+            return False
+        # C-5 (PR #55): legacy payloads carry no cover binding, so title
+        # equality is the only available proof. Tighten it with every other
+        # recorded preview field the payload actually carries (dimensions /
+        # cover second): a re-rendered cover with the same titles but a
+        # different frame must not reuse the old video. Fields absent from
+        # an old payload keep the previous title-only fallback (no bulk
+        # migration of historical data).
+        for key in ("genislik", "yukseklik", "saniye"):
+            if title.get(key) is not None and preview.get(key) is not None:
+                if str(title.get(key)) != str(preview.get(key)):
+                    return False
+        return True
 
     @staticmethod
     def _cover_preview_hashes(cover: Any) -> tuple[str | None, str | None]:
@@ -708,6 +721,12 @@ class ControlledPipeline:
             raise
 
     def approve_story(self, session_id: str, expected_revision: int) -> dict[str, Any]:
+        # C-2 (PR #55): a queued story correction makes the previous story
+        # approval stale, exactly like the script gate (F3). The bot clears
+        # markers of finished corrections via ``_stage_revision_state``
+        # before calling this; a marker still present here blocks fail-closed.
+        manifest = self.store.read(session_id)
+        self._require_no_pending_revision(manifest, "story")
         manifest = self.store.approve_story(session_id, expected_revision)
         return self.store.transition(session_id, manifest["revision"], "B_KUYRUKTA")
 
@@ -1891,6 +1910,8 @@ class ControlledPipeline:
         self._require_controlled(manifest)
         if manifest.get("status") != "THREADS_BEKLIYOR":
             raise InvalidTransition("Threads yalnız onay bekleme durumunda onaylanabilir.")
+        # C-2 (PR #55): a queued Threads correction blocks the old approval.
+        self._require_no_pending_revision(manifest, "threads")
         record = (manifest.get("artifacts") or {}).get("threads_state")
         current_hash = record.get("sha256") if isinstance(record, dict) else None
         if not current_hash or str(threads_hash or "") != current_hash:
@@ -2033,6 +2054,8 @@ class ControlledPipeline:
         self._require_controlled(manifest)
         if manifest.get("status") != "KAPAK_BEKLIYOR":
             raise InvalidTransition("Kapak görseli yalnız kapak onay durumunda onaylanabilir.")
+        # C-2 (PR #55): a queued cover correction blocks the old visual approval.
+        self._require_no_pending_revision(manifest, "cover")
         record = (manifest.get("artifacts") or {}).get("cover")
         current_hash = record.get("sha256") if isinstance(record, dict) else None
         if not current_hash or str(cover_hash or "") != current_hash:
@@ -2054,6 +2077,9 @@ class ControlledPipeline:
         """
         manifest = self.store.read(session_id)
         self._require_controlled(manifest)
+        # C-2 (PR #55): a queued cover correction blocks the final approval
+        # (and therefore render) of the superseded cover package.
+        self._require_no_pending_revision(manifest, "cover")
         if cover_hash is not None:
             record = (manifest.get("artifacts") or {}).get("cover")
             current_hash = record.get("sha256") if isinstance(record, dict) else None

@@ -332,14 +332,24 @@ def test_413_fallback_aynı_dosyayi_kontrolsuz_yeniden_yuklemez(tmp_path, monkey
     monkeypatch.setattr(media, "telegram_limitine_sigdir_kademeli", _kademeli(lambda *a, **k: str(orijinal)))
     monkeypatch.setattr(media, "dosya_boyutu_mb", _sahte_boyut(orijinal, 10.0, 10.0))
     ledger, telegram = _ledger_ve_telegram(tmp_path, monkeypatch, [_dort_yuz_on_uc()])
+    loglar = []
 
-    with pytest.raises(RuntimeError, match="aynı dosya yeniden gönderilmedi"):
+    # P2-5 (PR #55): yerel fallback kopyası üretilemezse yerel hata ayrıca
+    # loglanır, ilk Telegram 413 hatası korunarak yükseltilir.
+    with pytest.raises(pipeline_worker.TelegramDeliveryError) as hata:
         worker._send_controlled_final_video(
-            str(orijinal), "açıklama", allow_retry=False, log=lambda *_: None,
+            str(orijinal), "açıklama", allow_retry=False,
+            log=lambda *a: loglar.append(" ".join(str(x) for x in a)),
         )
 
+    assert hata.value.status_code == 413
+    assert any("yerel sıkıştırma kopyası üretilemedi" in satir for satir in loglar), loglar
     assert len(telegram.posts) == 1, "yeni kopya üretilemezse aynı dosya yeniden gönderilmez"
-    assert ledger.summary()["assets"]["controlled_final_video"]["status"] == "failed_definitive"
+    parca = ledger.summary()["assets"]["controlled_final_video"]["parts"]["0"]
+    assert parca["status"] == "failed_definitive"
+    # P2-1 (PR #55): 413 alan boyut deftere kalıcı yazılır; resume aynı
+    # dosyayı tekrar yüklemez.
+    assert parca["rejected_size_bytes"] == orijinal.stat().st_size
 
 
 # --- C) Stage E uçtan uca: manifest + ledger + artifact koruması -----------
@@ -769,9 +779,17 @@ def test_fallback_basarisizliginda_dosya_sizintisi_olmaz(izole_tmp, tmp_path, mo
         return True
 
     monkeypatch.setattr(media, "videoyu_telegram_icin_sikistir", ilk_kucuk_sonra_buyuk)
+    loglar = []
 
-    with pytest.raises(RuntimeError, match="küçük değil"):
-        worker._send_controlled_final_video(str(orijinal), "açıklama", allow_retry=False, log=lambda *_: None)
+    # P2-5 (PR #55): küçülmeyen yerel fallback kopyası ilk 413'ü maskelemez.
+    with pytest.raises(pipeline_worker.TelegramDeliveryError) as hata:
+        worker._send_controlled_final_video(
+            str(orijinal), "açıklama", allow_retry=False,
+            log=lambda *a: loglar.append(" ".join(str(x) for x in a)),
+        )
+    assert hata.value.status_code == 413
+    assert any("yerel sıkıştırma kopyası üretilemedi" in satir and "küçük değil" in satir
+               for satir in loglar), loglar
 
     assert len(telegram.posts) == 1, "küçülmeyen fallback kopyası gönderilmemeli"
     assert _tmp_icerigi(izole_tmp) == set(), "başarısız fallback ve ilk kopya silinmeli"
@@ -873,7 +891,9 @@ def test_stage_e_gercek_akis_413_kurtarma_ve_resume(izole_tmp, tmp_path, monkeyp
 
     Beklenen sıra:
       Çalıştırma 1: [413, 413]  -> orijinal (attempt 1), fallback (attempt 2), ikisi de 413
-      Çalıştırma 2 (resume): [413, 200] -> orijinal (attempt 3, 413), fallback (attempt 4, 200)
+      Çalıştırma 2 (resume): [200] -> PR #55/P2-1: 413 alan ilk dosya tekrar
+      yüklenmez; defterdeki kalıcı sınırın altındaki kopya tek gönderimde
+      başarıyla teslim edilir (attempt 3).
     Her iki çalıştırmanın gönderimleri ayrı ayrı ve toplam olarak doğrulanır.
     """
     orijinal = gercek_limit_alti_video
@@ -913,30 +933,31 @@ def test_stage_e_gercek_akis_413_kurtarma_ve_resume(izole_tmp, tmp_path, monkeyp
         return ortam.final_video, ortam.payload
 
     monkeypatch.setattr(worker, "_existing_render_package", dogrulanmis_paket)
-    ortam.yeni_outcomes([_dort_yuz_on_uc(), _basari()])
+    ortam.yeni_outcomes([_basari()])
     worker.main()
     calisma2 = ortam.telegram_calismalari[1]
 
-    # Çalıştırma 2 gönderimleri. NOT: ilk gönderim, çalıştırma 1'de 413 alan orijinal
-    # dosyanın tekrarıdır (attempt 3). Bu, P2-1 açık davranışının kanıtıdır;
-    # istenen davranış test_p2_1_... (strict xfail) ile ayrıca belgelenmiştir.
-    assert [p["status"] for p in calisma2.posts] == [413, 200]
-    assert [p["attempt"] for p in calisma2.posts] == [3, 4]
-    assert calisma2.posts[0]["file"] == ortam.final_video
-    assert calisma2.posts[0]["size"] == ilk_gonderim_boyutu_1
-    assert calisma2.posts[1]["file"] != ortam.final_video
-    assert calisma2.posts[1]["size"] < calisma2.posts[0]["size"], "kurtarma kopyası ilk gönderimden küçük olmalı"
-    assert calisma2.watch_hashes == [hash_once, hash_once], "çalıştırma 2 orijinal hash'i değiştirmemeli"
+    # Çalıştırma 2 gönderimleri (PR #55/P2-1): KNOWN 413 sınırı defterde
+    # kalıcı olduğundan ilk dosya tekrar yüklenmez; tek gönderim, sınırı
+    # aşan ilk boyuttan küçük kopyayla yapılır (attempt 3).
+    assert [p["status"] for p in calisma2.posts] == [200]
+    assert [p["attempt"] for p in calisma2.posts] == [3]
+    assert calisma2.posts[0]["file"] != ortam.final_video
+    assert calisma2.posts[0]["size"] < ilk_gonderim_boyutu_1, \
+        "kurtarma kopyası bilinen 413 alan ilk boyuttan küçük olmalı"
+    assert calisma2.watch_hashes == [hash_once], "çalıştırma 2 orijinal hash'i değiştirmemeli"
 
     # --- Toplam ve son durum: yalnızca son nesneye değil, tüm çalıştırmalara bakılır ---
     assert len(ortam.telegram_calismalari) == 2
     tum = ortam.tum_gonderimler()
-    assert len(tum) == 4, "iki çalıştırmanın toplam gönderimi 4 olmalı"
+    assert len(tum) == 3, "iki çalıştırmanın toplam gönderimi 3 olmalı (413 alan ilk dosya tekrar yüklenmez)"
     assert [(i, p["status"], p["attempt"]) for i, p in tum] == [
-        (0, 413, 1), (0, 413, 2), (1, 413, 3), (1, 200, 4),
+        (0, 413, 1), (0, 413, 2), (1, 200, 3),
     ]
     assert sum(1 for _, p in tum if p["status"] == 200) == 1, "yalnızca bir başarılı video gönderimi olmalı"
     assert tum[1][1]["file"] != ortam.final_video and tum[1][1]["file"] is not None
+    assert tum[2][1]["size"] < tum[1][1]["size"], \
+        "resume kopyası çalıştırma 1'in 413 alan fallback'inden de küçük olmalı"
 
     m2 = ortam.manifest()
     assert m2["status"] == "TESLIM_EDILDI"
@@ -945,8 +966,9 @@ def test_stage_e_gercek_akis_413_kurtarma_ve_resume(izole_tmp, tmp_path, monkeyp
     assert summary["overall"] == "delivered"
     part = summary["assets"]["controlled_final_video"]["parts"]["0"]
     assert part["status"] == "delivered"
-    assert part["attempt"] == 4
+    assert part["attempt"] == 3
     assert part["http_status"] == 200
+    assert part["rejected_size_bytes"] == tum[1][1]["size"]
 
     # Orijinal artifact: kaynak dosya hash'i iki çalıştırma boyunca korunur.
     # TESLIM_EDILDI sonrası mevcut cleanup_media oturum medyasını bilerek siler (değiştirilmedi).
@@ -955,9 +977,12 @@ def test_stage_e_gercek_akis_413_kurtarma_ve_resume(izole_tmp, tmp_path, monkeyp
 
 
 @requires_ffmpeg
-@pytest.mark.xfail(strict=True, reason="P2-1 açık: iki 413 sonrası yeniden denemede aynı ilk dosya tekrar yüklenir "
-                   "(ledger yalnız attempt/http_status tutar; kalıcı limit/boyut bilgisi yok, delivery_ledger.py kapsam dışı)")
 def test_p2_1_resume_ayni_413_alan_ilk_dosyayi_tekrar_yuklemez(izole_tmp, tmp_path, monkeypatch, gercek_limit_alti_video):
+    """PR #55/P2-1 düzeltmesi: resume, bilinen 413 boyutunu tekrar yüklemez.
+
+    Çalıştırma 1 deftere en küçük reddedilen boyutu kalıcı yazar; çalıştırma
+    2 yalnız o sınırın altındaki tek kopyayı dener.
+    """
     orijinal = gercek_limit_alti_video
     ortam = _ManuelEOrtam(tmp_path, monkeypatch, [_dort_yuz_on_uc(), _dort_yuz_on_uc()],
                           video_bytes=orijinal.read_bytes())
@@ -973,6 +998,129 @@ def test_p2_1_resume_ayni_413_alan_ilk_dosyayi_tekrar_yuklemez(izole_tmp, tmp_pa
         worker.main()
     assert ilk_run_boyut not in [p["size"] for p in ortam.telegram.posts], \
         "bilinen 413 alan ilk dosya yeniden yüklenmemeli"
+    assert len(ortam.telegram.posts) == 1, "resume yalnız sınır altı tek kopyayı denemeli"
+    assert ortam.telegram.posts[0]["size"] < ilk_run_boyut
+    part = ortam.ledger.summary()["assets"]["controlled_final_video"]["parts"]["0"]
+    assert part["rejected_size_bytes"] == ortam.telegram.posts[0]["size"]
+
+
+# --- G) PR #55: P2-3 timeout/connection, P2-4 kademe başlangıcı, P2-5 ayrımı ---
+
+def _istemci_hatasi(tip):
+    return tip("sahte istemci hatası")
+
+
+@pytest.mark.parametrize("tip", [
+    pipeline_worker.requests.ReadTimeout,
+    pipeline_worker.requests.ConnectionError,
+])
+def test_p2_3_stage_e_timeout_ve_connection_belirsiz_ve_cift_gonderim_yok(tmp_path, monkeypatch, tip):
+    """P2-3: istemci hatasında ledger ambiguous, manifest TESLIM_BELIRSIZ ve
+    yeniden denemede video tekrar gönderilmez (çift teslimat koruması)."""
+    ortam = _ManuelEOrtam(tmp_path, monkeypatch, [_istemci_hatasi(tip)])
+    monkeypatch.setattr(media, "telegram_limitine_sigdir_kademeli", _kademeli(_sahte_sikistirma([])))
+    monkeypatch.setattr(media, "dosya_boyutu_mb", _sahte_boyut(ortam.final_video, 10.0, 10.0))
+
+    with pytest.raises(tip):
+        worker.main()
+
+    assert ortam.manifest()["status"] == "TESLIM_BELIRSIZ"
+    parca = ortam.ledger.summary()["assets"]["controlled_final_video"]["parts"]["0"]
+    assert parca["status"] == "ambiguous"
+    assert parca["attempt"] == 1
+    assert len(ortam.telegram.posts) == 1
+
+    ortam.yeni_outcomes([_basari()])
+    with pytest.raises(Exception):
+        worker.main()
+    assert ortam.telegram.posts == [], "belirsiz sonuçta çift gönderim yapılmamalı"
+    assert ortam.manifest()["status"] == "TESLIM_BELIRSIZ"
+
+
+def test_p2_3_fallback_gonderiminde_timeout_temizligi_ve_belirsiz(tmp_path, monkeypatch):
+    """Fallback gönderimi timeout olursa kopyalar silinir, durum belirsiz kalır."""
+    orijinal = tmp_path / "final.mp4"
+    orijinal.write_bytes(b"o" * 20000)
+    monkeypatch.setattr(media, "telegram_limitine_sigdir_kademeli", _kademeli(_sahte_sikistirma([])))
+    monkeypatch.setattr(media, "dosya_boyutu_mb", _sahte_boyut(orijinal, 10.0, 10.0))
+    ledger, telegram = _ledger_ve_telegram(
+        tmp_path, monkeypatch,
+        [_dort_yuz_on_uc(), _istemci_hatasi(pipeline_worker.requests.ReadTimeout)],
+    )
+
+    with pytest.raises(pipeline_worker.requests.ReadTimeout):
+        worker._send_controlled_final_video(
+            str(orijinal), "açıklama", allow_retry=False, log=lambda *_: None,
+        )
+
+    assert len(telegram.posts) == 2, "413 sonrası tek fallback denenmeli; timeout sonrası üçüncü gönderim yok"
+    parca = ledger.summary()["assets"]["controlled_final_video"]["parts"]["0"]
+    assert parca["status"] == "ambiguous" and parca["attempt"] == 2
+    # Fallback kopyası silinir; onaylı orijinal (ilk gönderim dosyası) korunur.
+    assert not telegram.posts[1]["file"].exists()
+    assert telegram.posts[0]["file"] == orijinal and orijinal.is_file()
+
+
+def test_p2_4_fallback_orijinalden_ilk_kademeden_baslar(tmp_path, monkeypatch):
+    """P2-4: fallback sıkıştırma, önceki denemenin kopyasından değil onaylı
+    orijinal dosyadan ve ilk kademeden (baslangic=0) başlar; hedef ilk
+    gönderim boyutunun bir bayt altıdır."""
+    orijinal = tmp_path / "final.mp4"
+    orijinal.write_bytes(b"orijinal-video")
+    kayit = []
+    monkeypatch.setattr(media, "telegram_limitine_sigdir_kademeli", _kademeli(_sahte_sikistirma(kayit)))
+    monkeypatch.setattr(media, "dosya_boyutu_mb", _sahte_boyut(orijinal, 60.0, 40.0))
+    _ledger_ve_telegram(tmp_path, monkeypatch, [_dort_yuz_on_uc(), _basari()])
+
+    worker._send_controlled_final_video(
+        str(orijinal), "açıklama", allow_retry=False, log=lambda *_: None,
+    )
+
+    assert len(kayit) == 2
+    assert kayit[0]["src"] == str(orijinal), "ön sıkıştırma orijinalden başlamalı"
+    assert kayit[1]["src"] == str(orijinal), \
+        "fallback önceki denemenin kopyasından değil orijinalden başlamalı"
+    assert kayit[1]["baslangic"] == 0, "fallback ilk kademeden başlamalı"
+    # İlk gönderim dosyası sahte sıkıştırmanın ilk çıktısıdır: (4-0)*20000 bayt.
+    assert kayit[1]["hedef"] == (4 * 20000) - 1
+
+
+def test_p2_5_yerel_sikistirma_oserror_413_gibi_gosterilmez(tmp_path, monkeypatch):
+    """P2-5: gönderim öncesi yerel sıkıştırma OSError verirse hiç gönderim
+    yapılmaz; hata yerel hata olarak kalır (Telegram 413 değildir)."""
+    orijinal = tmp_path / "final.mp4"
+    orijinal.write_bytes(b"orijinal-video")
+
+    def patlayan(*_a, **_k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(media, "telegram_limitine_sigdir_kademeli", patlayan)
+    monkeypatch.setattr(media, "dosya_boyutu_mb", _sahte_boyut(orijinal, 60.0, 40.0))
+    _ledger, telegram = _ledger_ve_telegram(tmp_path, monkeypatch, [_basari()])
+
+    with pytest.raises(OSError):
+        worker._send_controlled_final_video(
+            str(orijinal), "açıklama", allow_retry=False, log=lambda *_: None,
+        )
+    assert telegram.posts == []
+
+
+def test_p2_5_stage_e_yerel_hata_last_error_413_iceremez(tmp_path, monkeypatch):
+    ortam = _ManuelEOrtam(tmp_path, monkeypatch, [_basari()])
+    monkeypatch.setattr(media, "dosya_boyutu_mb", _sahte_boyut(ortam.final_video, 60.0, 40.0))
+
+    def patlayan(*_a, **_k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(media, "telegram_limitine_sigdir_kademeli", patlayan)
+
+    with pytest.raises(OSError):
+        worker.main()
+
+    manifest = ortam.manifest()
+    assert manifest["status"] == "HATA_KURTARILABILIR"
+    assert "413" not in str(manifest.get("last_error") or "")
+    assert ortam.telegram.posts == []
 
 
 @pytest.mark.parametrize("ilk_bayt", [0, 1, 4096])

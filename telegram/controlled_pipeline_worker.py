@@ -125,7 +125,7 @@ def _manuel_guvenli_teslim_kopyasi(final_video, log):
 _FALLBACK_MIN_BAYT = 4096
 
 
-def _manuel_413_fallback_kopyasi(final_video, ilk_boyut_bayt, log):
+def _manuel_413_fallback_kopyasi(final_video, ilk_boyut_bayt, log, *, ust_sinir_bayt=None):
     """413 sonrası, ilk gönderilen dosyadan KESİN daha küçük tek bir kopya üretir.
 
     Hedef tam bayt olarak ilk_boyut_bayt - 1'dir (MB yuvarlaması yok). Kademe
@@ -135,14 +135,19 @@ def _manuel_413_fallback_kopyasi(final_video, ilk_boyut_bayt, log):
     dosyadan küçük değilse kopya silinir ve hata verilir. Orijinal dosya hiçbir
     koşulda değiştirilmez. Bu fonksiyon en fazla bir kez çağrılır (ikinci 413 sonrası
     üçüncü gönderim yoktur).
+
+    ``ust_sinir_bayt`` (PR #55/P2-1) önceki denemede 413 alan en küçük boyutu
+    verir: hedef o sınırın da altına iner, böylece bilinen reddedilmiş
+    boyuttan büyük bir kopya boşa yeniden denenmez.
     """
     from core.media import telegram_limitine_sigdir_kademeli
 
     final_video = Path(final_video)
     limit_mb = _telegram_video_limit_mb()
     ilk = int(ilk_boyut_bayt)
-    hedef = ilk - 1
-    if ilk <= 0 or hedef < _FALLBACK_MIN_BAYT:
+    ust = ilk if ust_sinir_bayt is None else min(ilk, int(ust_sinir_bayt))
+    hedef = ust - 1
+    if ilk <= 0 or ust <= 0 or hedef < _FALLBACK_MIN_BAYT:
         raise RuntimeError(
             "Telegram 413 verdi ve ilk gönderim dosyası daha küçük bir kopya üretmek için çok küçük; "
             "aynı dosya yeniden gönderilmedi."
@@ -168,7 +173,8 @@ def _manuel_413_fallback_kopyasi(final_video, ilk_boyut_bayt, log):
     return fallback_path, idx
 
 
-def _send_controlled_final_video(final_video, video_caption, allow_retry, log):
+def _send_controlled_final_video(final_video, video_caption, allow_retry, log,
+                                 *, known_rejected_bayt=None):
     """Onaylı final videoyu boyut güvenliği ve tek 413 fallback'iyle teslim eder.
 
     İlk gönderim öncesi video boyutu güvenli limite göre kontrol edilir; gerekirse
@@ -176,28 +182,83 @@ def _send_controlled_final_video(final_video, video_caption, allow_retry, log):
     teslimat kimliğiyle yalnız bir kez, ilk kopyadan daha agresif bir kademeyle
     yeni kopya denenir. Belirsiz/timeout sonucu 413 değildir ve otomatik
     yeniden denenmez.
+
+    PR #55/P2-1: ``known_rejected_bayt`` önceki denemede 413 alan en küçük
+    boyuttur. İlk dosya o boya eşit/büyükse aynı dosya yeniden yüklenmez;
+    doğrudan o sınırın da altındaki kopya denenir. Her 413, deftere
+    ``rejected_size_bytes`` olarak kalıcı yazılır.
+
+    PR #55/P2-5: 413 sonrası yerel sıkıştırma kopyası üretilemezse yerel
+    hata ayrıca loglanır ve ilk Telegram 413 hatası korunarak yükseltilir;
+    yerel hata Telegram 413 gibi gösterilmez.
     """
-    from telegram.telegram_pipeline_worker import TelegramDeliveryError, send_video
+    from telegram.telegram_pipeline_worker import (
+        TelegramDeliveryError, _delivery_context, send_video,
+    )
 
     final_video = Path(final_video)
     delivery_path, _ilk_kademe = _manuel_guvenli_teslim_kopyasi(final_video, log)
+    if not Path(delivery_path).is_file():
+        raise RuntimeError("Teslim edilecek final video bulunamadı; gönderim başlatılmadı.")
+
+    def _record_rejected(boyut):
+        try:
+            context = _delivery_context()
+            if context:
+                context[0].record_rejected_size("controlled_final_video", 0, int(boyut))
+        except Exception as record_exc:
+            log(f"⚠️ 413 reddedilen boyutu teslimat defterine yazılamadı: {type(record_exc).__name__}")
+
+    def _send_once(path, retry_flag):
+        return send_video(
+            str(path), video_caption,
+            delivery_key="controlled_final_video", allow_retry=retry_flag,
+        )
+
     try:
         ilk_boyut = Path(delivery_path).stat().st_size
-        try:
-            send_video(
-                str(delivery_path), video_caption,
-                delivery_key="controlled_final_video", allow_retry=allow_retry,
+        known = int(known_rejected_bayt) if known_rejected_bayt else None
+        if known is not None and known > 0 and ilk_boyut >= known:
+            log(f"♻️ Önceki denemede {known} bayt ve üstü Telegram 413 aldı; "
+                "aynı dosya yeniden yüklenmeden daha küçük kopya hazırlanacak.")
+            fallback_path, _ = _manuel_413_fallback_kopyasi(
+                final_video, ilk_boyut, log, ust_sinir_bayt=known,
             )
+            fallback_bayt = Path(fallback_path).stat().st_size
+            try:
+                _send_once(fallback_path, True)
+            except TelegramDeliveryError as exc:
+                if exc.status_code == 413:
+                    _record_rejected(fallback_bayt)
+                    log(f"⚠️ Küçültülmüş MANUEL kopya da Telegram 413 aldı; "
+                        f"aynı dosya yeniden gönderilmedi: {str(exc)[:160]}")
+                raise
+            finally:
+                _guvenli_gecici_kopyayi_sil(fallback_path, final_video, log)
+            return
+        try:
+            _send_once(delivery_path, allow_retry)
         except TelegramDeliveryError as exc:
             if exc.status_code != 413:
                 raise
+            _record_rejected(ilk_boyut)
             log(f"⚠️ Telegram 413 (dosya çok büyük); daha agresif kademeyle tek kez yeniden denenecek: {str(exc)[:160]}")
-            fallback_path, _ = _manuel_413_fallback_kopyasi(final_video, ilk_boyut, log)
             try:
-                send_video(
-                    str(fallback_path), video_caption,
-                    delivery_key="controlled_final_video", allow_retry=True,
-                )
+                fallback_path, _ = _manuel_413_fallback_kopyasi(final_video, ilk_boyut, log)
+            except Exception as fallback_exc:
+                log(f"⚠️ Telegram 413 sonrası yerel sıkıştırma kopyası üretilemedi "
+                    f"({type(fallback_exc).__name__}: {str(fallback_exc)[:160]}); "
+                    "ilk 413 korunuyor, aynı dosya yeniden gönderilmedi.")
+                raise exc
+            fallback_bayt = Path(fallback_path).stat().st_size
+            try:
+                _send_once(fallback_path, True)
+            except TelegramDeliveryError as exc2:
+                if getattr(exc2, "status_code", None) == 413:
+                    _record_rejected(fallback_bayt)
+                    log(f"⚠️ Sıkıştırılmış MANUEL fallback kopyası da Telegram 413 aldı; "
+                        f"üçüncü gönderim yapılmayacak: {str(exc2)[:160]}")
+                raise
             finally:
                 _guvenli_gecici_kopyayi_sil(fallback_path, final_video, log)
     finally:
@@ -947,10 +1008,17 @@ def _main():
             if video_status in {"ambiguous", "sending"}:
                 raise RuntimeError("Final video Telegram teslimatının sonucu belirsiz; tekrar gönderilmeyecek.")
             if video_status != "delivered":
+                # P2-1 (PR #55): önceki denemede 413 alan boyut defterde
+                # kalıcıdır; aynı ilk dosya boşa yeniden yüklenmez.
+                rejected_part = ((video_asset.get("parts") or {}).get("0") or {})
+                known_rejected = rejected_part.get("rejected_size_bytes")
                 _send_controlled_final_video(
                     str(final_video), video_caption,
                     allow_retry=video_status == "failed_definitive",
                     log=log,
+                    known_rejected_bayt=(
+                        known_rejected if type(known_rejected) is int else None
+                    ),
                 )
             caption_asset = delivery_assets.get("controlled_caption") or {}
             caption_status = caption_asset.get("status")
