@@ -597,6 +597,16 @@ def test_controlled_text_reply_becomes_stage_note_not_a_new_auto_job(monkeypatch
         def read(self, _session_id):
             return dict(manifest)
 
+        def request_stage_revision(self, _session_id, _revision, stage, *, task_id="", kind=""):
+            manifest["metadata"].setdefault("pending_revisions", {})[stage] = {
+                "task_id": task_id, "kind": kind,
+            }
+            return dict(manifest)
+
+        def clear_pending_revision(self, _session_id, _revision, stage):
+            (manifest["metadata"].get("pending_revisions") or {}).pop(stage, None)
+            return dict(manifest)
+
     monkeypatch.setattr(vds_bot, "_controlled_store", Store)
     monkeypatch.setattr(vds_bot, "_enqueue_manual_task", lambda *a, **k: queued.append((a, k, manifest["metadata"].get("awaiting_input"))))
     monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
@@ -677,6 +687,16 @@ def test_controlled_text_input_keeps_awaiting_state_when_enqueue_fails(monkeypat
                 manifest["metadata"]["awaiting_input"] = value
                 if prompt_message_id is not None:
                     manifest["metadata"]["awaiting_input_message_id"] = prompt_message_id
+            return dict(manifest)
+
+        def request_stage_revision(self, _session_id, _revision, stage, *, task_id="", kind=""):
+            manifest["metadata"].setdefault("pending_revisions", {})[stage] = {
+                "task_id": task_id, "kind": kind,
+            }
+            return dict(manifest)
+
+        def clear_pending_revision(self, _session_id, _revision, stage):
+            (manifest["metadata"].get("pending_revisions") or {}).pop(stage, None)
             return dict(manifest)
 
     monkeypatch.setattr(vds_bot, "_controlled_store", Store)

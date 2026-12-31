@@ -154,6 +154,9 @@ def test_stage_e_delivery_retry_reuses_existing_final_video_without_rendering(tm
         def _qa_state_passed(self, _state):
             return True
 
+        def _render_used_approved_cover(self, _manifest, _payload):
+            return True
+
         def run_render(self, *_args, **_kwargs):
             raise AssertionError("A delivery-only retry must not render again")
 
