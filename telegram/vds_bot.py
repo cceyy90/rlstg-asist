@@ -4,6 +4,7 @@ Cloudflare Worker + GitHub Actions yerine geçer. Mevcut Reels üretim
 pipeline'ını değiştirmeden girdiyi kalıcı AUTO kuyruğuna alır ve tek worker
 olarak alt süreçte çalıştırır. İşler sırayla yürür.
 """
+import hashlib
 import json
 import os
 import queue
@@ -1475,10 +1476,23 @@ def eski_bekleyenleri_temizle():
             PENDING.pop(anahtar, None)
 
 
-def _enqueue_manual_task(chat_id, session_id, stage, action, *, note="", source_payload=None, update_id=None):
+def _manual_task_id(chat_id, session_id, stage, action, update_id, identity=""):
+    """Deterministic MANUEL task identity for one button/selection.
+
+    ``update_id`` keeps the Telegram message the button belongs to (double taps
+    map to the same task), ``identity`` adds the selection the button was
+    produced for, so a *new* selection on the same message never reuses an
+    already finished task id.
+    """
+    suffix = f"_{identity}" if str(identity or "").strip() else ""
+    return f"tg_man_{chat_id}_{session_id or 'new'}_{stage}_{action}_{update_id}{suffix}"
+
+
+def _enqueue_manual_task(chat_id, session_id, stage, action, *, note="", source_payload=None,
+                         update_id=None, identity=""):
     scheduler, payload_store, _worker_id = _scheduler_components()
     update_id = str(update_id or int(time.time() * 1000))
-    task_id = f"tg_man_{chat_id}_{session_id or 'new'}_{stage}_{action}_{update_id}"
+    task_id = _manual_task_id(chat_id, session_id, stage, action, update_id, identity)
     payload = dict(source_payload or {})
     payload.update({
         "type": payload.get("type") or "text",
@@ -1498,6 +1512,55 @@ def _enqueue_manual_task(chat_id, session_id, stage, action, *, note="", source_
     )
     SCHEDULER_WAKE.set()
     return task_id
+
+
+# Stage actions that replace a stage's package carry a durable revision request
+# for that stage. Only the script gate needs it today: an old "metni onayla"
+# button must never skip a correction the user already sent for redaction.
+_STAGE_ACTION_REVISION_STAGE = {"script_ai": "script", "script_manual": "script"}
+
+
+def _pending_revision_entry(manifest, stage):
+    pending = (manifest.get("metadata") or {}).get("pending_revisions")
+    if not isinstance(pending, dict):
+        return None
+    entry = pending.get(str(stage))
+    return entry if isinstance(entry, dict) and entry else None
+
+
+def _stage_revision_state(store, session_id, manifest, stage):
+    """Return ``(in_flight, manifest)`` for the durable revision request.
+
+    A request whose task already ended (worker crash, model error, exhausted
+    retries) never produced a replacement package, so it is not in flight: the
+    record is dropped and the previous approval gate reopens instead of leaving
+    the session stuck. Anything that cannot be proven finished fails closed.
+    The returned manifest is refreshed whenever the record was dropped, so the
+    caller never continues on a stale revision.
+    """
+    entry = _pending_revision_entry(manifest, stage)
+    if not entry:
+        return False, manifest
+    task_id = str(entry.get("task_id") or "")
+    if not task_id:
+        return True, manifest
+    try:
+        scheduler, _payload_store, _worker_id = _scheduler_components()
+        task = scheduler.get(task_id)
+    except TaskNotFound:
+        task = None
+    except Exception as exc:
+        log(f"Bekleyen düzeltme görevi durumu okunamadı: {type(exc).__name__}: {exc}")
+        return True, manifest
+    if isinstance(task, dict) and str(task.get("state") or "") in {"queued", "running"}:
+        return True, manifest
+    try:
+        current = store.read(session_id)
+        cleared = store.clear_pending_revision(session_id, current["revision"], stage)
+    except Exception as exc:
+        log(f"Bekleyen düzeltme kaydı temizlenemedi: {type(exc).__name__}: {exc}")
+        return True, manifest
+    return False, cleared
 
 
 def _controlled_store():
@@ -1563,6 +1626,92 @@ def _controlled_cancel(chat_id):
     send(chat_id, "🛑 Kontrollü MANUEL oturum iptal edildi. Yeni bir iş başlatabilirsin.")
 
 
+# Which session status each controlled button is allowed to act in. A callback
+# for any other status belongs to a stale message and is rejected before it can
+# touch the session or enqueue work.
+_CALLBACK_STATUSES = {
+    "story_ok": {"HIKAYE_BEKLIYOR"},
+    "story_ai": {"HIKAYE_BEKLIYOR"},
+    "story_manual": {"HIKAYE_BEKLIYOR"},
+    "script_ok": {"METIN_ONAYI_BEKLIYOR"},
+    "script_ai": {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"},
+    "script_manual": {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"},
+    "threads_ok": {"THREADS_BEKLIYOR"},
+    "threads_ai": {"THREADS_BEKLIYOR"},
+    "thr_pick": {"THREADS_BEKLIYOR"},
+    "cov_ok": {"KAPAK_BEKLIYOR"},
+    "cov_pick": {"KAPAK_BEKLIYOR"},
+    "cov_titles": {"KAPAK_BEKLIYOR"},
+    "cov_review": {"KAPAK_BEKLIYOR"},
+    "cover_ai": {"KAPAK_BEKLIYOR"},
+    "resolve_delivered": {"TESLIM_BELIRSIZ"},
+    "resolve_not_delivered": {"TESLIM_BELIRSIZ"},
+}
+
+# Tokenless buttons carry no content hash, so the selection they were produced
+# for is part of their task identity instead: a replayed old button can then
+# never be mistaken for (or silently reuse) the task of a newer selection on
+# the same Telegram message. Approval buttons are already bound by their
+# artifact token and keep their existing task identity.
+_CALLBACK_SELECTION_BOUND = frozenset({
+    "story_ai", "story_manual", "script_ai", "script_manual",
+    "cover_ai", "threads_ai", "cov_titles", "cov_review",
+})
+
+_CALLBACK_SELECTION_ARTIFACTS = {
+    "story_ai": ("story",), "story_manual": ("story",),
+    "script_ai": ("script_checkpoint", "text"),
+    "script_manual": ("script_checkpoint", "text"),
+    "threads_ai": ("threads_state",),
+    "cover_ai": ("cover",), "cov_titles": ("cover",), "cov_review": ("cover",),
+}
+
+
+def _callback_selection_identity(manifest, action) -> str:
+    """Short, stable digest of the state the pressed button belongs to."""
+    action = str(action or "")
+    if action not in _CALLBACK_SELECTION_BOUND:
+        return ""
+    artifacts = manifest.get("artifacts") or {}
+    material = [str(manifest.get("status") or "")]
+    for name in _CALLBACK_SELECTION_ARTIFACTS.get(action, ()):
+        record = artifacts.get(name) or {}
+        material.append(str(record.get("sha256") or ""))
+    return hashlib.sha256("|".join(material).encode("utf-8")).hexdigest()[:12]
+
+
+def _require_callback_stage(action, manifest) -> None:
+    """Reject a callback whose message belongs to another stage/selection."""
+    allowed = _CALLBACK_STATUSES.get(str(action or ""))
+    if allowed is None:
+        return
+    status = str(manifest.get("status") or "")
+    if status not in allowed:
+        raise ValueError(
+            "Bu düğme artık geçerli aşamaya ait değil; güncel mesajdaki düğmeleri kullan."
+        )
+
+
+def _session_is_current_for_chat(store, chat_id, session_id) -> bool:
+    """True only for the chat's active controlled session.
+
+    A callback carries the session id, so a message from an earlier session
+    (finished, cancelled or replaced) must not act on this chat's current task.
+    Stores without the active-session index (test doubles) keep working.
+    """
+    lookup = getattr(store, "active_session", None)
+    if not callable(lookup):
+        return True
+    try:
+        active = lookup(chat_id)
+    except Exception as exc:
+        log(f"Etkin oturum doğrulanamadı: {type(exc).__name__}: {exc}")
+        return False
+    if not isinstance(active, dict):
+        return False
+    return str(active.get("session_id") or "") == str(session_id)
+
+
 def _controlled_callback(callback):
     from core.controlled_pipeline import ControlledPipeline
 
@@ -1579,6 +1728,10 @@ def _controlled_callback(callback):
         manifest = store.read(session_id)
         if manifest.get("chat_id") != str(chat_id) or (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
             raise ValueError("Oturum doğrulanamadı.")
+        if not _session_is_current_for_chat(store, chat_id, session_id):
+            # The message belongs to an earlier session of this chat: never let
+            # it act on the current task/queue.
+            raise ValueError("Bu oturum artık bu sohbetin etkin oturumu değil; güncel düğmeleri kullan.")
         if action == "cover_ok":
             # Legacy pre-PR49 direct-approval button (``ctl:cover_ok:...``).
             # It must never grant an approval or queue a render: the chat
@@ -1614,6 +1767,18 @@ def _controlled_callback(callback):
                 raise ValueError("Bu onay düğmesi eski veya içeriği değişmiş. Güncel mesajdaki onay düğmesini kullan.")
         elif len(parts) != 3:
             raise ValueError("Geçersiz kontrollü işlem düğmesi.")
+        # Identity is bound to the current stage/selection, not only to the
+        # session: a button from an older message of this session is rejected
+        # before it can change state or enqueue a task.
+        _require_callback_stage(action, manifest)
+        if action == "script_ok":
+            in_flight, manifest = _stage_revision_state(store, session_id, manifest, "script")
+            if in_flight:
+                raise ValueError(
+                    "Senaryo için yeni bir düzeltme işi kuyrukta veya çalışıyor; "
+                    "bu eski onay geçersiz. Yeni metin geldiğinde güncel düğmeyle onayla."
+                )
+        selection_identity = _callback_selection_identity(manifest, action)
         if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai", "threads_ai"}:
             waiting = {
                 "story_ai": "story_feedback", "story_manual": "story_manual",
@@ -1646,7 +1811,11 @@ def _controlled_callback(callback):
                 manifest = store.set_interaction_state(session_id, manifest["revision"], None)
             flow.approve_story(session_id, manifest["revision"])
             try:
-                _enqueue_manual_task(chat_id, session_id, "B", "script_generate", update_id=callback.get("message", {}).get("message_id"))
+                _enqueue_manual_task(
+                    chat_id, session_id, "B", "script_generate",
+                    update_id=callback.get("message", {}).get("message_id"),
+                    identity=selection_identity,
+                )
             except Exception:
                 current = store.read(session_id)
                 if current.get("status") == "B_KUYRUKTA":
@@ -1661,7 +1830,11 @@ def _controlled_callback(callback):
                 manifest = store.set_interaction_state(session_id, manifest["revision"], None)
             flow.approve_script(session_id, manifest["revision"], text_hash)
             try:
-                _enqueue_manual_task(chat_id, session_id, "C", "audio_qa_cover", update_id=callback.get("message", {}).get("message_id"))
+                _enqueue_manual_task(
+                    chat_id, session_id, "C", "audio_qa_cover",
+                    update_id=callback.get("message", {}).get("message_id"),
+                    identity=selection_identity,
+                )
             except Exception:
                 current = store.read(session_id)
                 if current.get("status") == "C_KUYRUKTA":
@@ -1677,13 +1850,25 @@ def _controlled_callback(callback):
             # Core re-verifies the delivered-preview record and this exact
             # cover hash; a superseded preview's button is rejected there.
             flow.approve_cover_visual(session_id, manifest["revision"], cover_hash)
-            _enqueue_manual_task(chat_id, session_id, "C", "cover_titles", update_id=callback.get("message", {}).get("message_id"))
+            _enqueue_manual_task(
+                chat_id, session_id, "C", "cover_titles",
+                update_id=callback.get("message", {}).get("message_id"),
+                identity=selection_identity,
+            )
             edit(chat_id, message_id, "✅ Kapak görseli onaylandı. Başlık seçenekleri hazırlanıyor...")
         elif action == "cov_titles":
-            _enqueue_manual_task(chat_id, session_id, "C", "cover_titles", update_id=callback.get("message", {}).get("message_id"))
+            _enqueue_manual_task(
+                chat_id, session_id, "C", "cover_titles",
+                update_id=callback.get("message", {}).get("message_id"),
+                identity=selection_identity,
+            )
             edit(chat_id, message_id, "🏷️ Başlık seçenekleri gönderiliyor...")
         elif action == "cov_review":
-            _enqueue_manual_task(chat_id, session_id, "C", "cover_review", update_id=callback.get("message", {}).get("message_id"))
+            _enqueue_manual_task(
+                chat_id, session_id, "C", "cover_review",
+                update_id=callback.get("message", {}).get("message_id"),
+                identity=selection_identity,
+            )
             edit(chat_id, message_id, "🖼️ Kapak önizlemesi yeniden gönderiliyor...")
         elif action == "cov_pick":
             try:
@@ -1705,7 +1890,11 @@ def _controlled_callback(callback):
             if package.get("selected_index") == pick_index:
                 flow.approve_cover(session_id, manifest["revision"], cover_hash)
                 try:
-                    _enqueue_manual_task(chat_id, session_id, "E", "render_delivery", update_id=callback.get("message", {}).get("message_id"))
+                    _enqueue_manual_task(
+                        chat_id, session_id, "E", "render_delivery",
+                        update_id=callback.get("message", {}).get("message_id"),
+                        identity=selection_identity,
+                    )
                 except Exception:
                     current = store.read(session_id)
                     if current.get("status") == "E_KUYRUKTA":
@@ -1717,6 +1906,7 @@ def _controlled_callback(callback):
                     chat_id, session_id, "C", "cover_pick", note=str(pick_index),
                     source_payload={"cover_hash": cover_hash},
                     update_id=callback.get("message", {}).get("message_id"),
+                    identity=selection_identity,
                 )
                 edit(chat_id, message_id, "🏷️ Seçtiğin başlık doğrulanıyor...")
         elif action == "threads_ok":
@@ -1729,7 +1919,11 @@ def _controlled_callback(callback):
             # threads_state artifact and its QA package; a superseded
             # generation's button is rejected there as well.
             flow.approve_threads(session_id, manifest["revision"], threads_hash)
-            _enqueue_manual_task(chat_id, session_id, "C", "cover_prepare", update_id=callback.get("message", {}).get("message_id"))
+            _enqueue_manual_task(
+                chat_id, session_id, "C", "cover_prepare",
+                update_id=callback.get("message", {}).get("message_id"),
+                identity=selection_identity,
+            )
             edit(chat_id, message_id, "✅ Threads onaylandı. Kapak hazırlanıyor...")
         elif action == "thr_pick":
             try:
@@ -1740,7 +1934,11 @@ def _controlled_callback(callback):
                 raise ValueError("Geçersiz Threads alternatifi.")
             if (manifest.get("metadata") or {}).get("awaiting_input"):
                 manifest = store.set_interaction_state(session_id, manifest["revision"], None)
-            _enqueue_manual_task(chat_id, session_id, "C", "threads_pick", note=str(pick_index), update_id=callback.get("message", {}).get("message_id"))
+            _enqueue_manual_task(
+                chat_id, session_id, "C", "threads_pick", note=str(pick_index),
+                update_id=callback.get("message", {}).get("message_id"),
+                identity=selection_identity,
+            )
             edit(chat_id, message_id, "🧵 Seçtiğin Threads alternatifi QA ile doğrulanıyor...")
         elif action == "resolve_delivered":
             store.resolve_ambiguous_delivery(
@@ -1785,8 +1983,11 @@ def _controlled_callback(callback):
                     resume_stage = ("C", "threads_review")
             if resume_stage is None:
                 raise ValueError("Oturumun güvenli devam aşaması bulunamadı.")
-            _enqueue_manual_task(chat_id, session_id, resume_stage[0], resume_stage[1],
-                                 update_id=callback.get("message", {}).get("message_id"))
+            _enqueue_manual_task(
+                chat_id, session_id, resume_stage[0], resume_stage[1],
+                update_id=callback.get("message", {}).get("message_id"),
+                identity=selection_identity,
+            )
             edit(chat_id, message_id, "♻️ Kontrollü oturum güvenli kaldığı aşamadan devam ediyor...")
         else:
             raise ValueError("Bilinmeyen kontrollü işlem.")
@@ -1839,22 +2040,46 @@ def _controlled_text_input(chat_id, message):
     if manifest.get("status") not in stage_action[2]:
         send(chat_id, "⚠️ Bu yanıt artık geçerli aşamada beklenmiyor. İlgili aşama düğmesini yeniden kullan.")
         return True
+    session_id = manifest["session_id"]
     cleared = False
+    enqueued = False
+    pending_stage = _STAGE_ACTION_REVISION_STAGE.get(stage_action[1])
     try:
         # Clear before enqueue so the worker cannot race a manifest revision
         # update while its stage is starting. Restore the prompt if enqueue fails.
-        store.set_interaction_state(manifest["session_id"], manifest["revision"], None)
+        updated = store.set_interaction_state(session_id, manifest["revision"], None)
         cleared = True
+        update_id = str(message.get("message_id") or int(time.time() * 1000))
+        if pending_stage:
+            # Record the request BEFORE enqueue: from this point the previous
+            # approval of this stage is stale (a newer revision is on its way),
+            # and the record is dropped again when the replacement commits.
+            store.request_stage_revision(
+                session_id, updated["revision"], pending_stage,
+                task_id=_manual_task_id(
+                    chat_id, session_id, stage_action[0], stage_action[1], update_id,
+                ),
+                kind=stage_action[1],
+            )
         _enqueue_manual_task(
-            chat_id, manifest["session_id"], stage_action[0], stage_action[1],
-            note=text, update_id=message.get("message_id"),
+            chat_id, session_id, stage_action[0], stage_action[1],
+            note=text, update_id=update_id,
         )
+        enqueued = True
         send(chat_id, "📝 Notun alındı. Aynı model sırası ve kalite kapılarıyla yeniden hazırlanıyor...")
         return True
     except Exception as exc:
+        if cleared and pending_stage and not enqueued:
+            # Nothing was queued, so no correction is in flight: never block a
+            # still-valid approval behind a request that does not exist.
+            try:
+                current = store.read(session_id)
+                store.clear_pending_revision(session_id, current["revision"], pending_stage)
+            except Exception as clear_exc:
+                log(f"Bekleyen düzeltme kaydı temizlenemedi: {type(clear_exc).__name__}: {clear_exc}")
         if cleared:
             try:
-                current = store.read(manifest["session_id"])
+                current = store.read(session_id)
                 if current.get("status") in stage_action[2] and not (current.get("metadata") or {}).get("awaiting_input"):
                     store.set_interaction_state(
                         current["session_id"], current["revision"], action,

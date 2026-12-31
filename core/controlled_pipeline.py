@@ -448,6 +448,58 @@ class ControlledPipeline:
                 raise SessionError(f"Onaylanan kapak görseli doğrulanamadı: {name}")
         return cover
 
+    # Payload key that records which approved cover package a render embedded.
+    _RENDER_COVER_BINDING = "cover_binding"
+
+    @staticmethod
+    def _cover_render_binding(manifest: dict[str, Any], cover: Any) -> dict[str, str]:
+        """Hash binding of the cover package a render is allowed to embed."""
+        record = (manifest.get("artifacts") or {}).get("cover")
+        preview = (cover.get("visual_preview") if isinstance(cover, dict) else None) or {}
+        return {
+            "cover_sha256": str((record or {}).get("sha256") or ""),
+            "jpg_sha256": str(preview.get("jpg_sha256") or ""),
+            "png_sha256": str(preview.get("png_sha256") or ""),
+        }
+
+    def _render_used_approved_cover(self, manifest: dict[str, Any], payload: Any) -> bool:
+        """True only when an existing render provably embedded the approved cover.
+
+        Renders record the cover binding in their payload. Reusing a finished
+        video without that proof would let a render produced for a superseded
+        cover (re-selected or re-evaluated afterwards) be delivered as if it
+        showed the newly approved one. Payloads written before the binding
+        existed are only reused when their recorded cover titles still equal
+        the approved preview exactly.
+        """
+        record = (manifest.get("artifacts") or {}).get("cover")
+        cover_hash = str((record or {}).get("sha256") or "") if isinstance(record, dict) else ""
+        if not cover_hash:
+            # No cover package is recorded at all: there is nothing to bind the
+            # render to, and the caller's cover gate stays the only authority
+            # (every controlled session carries a cover artifact before Stage E).
+            return True
+        try:
+            cover = self._load_json(manifest["session_id"], "cover")
+        except SessionError:
+            return False
+        expected = self._cover_render_binding(manifest, cover)
+        if not expected["cover_sha256"]:
+            return False
+        binding = payload.get(self._RENDER_COVER_BINDING) if isinstance(payload, dict) else None
+        if isinstance(binding, dict) and binding:
+            return all(
+                str(binding.get(key) or "") == value for key, value in expected.items()
+            )
+        title = payload.get("kapak") if isinstance(payload, dict) else None
+        preview = cover.get("visual_preview") or {}
+        if not isinstance(title, dict) or not title:
+            return False
+        return (
+            str(title.get("ust") or "") == str(preview.get("ust") or "")
+            and str(title.get("alt") or "") == str(preview.get("alt") or "")
+        )
+
     @staticmethod
     def _cover_preview_hashes(cover: Any) -> tuple[str | None, str | None]:
         preview = cover.get("visual_preview") if isinstance(cover, dict) else None
@@ -493,6 +545,23 @@ class ControlledPipeline:
             raise SessionError("Kapak görseli kullanıcıya gönderilmeden onay verilemez.")
         if not self._has_valid_cover_visual_approval(manifest):
             raise SessionError("Güncel kapak görseli onayı doğrulanamadı.")
+
+    @staticmethod
+    def _pending_revision(manifest: dict[str, Any], stage: str) -> dict[str, Any] | None:
+        """Return the durable revision request recorded for ``stage``, if any."""
+        pending = (manifest.get("metadata") or {}).get("pending_revisions")
+        if not isinstance(pending, dict):
+            return None
+        entry = pending.get(str(stage))
+        return entry if isinstance(entry, dict) and entry else None
+
+    def _require_no_pending_revision(self, manifest: dict[str, Any], stage: str) -> None:
+        """Fail closed while a replacement package for ``stage`` is in flight."""
+        if self._pending_revision(manifest, stage):
+            raise SessionError(
+                "Bu aşama için yeni bir düzeltme işi kayıtlı; eski onay geçersiz. "
+                "Yeni paket hazır olduğunda güncel düğmeyle onayla."
+            )
 
     def _require_text_approval(self, manifest: dict[str, Any]) -> None:
         approval = (manifest.get("approvals") or {}).get("text")
@@ -842,6 +911,7 @@ class ControlledPipeline:
                 manifest = self.store.invalidate_artifacts(
                     session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
                     approvals=["text", "cover", "cover_visual", "threads"],
+                    stages=["script"],
                 )
             manifest = self._register_json(session_id, "script_checkpoint", checkpoint)
             manifest = self._register_json(session_id, "reels_state", reels_state)
@@ -932,6 +1002,7 @@ class ControlledPipeline:
         manifest = self.store.invalidate_artifacts(
             session_id, manifest["revision"], self._SCRIPT_DERIVED_ARTIFACTS,
             approvals=["text", "cover", "cover_visual", "threads"],
+            stages=["script"],
         )
         manifest = self.store.clear_stage_feedback(session_id, manifest["revision"], "script")
         if manifest["status"] == "QA_KALDI":
@@ -948,6 +1019,17 @@ class ControlledPipeline:
                 "manual": True}
 
     def approve_script(self, session_id: str, expected_revision: int, text_hash: str) -> dict[str, Any]:
+        """Approve the current text package unless a newer revision is pending.
+
+        A "notla yeniden hazırla"/manual edit request keeps the previous
+        package committed until the replacement is complete. While such a
+        request is durable (``metadata.pending_revisions["script"]``) the old
+        package must not be approvable: otherwise the queued correction would
+        be skipped and TTS would run on the text the user asked to change.
+        """
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        self._require_no_pending_revision(manifest, "script")
         manifest = self.store.approve_text(session_id, expected_revision, text_hash)
         return self.store.transition(session_id, manifest["revision"], "C_KUYRUKTA")
 
@@ -2167,11 +2249,25 @@ class ControlledPipeline:
             qa_state = self._load_json(session_id, "qa_state")
             if not self._qa_state_passed(qa_state):
                 raise SessionError("QA PASS doğrulanmadan render başlatılamaz.")
-            # A completed render artifact is safe to reuse after a worker restart.
+            # A completed render artifact is safe to reuse after a worker restart
+            # only while it provably embeds the cover approved right now. A
+            # render left over from a superseded cover (re-selected or
+            # re-evaluated) is dropped so the old cover can never be delivered.
             try:
                 existing_video = self._artifact_path(manifest, "final_video")
             except SessionError:
                 existing_video = None
+            if existing_video is not None and not legacy_continuation:
+                try:
+                    previous_payload = self._load_json(session_id, "payload")
+                except SessionError:
+                    previous_payload = None
+                if not self._render_used_approved_cover(manifest, previous_payload):
+                    log("♻️ Önceki final video güncel onaylı kapakla üretilmemiş; yeniden render ediliyor.")
+                    manifest = self.store.invalidate_artifacts(
+                        session_id, manifest["revision"], ["final_video", "payload"],
+                    )
+                    existing_video = None
             if existing_video is not None:
                 manifest = self.store.transition(session_id, manifest["revision"], "TESLIM_HAZIR")
                 return {"manifest": manifest, "final_video": str(existing_video)}
@@ -2262,6 +2358,9 @@ class ControlledPipeline:
             payload["final_video"] = str(stored_video)
             payload["temp_input_video"] = str(source)
             payload["ses_dosyasi"] = str(audio_path)
+            # Bind this render to the exact cover package it embedded, so a
+            # later cover change can never reuse (or deliver) this video.
+            payload[self._RENDER_COVER_BINDING] = self._cover_render_binding(manifest, cover)
             manifest = self.store.register_artifact(
                 session_id, self.store.read(session_id)["revision"], "final_video", stored_video,
             )

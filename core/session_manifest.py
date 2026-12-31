@@ -456,11 +456,78 @@ class SessionManifestStore:
             manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
 
+    # Stages that can request a replacement package of their own (and can
+    # therefore have a revision request in flight).
+    CONTROLLED_STAGES = frozenset({"story", "script", "cover", "threads"})
+
+    @staticmethod
+    def _drop_pending_revisions(manifest: dict[str, Any], stages: set[str]) -> None:
+        metadata = dict(manifest.get("metadata") or {})
+        pending = metadata.get("pending_revisions")
+        if not isinstance(pending, dict) or not pending or not (set(pending) & stages):
+            return
+        remaining = {key: value for key, value in pending.items() if key not in stages}
+        if remaining:
+            metadata["pending_revisions"] = remaining
+        else:
+            metadata.pop("pending_revisions", None)
+        manifest["metadata"] = metadata
+
+    def request_stage_revision(self, session_id: str, expected_revision: int, stage: str,
+                               *, task_id: str = "", kind: str = "") -> dict[str, Any]:
+        """Durably record that a replacement package for ``stage`` is requested.
+
+        Written *before* the stage task is enqueued, so a previous approval of
+        that stage can never be accepted while a newer revision is pending.
+        Existing approvals are deliberately untouched: this is a request, not
+        an input edit. The record is dropped again when the replacement package
+        is committed (``invalidate_artifacts(stages=[...])``) or when the caller
+        proves the request ended without replacing anything
+        (``clear_pending_revision``).
+        """
+        stage = str(stage or "").strip().lower()
+        if stage not in self.CONTROLLED_STAGES:
+            raise ValueError("Unknown controlled stage.")
+
+        def mutate(manifest):
+            metadata = dict(manifest.get("metadata") or {})
+            pending = dict(metadata.get("pending_revisions") or {})
+            pending[stage] = {
+                "task_id": str(task_id or ""),
+                "kind": str(kind or ""),
+                "requested_at": time.time(),
+            }
+            metadata["pending_revisions"] = pending
+            manifest["metadata"] = metadata
+            manifest["last_user_activity_at"] = time.time()
+
+        return self._write_update(session_id, expected_revision, mutate)
+
+    def clear_pending_revision(self, session_id: str, expected_revision: int,
+                               stage: str) -> dict[str, Any]:
+        """Drop one stage revision request that did not replace the package."""
+        stage = str(stage or "").strip().lower()
+        if stage not in self.CONTROLLED_STAGES:
+            raise ValueError("Unknown controlled stage.")
+
+        def mutate(manifest):
+            self._drop_pending_revisions(manifest, {stage})
+
+        return self._write_update(session_id, expected_revision, mutate)
+
     def invalidate_artifacts(self, session_id: str, expected_revision: int,
-                             names: list[str], *, approvals: list[str] | None = None) -> dict[str, Any]:
-        """Forget selected derived artifact registrations without deleting files."""
+                             names: list[str], *, approvals: list[str] | None = None,
+                             stages: list[str] | None = None) -> dict[str, Any]:
+        """Forget selected derived artifact registrations without deleting files.
+
+        ``stages`` additionally drops the recorded revision request of those
+        stages: the caller is committing a replacement package for them, so no
+        correction is "in flight" any more and the rebuilt artifacts can be
+        approved again.
+        """
         clean_names = {str(name).strip() for name in names if str(name).strip()}
         clean_approvals = {str(name).strip() for name in (approvals or []) if str(name).strip()}
+        clean_stages = {str(stage).strip().lower() for stage in (stages or []) if str(stage).strip()}
 
         def mutate(manifest):
             artifacts = manifest.setdefault("artifacts", {})
@@ -469,6 +536,8 @@ class SessionManifestStore:
             approval_map = manifest.setdefault("approvals", {})
             for name in clean_approvals:
                 approval_map.pop(name, None)
+            if clean_stages:
+                self._drop_pending_revisions(manifest, clean_stages)
             manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
 

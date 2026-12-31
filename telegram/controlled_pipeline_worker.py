@@ -366,6 +366,11 @@ def _existing_render_package(flow, session_id, manifest, log):
         final_video = flow._artifact_path(manifest, "final_video")
         payload = flow._load_json(session_id, "payload")
         if final_video.is_file() and isinstance(payload, dict):
+            if not legacy_continuation and not flow._render_used_approved_cover(manifest, payload):
+                # The stored render was produced for a cover that is no longer
+                # the approved one; delivering it would ship the old cover.
+                log("♻️ Önceki final video güncel onaylı kapakla üretilmemiş; render yeniden çalıştırılacak.")
+                return None
             flow.store.transition(session_id, manifest["revision"], "TESLIM_HAZIR")
             log("♻️ Önceki final video ve onay paketi doğrulandı; render tekrarlanmıyor.")
             return final_video, payload
