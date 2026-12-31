@@ -425,12 +425,16 @@ def _sikistirma_artigini_sil(yol: str) -> None:
         pass
 
 
-def telegram_limitine_sigdir_kademeli(video_yolu: str, log_ekle, limit_mb: float = None, baslangic_kademesi: int = 0) -> tuple:
+def telegram_limitine_sigdir_kademeli(
+    video_yolu: str, log_ekle, limit_mb: float = None, baslangic_kademesi: int = 0,
+    *, hedef_bayt: int = None,
+) -> tuple:
     """Telegram limitine göre kademeli sıkıştırır ve (yol, kademe_indeksi) döner.
 
     kademe_indeksi: döndürülen dosyanın kademe sırası (0-tabanlı); orijinal
-    dosya döndüyse -1. baslangic_kademesi, daha önce denenmiş ve yetersiz kalmış
-    kademeleri atlamak için kullanılır (413 fallback). Bu çağrının ürettiği her
+    dosya döndüyse -1. hedef_bayt verilirse (tam bayt, MB yuvarlaması yok) başarı
+    eşiği min(limit, hedef_bayt) olur ve orijinal limit altında olsa bile sıkıştırma
+    denenir (413 fallback). baslangic_kademesi, denenmeyecek kademeleri atlar. Bu çağrının ürettiği her
     ara ve başarısız çıktı, döndürülen dosya hariç, çağrı bitince silinir.
     Orijinal video hiçbir koşulda silinmez veya değiştirilmez.
     """
@@ -441,6 +445,8 @@ def telegram_limitine_sigdir_kademeli(video_yolu: str, log_ekle, limit_mb: float
         except Exception:
             limit_mb = 45.0
     limit_bytes = int(limit_mb * 1024 * 1024)
+    if hedef_bayt is not None:
+        limit_bytes = min(limit_bytes, int(hedef_bayt))
     if not video_yolu or not os.path.exists(video_yolu):
         return video_yolu, -1
     orig_size = os.path.getsize(video_yolu)
