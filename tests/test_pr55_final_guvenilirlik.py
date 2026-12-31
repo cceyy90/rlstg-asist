@@ -422,7 +422,8 @@ def test_p1_1_ilk_asama_gorevi_calisirken_iptal_kaynak_videoyu_silmez(ortam):
 
 
 
-def test_p1_1_ikinci_iptal_kapisi_a_kuyrukta_gorevi_ve_kaynagi_korur(ortam):
+@pytest.mark.parametrize("claim_task", [False, True], ids=["queued", "running"])
+def test_p1_1_ikinci_iptal_kapisi_a_kuyrukta_gorevi_ve_kaynagi_korur(ortam, claim_task):
     """P1-1 NOT-1: A_KUYRUKTA ilk kurtarma kapısını atlar; ikinci kapı
     tg_* kimlikli aktif MANUEL görevi görüp iptali reddetmelidir."""
     uid = "9102"
@@ -443,8 +444,10 @@ def test_p1_1_ikinci_iptal_kapisi_a_kuyrukta_gorevi_ve_kaynagi_korur(ortam):
     task = ortam.scheduler.get(task_id)
     assert task["session_id"] == f"tg_{uid}"
     assert task["mode"] == "MANUEL" and task["state"] == "queued"
-    running = ortam.scheduler.claim_next("worker-1")
-    assert running["task_id"] == task_id and running["state"] == "running"
+    running = None
+    if claim_task:
+        running = ortam.scheduler.claim_next("worker-1")
+        assert running["task_id"] == task_id and running["state"] == "running"
 
     # Worker manifesti farklı UUID ile açılmış, ancak henüz A_CALISIYOR'a geçmemiştir.
     source = ortam.kok / "kaynak-a-kuyrukta.mp4"
@@ -455,9 +458,7 @@ def test_p1_1_ikinci_iptal_kapisi_a_kuyrukta_gorevi_ve_kaynagi_korur(ortam):
     )
     sid = manifest["session_id"]
     assert sid != task["session_id"]
-    ortam.store._write_update(
-        sid, manifest["revision"], lambda current: current.update(status="A_KUYRUKTA"),
-    )
+    assert manifest["status"] == "A_KUYRUKTA"
     kaynak_yolu = ortam.store.verify_source(sid)
     assert kaynak_yolu is not None
     assert kaynak_yolu.read_bytes() == b"a-kuyrukta-kaynak-icerigi"
@@ -471,6 +472,10 @@ def test_p1_1_ikinci_iptal_kapisi_a_kuyrukta_gorevi_ve_kaynagi_korur(ortam):
     assert kaynak_yolu.read_bytes() == b"a-kuyrukta-kaynak-icerigi", "kaynak video korunmalı"
     assert any("kuyrukta veya çalışan" in t.lower() for t in ortam.tum_bildirimler())
 
+    # Kuyrukta senaryosunda da iptal reddedildikten sonra görev normal claim/complete olur.
+    if running is None:
+        running = ortam.scheduler.claim_next("worker-1")
+        assert running["task_id"] == task_id and running["state"] == "running"
     tamamlanan = ortam.scheduler.complete(task_id, "worker-1", running["lease_token"])
     assert tamamlanan["state"] == "completed"
 
