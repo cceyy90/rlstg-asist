@@ -59,6 +59,117 @@ def _tracked_send(chat_id, text, keyboard, delivery_key, *, part_index=0, part_c
     return _send(chat_id, text, keyboard)
 
 
+def _telegram_video_limit_mb() -> float:
+    """Gönderim için yapılandırılmış güvenli limit (AUTO ile aynı tek kaynak)."""
+    from telegram.telegram_pipeline_worker import _telegram_video_limit_mb as _limit_mb
+    return float(_limit_mb())
+
+
+def _manuel_guvenli_teslim_kopyasi(final_video, log):
+    """Onaylı final video için doğrulanmış teslimat yolu döner.
+
+    Güvenli gönderim limitinin altındaysa orijinal artifact olduğu gibi
+    döner: kopya yok, FFmpeg yok, ek disk taraması yok. Limit üstündeyse
+    mevcut sıkıştırma merdiveniyle işe özel geçici kopya üretilir ve kopyanın
+    varlığı ile boyutu doğrulanır. Orijinal dosya hiçbir koşulda yazılmaz.
+    """
+    from core.media import dosya_boyutu_mb, telegram_limitine_sigdir
+
+    final_video = Path(final_video)
+    limit_mb = _telegram_video_limit_mb()
+    size_mb = dosya_boyutu_mb(str(final_video))
+    log(f"📦 MANUEL final video: {size_mb:.1f} MB (güvenli gönderim limiti: {limit_mb:.0f} MB)")
+    if size_mb <= limit_mb:
+        return final_video
+    log("⚠️ MANUEL final video güvenli gönderim limitini aşıyor; geçici sıkıştırma kopyası hazırlanacak.")
+    compressed = telegram_limitine_sigdir(str(final_video), log, limit_mb=limit_mb)
+    compressed_path = Path(compressed) if compressed else None
+    if compressed_path is None or not compressed_path.is_file() or compressed_path == final_video:
+        raise RuntimeError(
+            "Final video Telegram gönderim limitine sığacak geçici kopya üretilemedi; "
+            "teslimat güvenlik için durduruldu."
+        )
+    compressed_mb = dosya_boyutu_mb(str(compressed_path))
+    if compressed_mb > limit_mb:
+        raise RuntimeError(
+            f"Final video sıkıştırıldı ancak hâlâ {compressed_mb:.1f} MB > {limit_mb:.0f} MB; "
+            "Telegram teslimatı güvenlik için engellendi."
+        )
+    log(f"✅ MANUEL teslimat kopyası hazır: {size_mb:.1f} MB → {compressed_mb:.1f} MB")
+    return compressed_path
+
+
+def _guvenli_gecici_kopyayi_sil(path, korunan, log):
+    """Yalnızca teslimat geçici kopyasını siler; onaylı orijinal asla silinmez."""
+    try:
+        candidate = Path(path)
+        if candidate != Path(korunan) and candidate.is_file():
+            candidate.unlink()
+    except OSError as exc:
+        log(f"⚠️ Geçici teslimat kopyası temizlenemedi: {type(exc).__name__}")
+
+
+def _manuel_413_fallback_kopyasi(final_video, log):
+    """413 sonrasında onaylı orijinalden tek bir ek sıkıştırma kopyası dener."""
+    from core.media import dosya_boyutu_mb, telegram_limitine_sigdir
+
+    final_video = Path(final_video)
+    limit_mb = _telegram_video_limit_mb()
+    fallback = telegram_limitine_sigdir(str(final_video), log, limit_mb=limit_mb)
+    fallback_path = Path(fallback) if fallback else None
+    if fallback_path is None or not fallback_path.is_file():
+        raise RuntimeError(
+            "Telegram 413 sonrası ek sıkıştırma kopyası üretilemedi; güvenli yeniden deneme yapılmadı."
+        )
+    if fallback_path == final_video:
+        raise RuntimeError(
+            "Telegram 413 sonrası yeni bir sıkıştırma kopyası üretilemedi; aynı dosya yeniden gönderilmedi."
+        )
+    fallback_mb = dosya_boyutu_mb(str(fallback_path))
+    if fallback_mb > limit_mb:
+        raise RuntimeError(
+            f"Telegram 413 sonrası üretilen kopya hâlâ {fallback_mb:.1f} MB > {limit_mb:.0f} MB; "
+            "güvenli yeniden deneme engellendi."
+        )
+    log(f"🔁 MANUEL 413 fallback kopyası: {fallback_mb:.1f} MB")
+    return fallback_path
+
+
+def _send_controlled_final_video(final_video, video_caption, allow_retry, log):
+    """Onaylı final videoyu boyut güvenliği ve tek 413 fallback'iyle teslim eder.
+
+    İlk gönderim öncesi video boyutu yapılandırılmış güvenli limite göre
+    kontrol edilir; gerekirse yalnızca teslimat için geçici kopya kullanılır.
+    Telegram 413 dönerse aynı teslimat kimliğiyle yalnız bir kez ek sıkıştırma
+    kopyası yeniden denenir. Belirsiz/timeout sonucu 413 değildir ve asla
+    otomatik yeniden denmez.
+    """
+    from telegram.telegram_pipeline_worker import TelegramDeliveryError, send_video
+
+    final_video = Path(final_video)
+    delivery_path = _manuel_guvenli_teslim_kopyasi(final_video, log)
+    try:
+        try:
+            send_video(
+                str(delivery_path), video_caption,
+                delivery_key="controlled_final_video", allow_retry=allow_retry,
+            )
+        except TelegramDeliveryError as exc:
+            if exc.status_code != 413:
+                raise
+            log(f"⚠️ Telegram 413 (dosya çok büyük); ek sıkıştırma ile tek kez yeniden denenecek: {str(exc)[:160]}")
+            fallback_path = _manuel_413_fallback_kopyasi(final_video, log)
+            try:
+                send_video(
+                    str(fallback_path), video_caption,
+                    delivery_key="controlled_final_video", allow_retry=True,
+                )
+            finally:
+                _guvenli_gecici_kopyayi_sil(fallback_path, final_video, log)
+    finally:
+        _guvenli_gecici_kopyayi_sil(delivery_path, final_video, log)
+
+
 def _stage_output_already_delivered(context, key):
     if not context:
         return False
@@ -770,7 +881,7 @@ def _main():
         if isinstance(hashtags, list) and hashtags:
             caption = (caption + "\n\n" + " ".join(str(tag) for tag in hashtags)).strip()
         from telegram.telegram_pipeline_worker import (
-            _delivery_initialize_assets, send_message, send_video,
+            _delivery_initialize_assets, send_message,
         )
         caption_fits_video = len(caption.encode("utf-16-le")) // 2 <= 1024
         video_caption = caption if caption_fits_video else ""
@@ -790,10 +901,10 @@ def _main():
             if video_status in {"ambiguous", "sending"}:
                 raise RuntimeError("Final video Telegram teslimatının sonucu belirsiz; tekrar gönderilmeyecek.")
             if video_status != "delivered":
-                send_video(
+                _send_controlled_final_video(
                     str(final_video), video_caption,
-                    delivery_key="controlled_final_video",
                     allow_retry=video_status == "failed_definitive",
+                    log=log,
                 )
             caption_asset = delivery_assets.get("controlled_caption") or {}
             caption_status = caption_asset.get("status")
