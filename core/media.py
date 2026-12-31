@@ -408,7 +408,32 @@ def videoyu_telegram_icin_sikistir(
         return False
 
 
-def telegram_limitine_sigdir(video_yolu: str, log_ekle, limit_mb: float = None) -> str:
+_TELEGRAM_SIKISTIRMA_KADEMELERI = (
+    {"crf": 26, "max_dim": None, "fps": None, "audio": "128k", "aciklama": "CRF 26 (hafif)"},
+    {"crf": 28, "max_dim": 1280, "fps": None, "audio": "128k", "aciklama": "720p + CRF 28"},
+    {"crf": 28, "max_dim": 1280, "fps": 30, "audio": "96k", "aciklama": "720p + 30fps + CRF 28"},
+    {"crf": 30, "max_dim": 1280, "fps": 30, "audio": "96k", "aciklama": "720p + 30fps + CRF 30 (agresif)"},
+)
+
+
+def _sikistirma_artigini_sil(yol: str) -> None:
+    """Yalnızca bu sıkıştırma çağrısının ürettiği geçici dosyayı siler."""
+    try:
+        if yol and os.path.isfile(yol):
+            os.remove(yol)
+    except OSError:
+        pass
+
+
+def telegram_limitine_sigdir_kademeli(video_yolu: str, log_ekle, limit_mb: float = None, baslangic_kademesi: int = 0) -> tuple:
+    """Telegram limitine göre kademeli sıkıştırır ve (yol, kademe_indeksi) döner.
+
+    kademe_indeksi: döndürülen dosyanın kademe sırası (0-tabanlı); orijinal
+    dosya döndüyse -1. baslangic_kademesi, daha önce denenmiş ve yetersiz kalmış
+    kademeleri atlamak için kullanılır (413 fallback). Bu çağrının ürettiği her
+    ara ve başarısız çıktı, döndürülen dosya hariç, çağrı bitince silinir.
+    Orijinal video hiçbir koşulda silinmez veya değiştirilmez.
+    """
     if limit_mb is None:
         try:
             from core.config import TELEGRAM_VIDEO_MAX_MB
@@ -417,50 +442,66 @@ def telegram_limitine_sigdir(video_yolu: str, log_ekle, limit_mb: float = None) 
             limit_mb = 45.0
     limit_bytes = int(limit_mb * 1024 * 1024)
     if not video_yolu or not os.path.exists(video_yolu):
-        return video_yolu
+        return video_yolu, -1
     orig_size = os.path.getsize(video_yolu)
     if orig_size <= limit_bytes:
         if callable(log_ekle):
             log_ekle(f"\u2705 Telegram limiti kontrol\u00fc: {orig_size/1024/1024:.1f} MB / {limit_mb:.0f} MB (uygun)")
-        return video_yolu
+        return video_yolu, -1
     if callable(log_ekle):
         log_ekle(f"\u26a0\ufe0f Video {orig_size/1024/1024:.1f} MB > Telegram {limit_mb:.0f} MB limiti; otomatik s\u0131k\u0131\u015ft\u0131rma ba\u015fl\u0131yor...")
-    kademeler = [
-        {"crf": 26, "max_dim": None, "fps": None, "audio": "128k", "aciklama": "CRF 26 (hafif)"},
-        {"crf": 28, "max_dim": 1280, "fps": None, "audio": "128k", "aciklama": "720p + CRF 28"},
-        {"crf": 28, "max_dim": 1280, "fps": 30, "audio": "96k", "aciklama": "720p + 30fps + CRF 28"},
-        {"crf": 30, "max_dim": 1280, "fps": 30, "audio": "96k", "aciklama": "720p + 30fps + CRF 30 (agresif)"},
-    ]
-    mevcut_giris = video_yolu
-    en_iyi_cikti = video_yolu
-    en_kucuk_boyut = orig_size
-    for idx, kademe in enumerate(kademeler, 1):
-        cikti = gecici_dosya_yolu(f"telegram_sikistir_{idx}", "mp4")
-        ok = videoyu_telegram_icin_sikistir(
-            mevcut_giris, cikti, log_ekle,
-            crf=kademe["crf"], max_dimension=kademe["max_dim"],
-            fps_limit=kademe["fps"], audio_bitrate=kademe["audio"],
-        )
-        if not ok or not os.path.exists(cikti):
+    kademeler = _TELEGRAM_SIKISTIRMA_KADEMELERI
+    olusturulanlar = []
+    sonuc = (video_yolu, -1)
+    try:
+        mevcut_giris = video_yolu
+        en_iyi_cikti = video_yolu
+        en_iyi_idx = -1
+        en_kucuk_boyut = orig_size
+        basarili = False
+        for idx in range(max(0, int(baslangic_kademesi)), len(kademeler)):
+            kademe = kademeler[idx]
+            cikti = gecici_dosya_yolu(f"telegram_sikistir_{idx + 1}", "mp4")
+            olusturulanlar.append(cikti)
+            ok = videoyu_telegram_icin_sikistir(
+                mevcut_giris, cikti, log_ekle,
+                crf=kademe["crf"], max_dimension=kademe["max_dim"],
+                fps_limit=kademe["fps"], audio_bitrate=kademe["audio"],
+            )
+            if not ok or not os.path.exists(cikti):
+                if callable(log_ekle):
+                    log_ekle(f"\u26a0\ufe0f S\u0131k\u0131\u015ft\u0131rma denemesi {idx + 1} ba\u015far\u0131s\u0131z: {kademe['aciklama']}")
+                _sikistirma_artigini_sil(cikti)
+                continue
+            yeni_boyut = os.path.getsize(cikti)
+            medya_raporu(cikti, f"SIKI\u015eTIRMA {idx + 1} ({kademe['aciklama']})", log_ekle)
             if callable(log_ekle):
-                log_ekle(f"\u26a0\ufe0f S\u0131k\u0131\u015ft\u0131rma denemesi {idx} ba\u015far\u0131s\u0131z: {kademe['aciklama']}")
-            continue
-        yeni_boyut = os.path.getsize(cikti)
-        medya_raporu(cikti, f"SIKI\u015eTIRMA {idx} ({kademe['aciklama']})", log_ekle)
-        if callable(log_ekle):
-            log_ekle(f"\U0001f4e6 Deneme {idx}: {yeni_boyut/1024/1024:.1f} MB ({kademe['aciklama']})")
-        if yeni_boyut < en_kucuk_boyut:
-            en_kucuk_boyut = yeni_boyut
-            en_iyi_cikti = cikti
-        if yeni_boyut <= limit_bytes:
-            if callable(log_ekle):
-                log_ekle(f"\u2705 Telegram limitine s\u0131\u011fd\u0131r\u0131ld\u0131: {yeni_boyut/1024/1024:.1f} MB \u2264 {limit_mb:.0f} MB (deneme {idx}: {kademe['aciklama']})")
-            return cikti
-        mevcut_giris = cikti
-    if en_iyi_cikti != video_yolu and callable(log_ekle):
-        if os.path.getsize(en_iyi_cikti) > limit_bytes:
-            log_ekle(f"\u26a0\ufe0f En agresif s\u0131k\u0131\u015ft\u0131rmada h\u00e2l\u00e2 {os.path.getsize(en_iyi_cikti)/1024/1024:.1f} MB > {limit_mb:.0f} MB; en k\u00fc\u00e7\u00fck dosya kullan\u0131lacak (Telegram 413 alabilir).")
-    return en_iyi_cikti
+                log_ekle(f"\U0001f4e6 Deneme {idx + 1}: {yeni_boyut/1024/1024:.1f} MB ({kademe['aciklama']})")
+            if yeni_boyut < en_kucuk_boyut:
+                en_kucuk_boyut = yeni_boyut
+                en_iyi_cikti = cikti
+                en_iyi_idx = idx
+            if yeni_boyut <= limit_bytes:
+                if callable(log_ekle):
+                    log_ekle(f"\u2705 Telegram limitine s\u0131\u011fd\u0131r\u0131ld\u0131: {yeni_boyut/1024/1024:.1f} MB \u2264 {limit_mb:.0f} MB (deneme {idx + 1}: {kademe['aciklama']})")
+                sonuc = (cikti, idx)
+                basarili = True
+                break
+            mevcut_giris = cikti
+        if not basarili:
+            if en_iyi_cikti != video_yolu and callable(log_ekle):
+                if os.path.getsize(en_iyi_cikti) > limit_bytes:
+                    log_ekle(f"\u26a0\ufe0f En agresif s\u0131k\u0131\u015ft\u0131rmada h\u00e2l\u00e2 {os.path.getsize(en_iyi_cikti)/1024/1024:.1f} MB > {limit_mb:.0f} MB; en k\u00fc\u00e7\u00fck dosya kullan\u0131lacak (Telegram 413 alabilir).")
+            sonuc = (en_iyi_cikti, en_iyi_idx)
+    finally:
+        for yol in olusturulanlar:
+            if yol != sonuc[0]:
+                _sikistirma_artigini_sil(yol)
+    return sonuc
+
+
+def telegram_limitine_sigdir(video_yolu: str, log_ekle, limit_mb: float = None) -> str:
+    return telegram_limitine_sigdir_kademeli(video_yolu, log_ekle, limit_mb)[0]
 
 
 def _senkron_komutu(video_yolu, ses_yolu, cikti_yolu, video_filtresi, hedef_sure, output_fps):

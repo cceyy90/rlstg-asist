@@ -65,24 +65,44 @@ def _telegram_video_limit_mb() -> float:
     return float(_limit_mb())
 
 
-def _manuel_guvenli_teslim_kopyasi(final_video, log):
-    """Onaylı final video için doğrulanmış teslimat yolu döner.
+_MANUEL_GECICI_ONEK = "telegram_sikistir_"
 
-    Güvenli gönderim limitinin altındaysa orijinal artifact olduğu gibi
-    döner: kopya yok, FFmpeg yok, ek disk taraması yok. Limit üstündeyse
-    mevcut sıkıştırma merdiveniyle işe özel geçici kopya üretilir ve kopyanın
-    varlığı ile boyutu doğrulanır. Orijinal dosya hiçbir koşulda yazılmaz.
+
+def _guvenli_gecici_kopyayi_sil(path, korunan, log):
+    """Yalnızca bu teslimatın sıkıştırma kopyasını siler.
+
+    Orijinal final video (korunan) asla silinmez; sıkıştırma kopyası olmayan
+    yollar (ör. başka bir üretim işinin dosyası) dokunulmadan bırakılır.
     """
-    from core.media import dosya_boyutu_mb, telegram_limitine_sigdir
+    try:
+        candidate = Path(path)
+        if candidate == Path(korunan):
+            return
+        if not candidate.name.startswith(_MANUEL_GECICI_ONEK) or not candidate.is_file():
+            return
+        candidate.unlink()
+    except OSError as exc:
+        log(f"⚠️ Geçici teslimat kopyası temizlenemedi: {type(exc).__name__}")
+
+
+def _manuel_guvenli_teslim_kopyasi(final_video, log):
+    """Onaylı final video için (teslimat_yolu, kademe_indeksi) döner.
+
+    Güvenli gönderim limitinin altındaysa orijinal artifact olduğu gibi döner
+    (kademe -1): kopya yok, FFmpeg yok, ek disk taraması yok. Üstündeyse mevcut
+    sıkıştırma kademeleriyle işe özel geçici kopya üretilir ve doğrulanır.
+    Orijinal dosya hiçbir koşulda yazılmaz.
+    """
+    from core.media import dosya_boyutu_mb, telegram_limitine_sigdir_kademeli
 
     final_video = Path(final_video)
     limit_mb = _telegram_video_limit_mb()
     size_mb = dosya_boyutu_mb(str(final_video))
     log(f"📦 MANUEL final video: {size_mb:.1f} MB (güvenli gönderim limiti: {limit_mb:.0f} MB)")
     if size_mb <= limit_mb:
-        return final_video
+        return final_video, -1
     log("⚠️ MANUEL final video güvenli gönderim limitini aşıyor; geçici sıkıştırma kopyası hazırlanacak.")
-    compressed = telegram_limitine_sigdir(str(final_video), log, limit_mb=limit_mb)
+    compressed, idx = telegram_limitine_sigdir_kademeli(str(final_video), log, limit_mb=limit_mb)
     compressed_path = Path(compressed) if compressed else None
     if compressed_path is None or not compressed_path.is_file() or compressed_path == final_video:
         raise RuntimeError(
@@ -91,64 +111,75 @@ def _manuel_guvenli_teslim_kopyasi(final_video, log):
         )
     compressed_mb = dosya_boyutu_mb(str(compressed_path))
     if compressed_mb > limit_mb:
+        _guvenli_gecici_kopyayi_sil(compressed_path, final_video, log)
         raise RuntimeError(
             f"Final video sıkıştırıldı ancak hâlâ {compressed_mb:.1f} MB > {limit_mb:.0f} MB; "
             "Telegram teslimatı güvenlik için engellendi."
         )
     log(f"✅ MANUEL teslimat kopyası hazır: {size_mb:.1f} MB → {compressed_mb:.1f} MB")
-    return compressed_path
+    return compressed_path, idx
 
 
-def _guvenli_gecici_kopyayi_sil(path, korunan, log):
-    """Yalnızca teslimat geçici kopyasını siler; onaylı orijinal asla silinmez."""
-    try:
-        candidate = Path(path)
-        if candidate != Path(korunan) and candidate.is_file():
-            candidate.unlink()
-    except OSError as exc:
-        log(f"⚠️ Geçici teslimat kopyası temizlenemedi: {type(exc).__name__}")
+def _manuel_413_fallback_kopyasi(final_video, ilk_kademe, ilk_boyut_bayt, log):
+    """413 sonrası, ilk kopyadan KESİN daha agresif tek bir ek kopya üretir.
 
-
-def _manuel_413_fallback_kopyasi(final_video, log):
-    """413 sonrasında onaylı orijinalden tek bir ek sıkıştırma kopyası dener."""
-    from core.media import dosya_boyutu_mb, telegram_limitine_sigdir
+    Ara kademeler bazı kaynaklarda (ör. ≤30 fps videolar) aynı boyutu verebildiği
+    için fallback, mevcut sıkıştırma merdiveninin en agresif kademesini orijinalden
+    tek deneme olarak kullanır. İlk kopya zaten en agresif kademeyse ek deneme
+    yapılmaz. Yeni kopya ilk kopyadan küçük ve limit içinde değilse silinir ve hata
+    verilir. Böylece aynı çıktı tekrar gönderilmez ve ikinci 413 sonrası durulur.
+    """
+    from core.media import telegram_limitine_sigdir_kademeli
+    from core.media import _TELEGRAM_SIKISTIRMA_KADEMELERI
 
     final_video = Path(final_video)
     limit_mb = _telegram_video_limit_mb()
-    fallback = telegram_limitine_sigdir(str(final_video), log, limit_mb=limit_mb)
+    en_agresif = len(_TELEGRAM_SIKISTIRMA_KADEMELERI) - 1
+    if int(ilk_kademe) >= en_agresif:
+        raise RuntimeError(
+            "Telegram 413 verdi ve daha agresif sıkıştırma kademesi kalmadı; "
+            "aynı dosya yeniden gönderilmedi."
+        )
+    fallback, idx = telegram_limitine_sigdir_kademeli(
+        str(final_video), log, limit_mb=limit_mb, baslangic_kademesi=en_agresif,
+    )
     fallback_path = Path(fallback) if fallback else None
-    if fallback_path is None or not fallback_path.is_file():
+    if fallback_path is None or not fallback_path.is_file() or fallback_path == final_video or idx != en_agresif:
         raise RuntimeError(
-            "Telegram 413 sonrası ek sıkıştırma kopyası üretilemedi; güvenli yeniden deneme yapılmadı."
+            "Telegram 413 sonrası ek sıkıştırma kopyası üretilemedi; aynı dosya yeniden gönderilmedi."
         )
-    if fallback_path == final_video:
+    fallback_bayt = fallback_path.stat().st_size
+    if fallback_bayt >= ilk_boyut_bayt:
+        _guvenli_gecici_kopyayi_sil(fallback_path, final_video, log)
         raise RuntimeError(
-            "Telegram 413 sonrası yeni bir sıkıştırma kopyası üretilemedi; aynı dosya yeniden gönderilmedi."
+            "Telegram 413 sonrası üretilen kopya ilk kopyadan küçük değil; aynı dosya yeniden gönderilmedi."
         )
-    fallback_mb = dosya_boyutu_mb(str(fallback_path))
+    fallback_mb = fallback_bayt / (1024 * 1024)
     if fallback_mb > limit_mb:
+        _guvenli_gecici_kopyayi_sil(fallback_path, final_video, log)
         raise RuntimeError(
             f"Telegram 413 sonrası üretilen kopya hâlâ {fallback_mb:.1f} MB > {limit_mb:.0f} MB; "
             "güvenli yeniden deneme engellendi."
         )
-    log(f"🔁 MANUEL 413 fallback kopyası: {fallback_mb:.1f} MB")
-    return fallback_path
+    log(f"🔁 MANUEL 413 fallback kopyası: {fallback_mb:.1f} MB (en agresif kademe, ilk kopyadan {ilk_boyut_bayt/1048576:.1f} MB)")
+    return fallback_path, idx
 
 
 def _send_controlled_final_video(final_video, video_caption, allow_retry, log):
     """Onaylı final videoyu boyut güvenliği ve tek 413 fallback'iyle teslim eder.
 
-    İlk gönderim öncesi video boyutu yapılandırılmış güvenli limite göre
-    kontrol edilir; gerekirse yalnızca teslimat için geçici kopya kullanılır.
-    Telegram 413 dönerse aynı teslimat kimliğiyle yalnız bir kez ek sıkıştırma
-    kopyası yeniden denenir. Belirsiz/timeout sonucu 413 değildir ve asla
-    otomatik yeniden denmez.
+    İlk gönderim öncesi video boyutu güvenli limite göre kontrol edilir; gerekirse
+    yalnızca teslimat için geçici kopya kullanılır. Telegram 413 dönerse aynı
+    teslimat kimliğiyle yalnız bir kez, ilk kopyadan daha agresif bir kademeyle
+    yeni kopya denenir. Belirsiz/timeout sonucu 413 değildir ve otomatik
+    yeniden denenmez.
     """
     from telegram.telegram_pipeline_worker import TelegramDeliveryError, send_video
 
     final_video = Path(final_video)
-    delivery_path = _manuel_guvenli_teslim_kopyasi(final_video, log)
+    delivery_path, ilk_kademe = _manuel_guvenli_teslim_kopyasi(final_video, log)
     try:
+        ilk_boyut = Path(delivery_path).stat().st_size
         try:
             send_video(
                 str(delivery_path), video_caption,
@@ -157,8 +188,8 @@ def _send_controlled_final_video(final_video, video_caption, allow_retry, log):
         except TelegramDeliveryError as exc:
             if exc.status_code != 413:
                 raise
-            log(f"⚠️ Telegram 413 (dosya çok büyük); ek sıkıştırma ile tek kez yeniden denenecek: {str(exc)[:160]}")
-            fallback_path = _manuel_413_fallback_kopyasi(final_video, log)
+            log(f"⚠️ Telegram 413 (dosya çok büyük); daha agresif kademeyle tek kez yeniden denenecek: {str(exc)[:160]}")
+            fallback_path, _ = _manuel_413_fallback_kopyasi(final_video, ilk_kademe, ilk_boyut, log)
             try:
                 send_video(
                     str(fallback_path), video_caption,
