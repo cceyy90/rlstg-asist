@@ -366,6 +366,75 @@ def test_f1_kontrollu_iptal_aktif_gorev_varken_ertelenir(ortam):
     assert ortam.store.read(sid)["status"] == "B_CALISIYOR"
 
 
+def test_p1_1_ilk_asama_gorevi_calisirken_iptal_kaynak_videoyu_silmez(ortam):
+    """P1-1: ilk Stage A görevi scheduler'da tg_<update_id> kimliğiyle,
+    manifest ise UUID ile kayıtlıdır. /kontrollu_iptal çalışan ilk görevi
+    sahipsiz sanıp oturumu iptal etmemeli ve kaynak videoyu silmemeli."""
+    uid = "9101"
+    vds_bot.PENDING[uid] = {
+        "type": "video", "file_id": "dosya-1", "filename": "kaynak.mp4",
+        "note": "", "chat_id": CHAT_ID, "update_id": uid,
+    }
+    try:
+        # Gerçek seçim yolu: buton_isle MANUEL görevi tg_* ile kuyruğa alır.
+        vds_bot.buton_isle({
+            "id": "cb-p1-1", "data": f"manual:dengeli:{uid}",
+            "message": {"message_id": 910, "chat": {"id": CHAT_ID}},
+        })
+    finally:
+        vds_bot.PENDING.pop(uid, None)
+    task_id = f"tg_man_{CHAT_ID}_{uid}"
+    task = ortam.scheduler.get(task_id)
+    assert task["session_id"] == f"tg_{uid}", "ilk görev tg_* kimliğiyle kaydedilmeli"
+    assert task["mode"] == "MANUEL" and task["state"] == "queued"
+
+    running = ortam.scheduler.claim_next("worker-1")
+    assert running["task_id"] == task_id and running["state"] == "running"
+
+    # Worker manifesti UUID session_id ile oluşturur, A_CALISIYOR'a alır.
+    source = ortam.kok / "kaynak.mp4"
+    source.write_bytes(b"kaynak-video-icerigi")
+    manifest = ortam.store.create_session(
+        CHAT_ID, source_path=source,
+        metadata={"controlled_pipeline": True}, reserve_bytes=0,
+    )
+    sid = manifest["session_id"]
+    assert sid != task["session_id"]
+    ortam.store._write_update(
+        sid, manifest["revision"], lambda current: current.update(status="A_CALISIYOR"),
+    )
+    kaynak_yolu = ortam.store.verify_source(sid)
+    assert kaynak_yolu is not None
+    assert kaynak_yolu.read_bytes() == b"kaynak-video-icerigi"
+
+    vds_bot._controlled_cancel(CHAT_ID)
+
+    sonra = ortam.store.read(sid)
+    assert sonra["status"] == "A_CALISIYOR", "çalışan ilk görev varken iptal reddedilmeli"
+    assert sonra["status"] != "IPTAL"
+    assert ortam.store.verify_source(sid) == kaynak_yolu
+    assert kaynak_yolu.read_bytes() == b"kaynak-video-icerigi", "kaynak video korunmalı"
+    assert any("iptal etmedim" in t for t in ortam.tum_bildirimler())
+
+    # Worker normal akışına devam edebilmeli: lease hâlâ geçerli.
+    tamamlanan = ortam.scheduler.complete(task_id, "worker-1", running["lease_token"])
+    assert tamamlanan["state"] == "completed"
+
+
+def test_p1_1_chat_bazli_aktif_manuel_kontrolu_ayrimi(ortam):
+    """Chat kontrolü yalnız aynı sohbetin queued/running MANUEL görevini görür."""
+    assert ortam.scheduler.has_active_manual_chat_tasks("42") is False
+    ortam.auto_payload(update_id="9201")
+    assert ortam.scheduler.has_active_manual_chat_tasks("42") is False, \
+        "AUTO görevi MANUEL kontrolünü etkilememeli"
+    sid = ortam.oturum(chat=43, status="B_CALISIYOR")
+    ortam.manuel_payload(sid, stage="B", chat=43, update_id="9202")
+    assert ortam.scheduler.has_active_manual_chat_tasks("42") is False, \
+        "başka sohbetin MANUEL görevi bu sohbeti etkilememeli"
+    assert ortam.scheduler.has_active_manual_chat_tasks("43") is True
+    assert ortam.scheduler.has_active_manual_chat_tasks("42") is False
+
+
 # --- N4: kurtarma düğmesi davranışları ---------------------------------------
 
 def test_n4_cift_resume_basisi_ikinci_gorev_uretmez(ortam):

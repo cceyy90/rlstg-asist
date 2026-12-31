@@ -491,6 +491,25 @@ class ProductionScheduler:
                 for task in tasks
             )
 
+    def has_active_manual_chat_tasks(self, chat_id: str) -> bool:
+        """Return whether this chat has any queued/running MANUEL task.
+
+        Needed for the first MANUEL stage-A task, which is enqueued with a
+        synthetic ``tg_<update_id>`` scheduler session id while the worker
+        creates the real manifest with a UUID session id: a session-id
+        check alone cannot see that running task (PR #55/P1-1). Read-only;
+        AUTO tasks and other chats are ignored.
+        """
+        chat_id = _safe_text(chat_id, "chat_id")
+        with self._locked():
+            tasks = self._read_unlocked()["tasks"].values()
+            return any(
+                task.get("mode") == "MANUEL"
+                and task.get("chat_id") == chat_id
+                and task.get("state") in {"queued", "running"}
+                for task in tasks
+            )
+
     def snapshot(self) -> dict[str, Any]:
         with self._locked():
             state = self._read_unlocked()

@@ -1797,6 +1797,38 @@ def _controlled_store():
     return SessionManifestStore()
 
 
+def _has_active_manual_task_for_cancel(scheduler, chat_id, session_id) -> bool:
+    """True when this chat has a queued/running MANUEL task (P1-1).
+
+    The first MANUEL stage-A task is enqueued with scheduler session id
+    ``tg_<update_id>`` while the worker's manifest uses a UUID session id,
+    so a session-id check alone misses that running task and could cancel
+    a live session. The chat-wide MANUEL check is therefore authoritative
+    when available; the session check is kept as an additional guard.
+    Schedulers without the chat query (test doubles) fall back to
+    ``tasks_with_state`` and finally to the session check.
+    """
+    chat_check = getattr(scheduler, "has_active_manual_chat_tasks", None)
+    if callable(chat_check):
+        if chat_check(str(chat_id)):
+            return True
+        session_check = getattr(scheduler, "has_active_manual_session_tasks", None)
+        return bool(session_check(session_id)) if callable(session_check) else False
+    tasks_with_state = getattr(scheduler, "tasks_with_state", None)
+    if callable(tasks_with_state):
+        # Queued snapshot first: a task claimed between the two reads is
+        # then still seen in the queued list.
+        for state in ("queued", "running"):
+            if any(
+                task.get("mode") == "MANUEL"
+                and str(task.get("chat_id") or "") == str(chat_id)
+                for task in tasks_with_state(state)
+            ):
+                return True
+        return False
+    return bool(scheduler.has_active_manual_session_tasks(session_id))
+
+
 def _controlled_cancel(chat_id):
     """Cancel a waiting MANUEL session, or request explicit resolution if delivery is ambiguous."""
     store = _controlled_store()
@@ -1823,10 +1855,13 @@ def _controlled_cancel(chat_id):
     # kurtarılabilir duruma alınır; böylece iptal de (ve resume da) doğru
     # oturum üzerinden çalışır. Oturumun gerçekten kuyrukta/çalışan görevi
     # varsa kurtarma yapılmaz ve aşağıdaki ret mesajı aynen geçerlidir.
+    # P1-1: ilk Stage A görevi manifest UUID'siyle değil tg_<update_id>
+    # kimliğiyle kayıtlıdır; sahipsiz kararı bu yüzden aynı sohbetin aktif
+    # MANUEL görevleriyle verilir, yalnız session_id ile değil.
     if status in {"A_CALISIYOR", "B_CALISIYOR", "C_CALISIYOR", "E_CALISIYOR"}:
         try:
             scheduler, _payload_store, _worker_id = _scheduler_components()
-            if not scheduler.has_active_manual_session_tasks(session_id):
+            if not _has_active_manual_task_for_cancel(scheduler, chat_id, session_id):
                 manifest = store.transition(
                     session_id, manifest["revision"], "HATA_KURTARILABILIR",
                     error="Worker kesintisi sonrası kalan oturum kurtarılabilir duruma alındı.",
@@ -1849,7 +1884,7 @@ def _controlled_cancel(chat_id):
         return
     try:
         scheduler, _payload_store, _worker_id = _scheduler_components()
-        if scheduler.has_active_manual_session_tasks(session_id):
+        if _has_active_manual_task_for_cancel(scheduler, chat_id, session_id):
             send(
                 chat_id,
                 "⚠️ Bu MANUEL oturum için kuyrukta veya çalışan bir işlem var. "
