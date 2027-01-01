@@ -599,31 +599,62 @@ def izole_tmp(tmp_path, monkeypatch):
 # B-5: Aynı suredeki kaynak video süreç boyunca bir kez üretilir; çağrılar
 # baytları birebir kopyalar. Kademe-sınırı assert'leri (ör. "0.55 MB -> idx==1")
 # dosya boyutuna bağlıdır; bu yüzden preset değiştirilmez, aynı baytlar taşınır.
-# Önbellek kökü varsayılanı import anında sabitlenir (fixture'sız elle
-# kullanımlar için yedek). pytest altında aşağıdaki oturum kapsamlı autouse
-# fixture kökü tmp_path_factory'nin yönettiği oturum dizinine taşır: izole_tmp
-# test sırasında tempfile.tempdir'i yamalasa da basetemp mutlak yol olduğundan
+# Önbellek kökü pytest altında aşağıdaki oturum kapsamlı autouse fixture ile
+# tmp_path_factory'nin yönettiği oturum dizininde açılır: izole_tmp test
+# sırasında tempfile.tempdir'i yamalasa da basetemp mutlak yol olduğundan
 # önbellek is_tmp içine DÜŞMEZ (testler is_tmp içeriğini birebir doğrular).
-# Beklenmedik kapanışta kalan kök dizinler pytest'in basetemp döndürmesiyle
-# sonraki koşularda temizlenir; sure alt dizinleri için atexit kaydı her iki
-# yolda da korunur (basetemp altında zararsızdır).
+# Fixture oturum sonunda yalnızca kendi ürettiği kökü siler (P2-2); pytest'in
+# basetemp saklama politikasına ve başka testlerin dosyalarına dokunmaz.
+# Beklenmedik kapanışta (SIGKILL) kalan kök dizinler basetemp saklama
+# politikasıyla (son 3 koşu) sonraki koşularda temizlenir. pytest'siz doğrudan
+# kullanım yedeği _kaynak_koku()'ndaki mkdtemp + tek atexit kaydıdır (P2-3).
+# P2-A: Oturum sonunda sözlük ve kök de finally bloğunda sıfırlanır; böylece
+# aynı süreçte ikinci bir pytest oturumu (pytest.main() tekrarı) silinmiş eski
+# köke işaret eden bayat önbellek girdisi görmez.
 _GERCEK_VIDEO_CACHE = {}
-_GERCEK_VIDEO_KOKU = Path(tempfile.gettempdir()) / "pr53_kaynak_cache"
+_GERCEK_VIDEO_KOKU = None
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _pr53_kaynak_koku(tmp_path_factory):
-    """Önbellek kökünü pytest'in yönettiği oturum dizinine taşır."""
+    """Önbellek kökünü pytest'in yönettiği oturum dizininde açar.
+
+    Oturum sonunda yalnızca bu fixture'ın ürettiği kök dizin silinir; pytest'in
+    basetemp saklama politikasına ve başka testlerin dosyalarına/önbellek
+    alanlarına dokunulmaz. Sıfırlamalar güvenli finally bloğundadır (P2-A).
+    """
     global _GERCEK_VIDEO_KOKU
-    _GERCEK_VIDEO_KOKU = tmp_path_factory.mktemp("pr53_kaynak_cache")
+    kok = tmp_path_factory.mktemp("pr53_kaynak_cache")
+    _GERCEK_VIDEO_KOKU = kok
+    try:
+        yield kok
+    finally:
+        shutil.rmtree(kok, ignore_errors=True)
+        _GERCEK_VIDEO_CACHE.clear()
+        _GERCEK_VIDEO_KOKU = None
+
+
+def _kaynak_koku():
+    """Önbellek kökü; pytest oturumu yoksa sürece özel güvenli kök üretir.
+
+    Doğrudan (pytest'siz) kullanım yedeğidir: paylaşılan geçici dizinde
+    öngörülebilir sabit ad yerine mkdtemp ile benzersiz kök açılır; normal
+    çıkışta tek atexit kaydıyla temizlenir, beklenmedik kapanışta kalan kök
+    benzersiz adıyla başka çalıştırmaları etkilemez.
+    """
+    global _GERCEK_VIDEO_KOKU
+    if _GERCEK_VIDEO_KOKU is None:
+        kok = Path(tempfile.mkdtemp(prefix="pr53_kaynak_cache_"))
+        atexit.register(shutil.rmtree, kok, ignore_errors=True)
+        _GERCEK_VIDEO_KOKU = kok
+    return _GERCEK_VIDEO_KOKU
 
 
 def _gercek_video(path, sure=3):
     base = _GERCEK_VIDEO_CACHE.get(sure)
     if base is None:
-        kok = _GERCEK_VIDEO_KOKU / f"sure{sure}_{os.getpid()}"
+        kok = _kaynak_koku() / f"sure{sure}_{os.getpid()}"
         kok.mkdir(parents=True, exist_ok=True)
-        atexit.register(shutil.rmtree, kok, ignore_errors=True)
         base = kok / "base.mp4"
         subprocess.run(
             [media.FFMPEG_BIN, "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",

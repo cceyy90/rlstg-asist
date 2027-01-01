@@ -240,7 +240,12 @@ class FactLockProvenanceNormalizationTests(unittest.TestCase):
 class ResearchPipelineProvenanceTests(unittest.TestCase):
     def _calistir(self, router, video_state=None):
         logs = []
+        # otv_ek_arastirma da yamalanır: kilit "YOK" dönünce _research_calistir
+        # onu çağırır; yamalanmazsa marka içeren state'lerde gerçek
+        # duckduckgo_sorgu ile ağa çıkardı (Ö-2). ÖTV ek-arama davranışı
+        # yukarıdaki mock'lu testlerde doğrulanır.
         with patch("core.pipeline.web_arastirma_yap", return_value="WEB"), \
+             patch("core.pipeline.otv_ek_arastirma", return_value=""), \
              patch("core.pipeline.otv_kilidi_hesapla", return_value={"durum": "YOK"}), \
              patch("core.pipeline.vergi_kilidini_uygula", side_effect=lambda s, k, *a, **b: s):
             state, model = _research_calistir(router, video_state or {}, logs.append)

@@ -222,6 +222,17 @@ class HDRFilterFallbackTests(unittest.TestCase):
 class AnalizKopyasiTests(unittest.TestCase):
     def setUp(self):
         self.log = _Log()
+        # Ö-1: analiz_* geçici dosyaları paylaşılan /tmp yerine yalnızca bu
+        # testin özel dizininde görünür. core.media.gecici_dosya_yolu
+        # tempfile.gettempdir() kullandığından tempdir yamalanır; üretim kodu
+        # ve tarama mantığı değişmez, yalnızca taranan kök bu teste özeldir.
+        # Böylece eşzamanlı pytest süreçlerinin dosyaları _gecici_kaliplar
+        # karşılaştırmasına karışamaz (kök benzersizdir, otomatik silinir).
+        self._ozel_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._ozel_tmp.cleanup)
+        tempdir_yamasi = patch.object(tempfile, "tempdir", self._ozel_tmp.name)
+        tempdir_yamasi.start()
+        self.addCleanup(tempdir_yamasi.stop)
 
     def test_yatay_videoda_dikey_analiz_kopyasi_ve_orijinal_degismez(self):
         with tempfile.TemporaryDirectory() as d:
