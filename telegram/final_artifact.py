@@ -36,6 +36,7 @@ import re
 import shutil
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -160,8 +161,9 @@ class FinalArtifactStore:
         hedef = hedef_klasor / ARTIFACT_NAME
         if hedef.is_symlink():
             raise FinalArtifactError("Artifact target cannot be a symlink.")
-        if hedef.exists():
-            hedef.unlink()
+        # Eski hedef SİLİNMEZ: yeni kopya doğrulanana kadar korunur (atomik
+        # değişim ``_place`` içinde). Kopyalama/yazma hatasında önceki sağlam
+        # artefakt yerinde kalır (P2-1).
         yontem = self._place(src, hedef, kaynak_hash)
 
         depo_hash = sha256_of(hedef)
@@ -193,16 +195,29 @@ class FinalArtifactStore:
         return manifest
 
     def _place(self, src: Path, hedef: Path, kaynak_hash: str) -> str:
-        """Dosyayı atomik biçimde hedefe alır: önce hardlink, olmazsa kopya."""
+        """Dosyayı ATOMİK biçimde hedefe alır: önce hardlink, olmazsa kopya.
+
+        Geçici ad → doğrulama → ``os.replace``. Böylece MEVCUT sağlam artefakt,
+        yeni kopya hazır ve doğrulanmış olana kadar yerinde kalır: kopyalama
+        başarısız olursa önceki artefakt korunur (P2-1).
+        """
+        gecici_ad = f".{hedef.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        gecici = hedef.parent / gecici_ad
         try:
-            os.link(src, hedef)
-            return "hardlink"
+            os.link(src, gecici)
         except OSError as exc:
             if exc.errno not in {
                 errno.EXDEV, errno.EPERM, errno.EACCES, errno.EMLINK,
-                errno.ENOTSUP, errno.EOPNOTSUPP,
+                errno.ENOTSUP, errno.EOPNOTSUPP, errno.EEXIST,
             }:
                 raise
+        else:
+            try:
+                os.replace(gecici, hedef)  # atomik: hedef ya eski ya yeni, asla yarım
+            except OSError:
+                gecici.unlink(missing_ok=True)
+                raise
+            return "hardlink"
         fd, gecici_ad = tempfile.mkstemp(prefix=".artifact.", suffix=".tmp", dir=str(hedef.parent))
         gecici = Path(gecici_ad)
         try:

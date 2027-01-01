@@ -8,6 +8,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -111,10 +112,19 @@ class _AgirRenderKilidi:
         self._son_uyari = None
 
     def _uyar(self, metin):
-        su_an = time.monotonic()
-        if self._son_uyari is None or su_an - self._son_uyari >= self.UYARI_ARALIGI_SECONDS:
-            self._son_uyari = su_an
-            log(metin)
+        """Uyarıyı yazar; LOG HATASI kilit kararını asla etkilemez (P3-4).
+
+        Kilit hatası sırasında ``log()`` da hata verirse eskiden istisna
+        yukarıya sızıp süreç içi kilidi tutulu bırakabiliyordu. Artık loglama
+        hatası yutulur: karar (fail-closed) değişmez, kilit serbest kalır.
+        """
+        try:
+            su_an = time.monotonic()
+            if self._son_uyari is None or su_an - self._son_uyari >= self.UYARI_ARALIGI_SECONDS:
+                self._son_uyari = su_an
+                log(metin)
+        except Exception:
+            pass
 
     def _flock_al(self):
         """Süreçler arası kilidi alır; alınamazsa False (kısmi kilit yok).
@@ -155,8 +165,21 @@ class _AgirRenderKilidi:
             alindi = self._ic.acquire(blocking=blocking)
         if not alindi:
             return False
-        if not self._flock_al():
-            self._ic.release()
+        try:
+            flock_alindi = self._flock_al()
+        except BaseException:
+            # Beklenmeyen hata (ör. loglama): süreç içi kilit TUTULU BIRAKILMAZ,
+            # ağır render başlatılmaz (fail-closed) — kilit yeniden kullanılabilir.
+            try:
+                self._ic.release()
+            except RuntimeError:
+                pass
+            return False
+        if not flock_alindi:
+            try:
+                self._ic.release()
+            except RuntimeError:
+                pass
             return False
         AGIR_RENDER_BOSALDI.clear()
         return True
@@ -1055,6 +1078,24 @@ def _son_etkinlik(klasor):
     return son
 
 
+def _guvenli_zaman(deger):
+    """``created_at`` benzeri alanı güvenle float'a çevirir; geçersizse None (P3-5).
+
+    Marker elle/yarım yazılmış olabilir (``"created_at": ""``, ``"abc"``, ``NaN``).
+    Eski kod ``float(...)`` çağrısını doğrudan yapıyordu ve temizlik taraması
+    istisna ile kesilebiliyordu; artık geçersiz değer "bilinmiyor" sayılır.
+    """
+    if deger is None or isinstance(deger, bool):
+        return None
+    try:
+        sayi = float(deger)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(sayi) or sayi <= 0:
+        return None
+    return sayi
+
+
 def _kurtarilan_is_klasoru_korunuyor(klasor, simdi=None):
     """İş klasörü kurtarılamamış bir final video nedeniyle korunuyor mu? (P1-4)
 
@@ -1077,8 +1118,15 @@ def _kurtarilan_is_klasoru_korunuyor(klasor, simdi=None):
             and _final_artefakt_isareti_guvenilir(
                 isaret, str(isaret.get("task_id") or ""))):
         return False
-    yas = simdi - float(isaret.get("created_at") or 0.0)
-    return yas < _final_artefakt_saklama_suresi()
+    olusturma = _guvenli_zaman(isaret.get("created_at"))
+    if olusturma is None:
+        # Tarih yok/bozuk (P3-5): koruma kanıtlanamıyor. Klasörde video varsa
+        # silinmez; yaş ölçütü olarak klasörün son etkinliği kullanılır — böylece
+        # ne veri kaybı ne de süresiz birikme olur.
+        if _is_klasorunde_final_video_adayi(klasor, logla=False) is None:
+            return False
+        return (simdi - _son_etkinlik(klasor)) < _final_artefakt_saklama_suresi()
+    return (simdi - olusturma) < _final_artefakt_saklama_suresi()
 
 
 def _eski_kurtarilan_finalleri_temizle(log_ekle=None, simdi=None):
@@ -1303,11 +1351,13 @@ def _final_artefakt_isareti_yaz(klasor, kayit):
 
 
 def _is_klasorunde_final_video_adayi(klasor, isaret=None, logla=True):
-    """İş klasöründeki final video adayı (işaret varsa işaretli dosya).
+    """İş klasöründe HERHANGİ bir video var mı? (P2-1: final KARARI DEĞİL)
 
-    İşaret yoksa en büyük video dosyası seçilir: geçici klasörde analiz/sıkıştırma
-    kopyaları da bulunur, bu yüzden seçim yalnız son çare yolunda kullanılır ve
-    seçilen dosya loglanır. ``logla=False`` taranan temizlik yollarında sessizdir.
+    UYARI: Bu fonksiyon yalnız "kurtarılacak bir video var mı / klasör korunmalı
+    mı" sorusunu yanıtlar. İşaret yoksa en büyük video dosyasını döndürür; bu
+    dosya analiz/sıkıştırma kopyası olabilir, bu yüzden **final video seçimi için
+    kullanılamaz**. Final seçimi yalnız ``_final_artefakt_kanitli_aday()``
+    üzerinden (alt worker'ın işareti + doğrulanmış SHA-256) yapılır.
     """
     kok = Path(klasor)
     if isaret:
@@ -1331,6 +1381,54 @@ def _is_klasorunde_final_video_adayi(klasor, isaret=None, logla=True):
         log(f"Final video işareti yok/bozuk; en büyük video adayı seçildi: "
             f"{adaylar[0].name} ({adaylar[0].stat().st_size} bayt).")
     return adaylar[0]
+
+
+def _final_artefakt_kanitli_aday(klasor, isaret, task_id=""):
+    """GERÇEK final video için kanıt arar; kanıt yoksa ``None`` (P2-1/P2-2).
+
+    Final kararı dosya BOYUTU, UZANTISI veya ADI üzerinden VERİLMEZ. Tek kanıt,
+    üretimi yapan alt worker'ın (``telegram_pipeline_worker``) işaretidir:
+    pipeline'ın kendi ``final_video`` çıktısını adıyla ve SHA-256'sıyla kaydeder.
+
+    Kabul koşulları (hepsi zorunlu):
+      * işaret sözlü ve ``source_name`` güvenli bir dosya adı (yol bileşeni yok),
+      * dosya klasörde gerçekten var, symlink değil,
+      * işaret ``sha256`` taşıyor **ve** dosyanın hash'i eşleşiyor (boyut da varsa),
+      * ``task_id`` bu klasörün göreviyle uyumlu (boş bırakılmışsa kabul).
+
+    Eski sürümlerde parent'ın kendisi ``unprotected`` işaret yazıyordu; o kayıtlarda
+    ``sha256`` boştur ve bu yüzden kanıt SAYILMAZ (yanlış dosyayı final yapmamak
+    için). Dönüş: ``{"path": Path, "sha256": str, "size_bytes": int}`` ya da None.
+    """
+    if not isinstance(isaret, dict):
+        return None
+    if str(isaret.get("state") or "") not in {"preserved", "unprotected"}:
+        return None
+    if str(isaret.get("task_id") or "") not in {"", str(task_id)}:
+        return None  # başka görevin işareti: bu klasör için kanıt değil
+    ad = str(isaret.get("source_name") or "")
+    if not ad or "/" in ad or "\\" in ad or ad in {".", ".."}:
+        return None
+    beklenen_sha = str(isaret.get("sha256") or "")
+    if not beklenen_sha:
+        return None  # kanıtsız işaret (ör. eski parent kaydı): final seçilemez
+    yol = Path(klasor) / ad
+    if yol.is_symlink() or not yol.is_file():
+        return None
+    try:
+        boyut = yol.stat().st_size
+        beklenen_boyut = isaret.get("size_bytes")
+        if beklenen_boyut not in (None, "") and int(beklenen_boyut) != boyut:
+            log(f"⚠️ Final video kanıtı boyutla uyuşmuyor ({ad}); final olarak kaydedilmedi.")
+            return None
+        from telegram.final_artifact import sha256_of
+        if sha256_of(yol) != beklenen_sha:
+            log(f"⚠️ Final video kanıtı SHA-256 ile uyuşmuyor ({ad}); final olarak kaydedilmedi.")
+            return None
+    except Exception as exc:
+        log(f"⚠️ Final video kanıtı doğrulanamadı ({ad}): {type(exc).__name__}: {exc}")
+        return None
+    return {"path": yol, "sha256": beklenen_sha, "size_bytes": boyut}
 
 
 def _final_artefakt_isareti_guvenilir(isaret, task_id):
@@ -1474,6 +1572,44 @@ def _final_videoyu_karantinaya_al(kaynak, task_id, chat_id, teslim_durumu):
     return hedef, kayit
 
 
+def _klasordeki_videolar(klasor):
+    """Klasördeki video dosyaları (boyuta göre büyükten küçüğe)."""
+    try:
+        videolar = [
+            yol for yol in Path(klasor).iterdir()
+            if yol.is_file() and not yol.is_symlink()
+            and yol.suffix.lower() in _VIDEO_UZANTILARI
+        ]
+    except OSError:
+        return []
+    try:
+        videolar.sort(key=lambda yol: (yol.stat().st_size, yol.name), reverse=True)
+    except OSError:
+        pass
+    return videolar
+
+
+def _farkli_icerikli_video(videolar, sha256_beklenen):
+    """Depodaki doğrulanmış kopyadan FARKLI içerikli ilk video (yoksa None).
+
+    Hash okunamayan dosya "farklı" sayılır: doğrulanmış kopyayı korumak için
+    ihtiyatlı davranılır (aday silinmez, klasör saklama süresince korunur).
+    """
+    if not sha256_beklenen:
+        return None
+    try:
+        from telegram.final_artifact import sha256_of
+    except Exception:
+        return videolar[0] if videolar else None
+    for yol in videolar:
+        try:
+            if sha256_of(yol) != sha256_beklenen:
+                return yol
+        except Exception:
+            return yol
+    return None
+
+
 def _final_artefakt_saklama_suresi():
     """Kurtarılabilir final video saklama süresi (saniye)."""
     try:
@@ -1492,6 +1628,11 @@ def _guvenli_is_klasoru_temizle(is_klasoru, job, lease_context=None):
     kurtarmayı dener; hiçbir yol başarılı olmazsa klasör SİLİNMEZ ve başlangıç
     temizliği de bu klasöre saklama süresi dolmadan dokunmaz.
 
+    P2-1/P2-2: kurtarma için "en büyük video" gibi bir tahmin KULLANILMAZ. Dosya
+    yalnız alt worker'ın işareti (gerçek ``final_video`` çıktısı + doğrulanmış
+    SHA-256) ile final kabul edilir; kanıt yoksa video final olarak KAYDEDİLMEZ
+    (klasör korunur). Depoda doğrulanmış bir artefakt varsa adayla değiştirilmez.
+
     MANUEL aşamaları bu yolu kullanmaz (``_manual_job_calistir``), davranışı
     değişmez.
     """
@@ -1506,11 +1647,6 @@ def _guvenli_is_klasoru_temizle(is_klasoru, job, lease_context=None):
         # Zamanlanmış görev kimliği yok (eski/doğrudan çağrı): davranış korunur.
         shutil.rmtree(klasor, ignore_errors=True)
         return True
-    aday = _is_klasorunde_final_video_adayi(klasor, isaret)
-    if aday is None:
-        # Final video yok (ör. metin işi): kurtarılacak üretim çıktısı yok.
-        shutil.rmtree(klasor, ignore_errors=True)
-        return True
     teslim = _deftere_gore_video_teslim_durumu(task_id)
     if teslim == "delivered":
         # Video Telegram'a ulaştı: kurtarma kopyası gerekmez, mevcut güvenli
@@ -1519,8 +1655,57 @@ def _guvenli_is_klasoru_temizle(is_klasoru, job, lease_context=None):
             f"(görev={task_id}, kurtarma kopyası gerekmiyor).")
         shutil.rmtree(klasor, ignore_errors=True)
         return True
-    # 1) Kurtarılabilir depoya al (görev kimliğiyle, doğrulanmış).
     depo = _final_artefakt_deposu()
+    # P2-1: Bu görev için DEPODA DOĞRULANMIŞ bir artefakt zaten varsa, iş
+    # klasöründeki doğrulanmamış bir adayla ASLA değiştirilmez. Kurtarma
+    # tamamlanmıştır; mevcut (sağlam) kopya korunur, klasör silinir.
+    if depo is not None:
+        depo_sha = ""
+        try:
+            if depo.verify(task_id):
+                depo_sha = str((depo.read(task_id) or {}).get("sha256") or "")
+        except Exception as exc:
+            depo_sha = ""
+            log(f"⚠️ Depodaki artefakt doğrulanamadı (görev={task_id}): "
+                f"{type(exc).__name__}: {exc}")
+        if depo_sha:
+            # Depoda DOĞRULANMIŞ artefakt var: kurtarma tamamlanmıştır ve doğru
+            # kopya adayla DEĞİŞTİRİLMEZ. Klasördeki doğrulanmamış videolar
+            # (analiz kopyası ya da yarım deneme) final olarak kaydedilmez;
+            # klasör mevcut güvenli temizlikle silinir.
+            farkli = _farkli_icerikli_video(_klasordeki_videolar(klasor), depo_sha)
+            if farkli is None:
+                log(f"🗄️ Doğrulanmış final artefakt depoda mevcut; iş klasöründeki "
+                    f"adayla değiştirilmedi (görev={task_id}).")
+            else:
+                log(f"🗄️ Doğrulanmış final artefakt depoda mevcut; iş klasöründeki "
+                    f"farklı video ({farkli.name}) final olarak KAYDEDİLMEDİ "
+                    f"(görev={task_id}).")
+            shutil.rmtree(klasor, ignore_errors=True)
+            return True
+    kanit = _final_artefakt_kanitli_aday(klasor, isaret, task_id)
+    if kanit is None:
+        if _is_klasorunde_final_video_adayi(klasor, logla=False) is None:
+            # Final video yok (ör. metin işi): kurtarılacak üretim çıktısı yok.
+            shutil.rmtree(klasor, ignore_errors=True)
+            return True
+        # Video var ama GERÇEK final olduğu kanıtlanamıyor (P2-1/P2-2): analiz
+        # videosunu final diye kaydetmemek için KAYDETME; klasör korunur.
+        log(f"⚠️ Final video kanıtı yok (işaret/doğrulanmış kayıt yok); dosya final "
+            f"olarak KAYDEDİLMEDİ, iş klasörü korundu (görev={task_id}).")
+        _final_artefakt_isareti_yaz(klasor, {
+            "schema_version": 1,
+            "state": "unprotected",
+            "task_id": task_id,
+            "source_name": "",
+            "sha256": "",
+            "size_bytes": 0,
+            "created_at": time.time(),
+            "reason": "final_kaniti_yok",
+        })
+        return False
+    aday = kanit["path"]
+    # 1) Kurtarılabilir depoya al (görev kimliğiyle, doğrulanmış).
     if depo is not None:
         try:
             manifest = depo.preserve(
@@ -1555,9 +1740,10 @@ def _guvenli_is_klasoru_temizle(is_klasoru, job, lease_context=None):
         "state": "unprotected",
         "task_id": task_id,
         "source_name": aday.name,
-        "sha256": str((isaret or {}).get("sha256") or ""),
-        "size_bytes": aday.stat().st_size if aday.exists() else 0,
+        "sha256": kanit["sha256"],
+        "size_bytes": kanit["size_bytes"],
         "created_at": time.time(),
+        "reason": "kurtarma_basarisiz",
     })
     return False
 

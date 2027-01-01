@@ -445,8 +445,10 @@ def test_parent_temizligi_korunan_videoyu_silmez(tmp_path, monkeypatch):
 
 
 def test_parent_temizligi_koruma_yoksa_videoyu_kurtarir(tmp_path, monkeypatch):
-    """İşaret yok (koruma başarısız): parent videoyu görev kimliğiyle kurtarır."""
+    """Koruma başarısız (işaret ``unprotected``): parent videoyu görevle kurtarır."""
     sahne = _AUTOIs(tmp_path, monkeypatch)
+    # Alt worker depoya alamadığında bu işareti yazar (dosya + SHA-256 kanıtı).
+    assert sahne.isaret_yaz("unprotected")
 
     assert sahne.temizle() is True
 
@@ -463,6 +465,7 @@ def test_parent_temizligi_koruma_yoksa_videoyu_kurtarir(tmp_path, monkeypatch):
 
 def test_kesin_ret_durumunda_kurtarilan_kayit_isaretlenir(tmp_path, monkeypatch):
     sahne = _AUTOIs(tmp_path, monkeypatch, video_durumu="failed_definitive")
+    assert sahne.isaret_yaz("unprotected")
     assert sahne.temizle() is True
     assert sahne.depo.read(sahne.task_id)["delivery_status"] == "failed_definitive"
     assert sahne.depo.verify(sahne.task_id)
@@ -471,6 +474,7 @@ def test_kesin_ret_durumunda_kurtarilan_kayit_isaretlenir(tmp_path, monkeypatch)
 def test_hardlink_ve_kopya_basarisizsa_son_care_kopya_korunur(tmp_path, monkeypatch):
     """Depo yazamıyorsa video DATA_DIR altında görev kimliğiyle saklanır."""
     sahne = _AUTOIs(tmp_path, monkeypatch)
+    assert sahne.isaret_yaz("unprotected")
     depo = vds_bot._final_artefakt_deposu()
 
     def patlat(*_a, **_k):
@@ -507,6 +511,7 @@ def test_manifest_yazimi_basarisizsa_video_kaybolmaz(tmp_path, monkeypatch):
     def patlat(*_a, **_k):
         raise OSError("manifest yazılamadı")
 
+    assert sahne.isaret_yaz("unprotected")
     monkeypatch.setattr(artefakt_modulu, "_atomic_json", patlat)
 
     assert sahne.temizle() is True
@@ -570,6 +575,7 @@ def test_baslangic_temizligi_iskaretsiz_eski_klasoru_siler(tmp_path, monkeypatch
 
 def test_karantina_kopyasi_saklama_suresi_dolmadan_silinmez(tmp_path, monkeypatch):
     sahne = _AUTOIs(tmp_path, monkeypatch)
+    assert sahne.isaret_yaz("unprotected")
     depo = vds_bot._final_artefakt_deposu()
     monkeypatch.setattr(depo, "preserve", lambda *_a, **_k: (_ for _ in ()).throw(FinalArtifactError("yok")))
     assert sahne.temizle() is True
@@ -589,6 +595,7 @@ def test_karantina_kopyasi_saklama_suresi_dolmadan_silinmez(tmp_path, monkeypatc
 def test_restart_sonrasi_kurtarilan_video_gorevle_eslesir(tmp_path, monkeypatch):
     """Deployment yeniden başlasa da dosya↔görev ilişkisi kalıcıdır."""
     sahne = _AUTOIs(tmp_path, monkeypatch)
+    assert sahne.isaret_yaz("unprotected")
     depo = vds_bot._final_artefakt_deposu()
     monkeypatch.setattr(depo, "preserve", lambda *_a, **_k: (_ for _ in ()).throw(FinalArtifactError("yok")))
     assert sahne.temizle() is True
@@ -832,6 +839,7 @@ def test_karantinada_tek_iliskilendirme_yeterli(tmp_path, monkeypatch):
     def patlat(*_a, **_k):
         raise OSError("sidecar yazılamadı")
 
+    assert sahne.isaret_yaz("unprotected")
     monkeypatch.setattr(defter_modulu, "_atomic_json", patlat)
     monkeypatch.setattr(vds_bot, "_kurtarilan_final_kaydet",
                         lambda *a, **k: True)  # defter ilişkisi var sayılır
