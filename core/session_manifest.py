@@ -518,14 +518,18 @@ class SessionManifestStore:
         return self._write_update(session_id, expected_revision, mutate)
 
     def clear_pending_revision(self, session_id: str, expected_revision: int,
-                               stage: str) -> dict[str, Any]:
-        """Drop one stage revision request that did not replace the package."""
+                               stage: str, *, task_id: str | None = None) -> dict[str, Any]:
+        """Drop a stage revision request, optionally only when owned by task_id.
+
+        A stale task-status check must not clear a newer request that replaced
+        the marker between the scheduler read and this manifest update.
+        """
         stage = str(stage or "").strip().lower()
         if stage not in self.CONTROLLED_STAGES:
             raise ValueError("Unknown controlled stage.")
 
         def mutate(manifest):
-            self._drop_pending_revisions(manifest, {stage})
+            self._drop_pending_revisions(manifest, {stage}, owner=task_id)
 
         return self._write_update(session_id, expected_revision, mutate)
 

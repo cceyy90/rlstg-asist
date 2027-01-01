@@ -675,3 +675,31 @@ def test_pr54_auto_akisi_manuel_kontrollerinden_etkilenmez(ortam, monkeypatch):
     assert snapshot["counts"]["completed"] == 1
     oturumlar = [d for d in ortam.store.root.iterdir() if d.is_dir()] if ortam.store.root.exists() else []
     assert oturumlar == [], "AUTO akışı MANUEL oturum kaydı açmamalı"
+
+def test_c2_eski_gorev_kapanis_kontrolu_yeni_markeri_silemez(ortam, monkeypatch):
+    """Eski görev tamamlanırken gelen yeni istek kendi marker'ını korumalı."""
+    _flow, sid = _metin_oturumu(ortam.store, ortam.kok)
+    _marker_yaz(ortam.store, sid, task_id="tg_man_eski")
+    ilk_manifest = ortam.store.read(sid)
+
+    class Scheduler:
+        def get(self, task_id):
+            assert task_id == "tg_man_eski"
+            # Simulate the race: a newer correction replaces the marker after
+            # the old task is observed as finished, but before it is cleared.
+            _marker_yaz(ortam.store, sid, task_id="tg_man_yeni")
+            return {"task_id": task_id, "state": "failed"}
+
+    monkeypatch.setattr(
+        vds_bot, "_scheduler_components",
+        lambda: (Scheduler(), ortam.payloads, "worker-1"),
+    )
+
+    in_flight, refreshed = vds_bot._stage_revision_state(
+        ortam.store, sid, ilk_manifest, "script",
+    )
+
+    assert in_flight is True
+    assert refreshed["metadata"]["pending_revisions"]["script"]["task_id"] == "tg_man_yeni"
+    assert ortam.store.read(sid)["metadata"]["pending_revisions"]["script"]["task_id"] == "tg_man_yeni"
+

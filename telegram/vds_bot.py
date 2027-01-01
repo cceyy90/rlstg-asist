@@ -3036,11 +3036,15 @@ def _stage_revision_state(store, session_id, manifest, stage):
         return True, manifest
     try:
         current = store.read(session_id)
-        cleared = store.clear_pending_revision(session_id, current["revision"], stage)
+        cleared = store.clear_pending_revision(
+            session_id, current["revision"], stage, task_id=task_id,
+        )
     except Exception as exc:
         log(f"Bekleyen düzeltme kaydı temizlenemedi: {type(exc).__name__}: {exc}")
         return True, manifest
-    return False, cleared
+    # The marker may have been replaced by a newer task after the scheduler
+    # status read. Keep the approval gate closed in that case.
+    return bool(_pending_revision_entry(cleared, stage)), cleared
 
 
 def _controlled_store():
@@ -3576,6 +3580,7 @@ def _controlled_text_input(chat_id, message):
     cleared = False
     enqueued = False
     pending_stage = _STAGE_ACTION_REVISION_STAGE.get(stage_action[1])
+    revision_task_id = ""
     try:
         # Clear before enqueue so the worker cannot race a manifest revision
         # update while its stage is starting. Restore the prompt if enqueue fails.
@@ -3586,11 +3591,12 @@ def _controlled_text_input(chat_id, message):
             # Record the request BEFORE enqueue: from this point the previous
             # approval of this stage is stale (a newer revision is on its way),
             # and the record is dropped again when the replacement commits.
+            revision_task_id = _manual_task_id(
+                chat_id, session_id, stage_action[0], stage_action[1], update_id,
+            )
             store.request_stage_revision(
                 session_id, updated["revision"], pending_stage,
-                task_id=_manual_task_id(
-                    chat_id, session_id, stage_action[0], stage_action[1], update_id,
-                ),
+                task_id=revision_task_id,
                 kind=stage_action[1],
             )
         _enqueue_manual_task(
@@ -3606,7 +3612,10 @@ def _controlled_text_input(chat_id, message):
             # still-valid approval behind a request that does not exist.
             try:
                 current = store.read(session_id)
-                store.clear_pending_revision(session_id, current["revision"], pending_stage)
+                store.clear_pending_revision(
+                    session_id, current["revision"], pending_stage,
+                    task_id=revision_task_id,
+                )
             except Exception as clear_exc:
                 log(f"Bekleyen düzeltme kaydı temizlenemedi: {type(clear_exc).__name__}: {clear_exc}")
         if cleared:
