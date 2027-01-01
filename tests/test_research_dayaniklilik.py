@@ -21,7 +21,11 @@ class _BosRouter:
 class ResearchBosStateTests(unittest.TestCase):
     def _calistir(self, router, video_state=None):
         logs = []
+        # otv_ek_arastirma da yamalanır: kilit "YOK" dönünce _research_calistir
+        # onu çağırır; yamalanmazsa gerçek duckduckgo_sorgu ile ağa çıkardı
+        # (Ö-2). ÖTV ek-arama davranışı ayrıca mock'lu testlerde doğrulanır.
         with patch("core.pipeline.web_arastirma_yap", return_value=""), \
+             patch("core.pipeline.otv_ek_arastirma", return_value=""), \
              patch("core.pipeline.otv_kilidi_hesapla", return_value={"durum": "YOK"}), \
              patch("core.pipeline.vergi_kilidini_uygula", side_effect=lambda s, k, *a, **b: s):
             state, model = _research_calistir(router, video_state or {}, logs.append)
