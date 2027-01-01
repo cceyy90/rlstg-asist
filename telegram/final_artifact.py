@@ -68,14 +68,14 @@ class ArtifactConflictError(FinalArtifactError):
 def retention_seconds(now: float | None = None) -> float:
     """Saklama süresi (saniye); ortam değişkeni yoksa 14 gün."""
     raw = str(os.environ.get(RETENTION_ENV, "") or "").strip()
-    days = 14.0
+    days = DEFAULT_RETENTION_SECONDS / (24 * 60 * 60)
     if raw:
         try:
             days = float(raw)
         except ValueError:
-            days = 14.0
+            days = DEFAULT_RETENTION_SECONDS / (24 * 60 * 60)
     if not math.isfinite(days) or days < 0:
-        days = 14.0
+        days = DEFAULT_RETENTION_SECONDS / (24 * 60 * 60)
     return days * 24 * 60 * 60
 
 

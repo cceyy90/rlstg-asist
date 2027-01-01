@@ -10,6 +10,12 @@ from core.fiyat_kilidi import metindeki_tl_tutarlar, turkiye_fiyati_metni
 # Yasak dosya/konum desenleri: file system yolları ve media uzantıları sosyal metin olarak gönderilemez.
 _ARTIFACT_PREFIXES = ("/tmp/", "/home/runner/", "data/", "./data/", "../")
 _ARTIFACT_EXTENSIONS = (".wav", ".mp3", ".m4a", ".aac", ".mp4", ".mov", ".webm")
+_ARTIFACT_EXTENSION_PATTERN = "|".join(
+    re.escape(ext.lstrip(".")) for ext in _ARTIFACT_EXTENSIONS
+)
+_ARTIFACT_EXTENSION_RE = re.compile(
+    r"\.(?:" + _ARTIFACT_EXTENSION_PATTERN + r")(?:\b|$)"
+)
 
 DEFAULT_HASHTAGS = ["otoxtra", "otomobil", "araba", "otomobilhaber", "arabasever"]
 
@@ -27,7 +33,7 @@ def looks_like_artifact(value) -> bool:
     lower = s.lower()
     if lower.startswith(_ARTIFACT_PREFIXES):
         return True
-    if re.search(r"\.(wav|mp3|m4a|aac|mp4|mov|webm)(?:\b|$)", lower):
+    if _ARTIFACT_EXTENSION_RE.search(lower):
         return True
     if "\\tmp\\" in lower or "\\home\\runner\\" in lower:
         return True
