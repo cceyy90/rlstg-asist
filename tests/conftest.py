@@ -11,10 +11,16 @@ taşınmaz ve "önceki testten kalan bekleyen girdi" yanlış sonuç üretmez.
 """
 import sys
 import threading
+from pathlib import Path
 
-import pytest
+# NOT: `pytest` konsol betiği (CI'da `pytest -q`) depo kökünü sys.path'e eklemez
+# (`python -m pytest` ekler). Bu conftest test modüllerinden ÖNCE yüklendiği için
+# kök yolu burada eklenir; aksi hâlde `import telegram` başarısız olur.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from telegram import vds_bot
+import pytest  # noqa: E402
+
+from telegram import vds_bot  # noqa: E402
 
 
 def pytest_configure(config):
