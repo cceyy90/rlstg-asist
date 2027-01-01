@@ -34,7 +34,8 @@ from telegram import telegram_pipeline_worker as worker  # noqa: E402
 from telegram import vds_bot  # noqa: E402
 from telegram.delivery_ledger import ARTIFACT_KEY, DeliveryLedger  # noqa: E402
 from telegram.final_artifact import (  # noqa: E402
-    ARTIFACT_NAME, FinalArtifactError, FinalArtifactStore, sha256_of,
+    ARTIFACT_NAME, DEFAULT_RETENTION_SECONDS, RETENTION_ENV,
+    FinalArtifactError, FinalArtifactStore, retention_seconds, sha256_of,
 )
 
 from _kurgu_auto import CHAT_ID, TASK_ID, _AUTOIs  # noqa: E402
@@ -796,3 +797,22 @@ def test_isaretsiz_ve_videosuz_klasor_eskisi_gibi_silinir(tmp_path, monkeypatch)
     monkeypatch.setattr(vds_bot.tempfile, "gettempdir", lambda: str(tmp_path))
 
     assert vds_bot._eski_is_klasorlerini_temizle() == [sahne.is_klasoru.name]
+
+
+# --- Saklama süresi varsayılanı ve geçersiz ayar koruması ---------------
+
+
+def test_retention_seconds_uses_the_single_default_constant(monkeypatch):
+    monkeypatch.delenv(RETENTION_ENV, raising=False)
+    assert retention_seconds() == float(DEFAULT_RETENTION_SECONDS)
+
+
+@pytest.mark.parametrize("raw", ["invalid", "-1", "nan", "inf", "-inf"])
+def test_retention_seconds_invalid_values_fall_back_to_default(monkeypatch, raw):
+    monkeypatch.setenv(RETENTION_ENV, raw)
+    assert retention_seconds() == float(DEFAULT_RETENTION_SECONDS)
+
+
+def test_retention_seconds_preserves_valid_environment_override(monkeypatch):
+    monkeypatch.setenv(RETENTION_ENV, "2.5")
+    assert retention_seconds() == 2.5 * 24 * 60 * 60

@@ -10,7 +10,12 @@ from core import pipeline
 from core.agentic import _metadata_arka_planda_baslat, _metadata_sonucu_al
 from core.prompts import qa_promptunu_olustur, threads_promptunu_olustur
 from core.schemas import THREADS_SCHEMA
-from core.social_fallbacks import caption_fallback, threads_fallback
+from core.social_fallbacks import (
+    _ARTIFACT_EXTENSIONS,
+    caption_fallback,
+    looks_like_artifact,
+    threads_fallback,
+)
 from telegram import telegram_pipeline_worker as worker
 
 
@@ -445,3 +450,13 @@ def test_worker_skips_social_text_when_final_qa_did_not_pass():
     warnings = []
     assert worker._ensure_social_outputs(result, warnings) == ("", [], "")
     assert "QA PASS yok" in " ".join(warnings)
+
+
+@pytest.mark.parametrize("extension", _ARTIFACT_EXTENSIONS)
+def test_artifact_guard_uses_the_canonical_media_extension_list(extension):
+    assert looks_like_artifact(f"generated{extension}") is True
+    assert looks_like_artifact(f"generated{extension},") is True
+
+
+def test_artifact_guard_does_not_reject_plain_text_without_a_media_suffix():
+    assert looks_like_artifact("Bu modelin MP4 desteği bulunuyor.") is False
