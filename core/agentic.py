@@ -1428,14 +1428,6 @@ def _critic_yanitini_dogrula(critic_state, mod="DUO"):
     return state, None
 
 
-def _critic_skoru(critic_state):
-    state = _object_state_or_empty(critic_state)
-    score = state.get("score")
-    if type(score) is not int or not 1 <= score <= 10:
-        return None
-    return float(score)
-
-
 def _critic_onayladi_mi(critic_state, mod="DUO"):
     state, error = _critic_yanitini_dogrula(critic_state, mod=mod)
     return bool(error is None and state["approved"] and state["score"] >= CRITIC_ONAY_ESIGI)
