@@ -11,7 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from core import agentic, candidate_selection as selection, pipeline
-from test_candidate_selection import Router, script_for
+from _kurgu_router import Router, script_for
 
 
 def _candidate(label, number, score, common=8):

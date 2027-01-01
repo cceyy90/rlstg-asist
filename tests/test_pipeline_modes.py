@@ -6,37 +6,7 @@ os.environ.setdefault("GEMINI_API_KEY", "test")
 
 from core.pipeline import _anlatim_modu_karari_ekle, _explicit_voice_mode_from_notes
 from core.agentic import agentic_icerik_uretimi
-
-
-class _Router:
-    def __init__(self, responses):
-        self.responses = list(responses)
-        self.calls = 0
-
-    def metin_uret(self, *args, **kwargs):
-        response = self.responses[self.calls % len(self.responses)]
-        self.calls += 1
-        return response, f"fake-model-{self.calls}"
-
-    def ses_uret(self, text, voice, output, log, hiz_carpani=1.0, **kwargs):
-        Path(output).write_bytes(b"fake-audio-data")
-        return True, "fake-tts-model"
-
-
-def _detective():
-    return {
-        "kronik_sikayetler": ["Yakıt tüketimi yüksek"],
-        "turkiye_ozel_magduriyet": "ÖTV dilimi dezavantajı",
-        "viral_kan_mali": "Türkiye fiyatı Avrupa'nın 2 katı"
-    }
-
-
-def _hook():
-    return {
-        "secilen_sablon": "Ters_Kose",
-        "kapak_metni": "Fiyat Şoku",
-        "ilk_3_saniye_kanca": "Bu fiyat herkesi şaşırttı"
-    }
+from _kurgu_router import _Router, _critic, _detective, _hook, _metadata  # noqa: E402
 
 
 def _script():
@@ -46,24 +16,6 @@ def _script():
             {"speaker": "male", "tts_tag": "", "text": "Evet."}
         ],
         "yorum_tetikleyici_soru": "Siz ne düşünüyorsunuz?"
-    }
-
-
-def _critic(mode="DUO"):
-    response = {"score": 8, "approved": True, "feedback": ""}
-    if mode == "DUO":
-        response["dimensions"] = {
-            name: {"score": 8, "reason": "boyut yeterli."}
-            for name in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
-        }
-    return response
-
-
-def _metadata():
-    return {
-        "reels_baslik": "Fiyat Şoku",
-        "reels_aciklama": "Bu fiyat herkesi şaşırttı",
-        "reels_hashtag": ["#otomobil"]
     }
 
 

@@ -7,8 +7,10 @@ sıkıştırma dener. Onaylı orijinal artifact ve manifest kaydı hiçbir koşu
 değişmez; teslimat defteri idempotency'si ve kısmi teslimat davranışı korunur.
 AUTO kodu bu PR'de değişmez.
 """
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -594,13 +596,43 @@ def izole_tmp(tmp_path, monkeypatch):
     return is_tmp
 
 
+# B-5: Aynı suredeki kaynak video süreç boyunca bir kez üretilir; çağrılar
+# baytları birebir kopyalar. Kademe-sınırı assert'leri (ör. "0.55 MB -> idx==1")
+# dosya boyutuna bağlıdır; bu yüzden preset değiştirilmez, aynı baytlar taşınır.
+# Önbellek kökü varsayılanı import anında sabitlenir (fixture'sız elle
+# kullanımlar için yedek). pytest altında aşağıdaki oturum kapsamlı autouse
+# fixture kökü tmp_path_factory'nin yönettiği oturum dizinine taşır: izole_tmp
+# test sırasında tempfile.tempdir'i yamalasa da basetemp mutlak yol olduğundan
+# önbellek is_tmp içine DÜŞMEZ (testler is_tmp içeriğini birebir doğrular).
+# Beklenmedik kapanışta kalan kök dizinler pytest'in basetemp döndürmesiyle
+# sonraki koşularda temizlenir; sure alt dizinleri için atexit kaydı her iki
+# yolda da korunur (basetemp altında zararsızdır).
+_GERCEK_VIDEO_CACHE = {}
+_GERCEK_VIDEO_KOKU = Path(tempfile.gettempdir()) / "pr53_kaynak_cache"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _pr53_kaynak_koku(tmp_path_factory):
+    """Önbellek kökünü pytest'in yönettiği oturum dizinine taşır."""
+    global _GERCEK_VIDEO_KOKU
+    _GERCEK_VIDEO_KOKU = tmp_path_factory.mktemp("pr53_kaynak_cache")
+
+
 def _gercek_video(path, sure=3):
-    subprocess.run(
-        [media.FFMPEG_BIN, "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",
-         "-t", str(sure), "-c:v", "libx264", "-preset", "veryfast", "-crf", "0",
-         "-pix_fmt", "yuv420p", str(path)],
-        capture_output=True, check=True,
-    )
+    base = _GERCEK_VIDEO_CACHE.get(sure)
+    if base is None:
+        kok = _GERCEK_VIDEO_KOKU / f"sure{sure}_{os.getpid()}"
+        kok.mkdir(parents=True, exist_ok=True)
+        atexit.register(shutil.rmtree, kok, ignore_errors=True)
+        base = kok / "base.mp4"
+        subprocess.run(
+            [media.FFMPEG_BIN, "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30",
+             "-t", str(sure), "-c:v", "libx264", "-preset", "veryfast", "-crf", "0",
+             "-pix_fmt", "yuv420p", str(base)],
+            capture_output=True, check=True,
+        )
+        _GERCEK_VIDEO_CACHE[sure] = base
+    shutil.copyfile(base, path)
     return Path(path)
 
 

@@ -42,7 +42,7 @@ from core.production_scheduler import ProductionScheduler  # noqa: E402
 from core.session_manifest import SessionError, SessionManifestStore  # noqa: E402
 from telegram import vds_bot  # noqa: E402
 from telegram.delivery_ledger import TaskPayloadStore  # noqa: E402
-from test_manual_cover_preview import (  # noqa: E402
+from _kurgu_kapak import (  # noqa: E402
     _Stack,
     _deliver_and_approve_visual,
     _kapak_session,

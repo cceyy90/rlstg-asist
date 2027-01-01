@@ -7,68 +7,7 @@ os.environ.setdefault("GEMINI_API_KEY", "test-only")
 
 from core import agentic
 from core import candidate_selection as selection
-
-
-class Router:
-    def __init__(self, outcomes=None, selector_error=False, recovery_error=False):
-        self.outcomes = outcomes or {}
-        self.selector_error = selector_error
-        self.recovery_error = recovery_error
-        self.recovery_calls = []
-        self.critics = []
-        self.selectors = []
-        self.solo_prompt = ""
-        self.duo_prompt = ""
-
-    def metin_uret(self, content, prompt, schema, log, **kwargs):
-        if schema is selection.RECOVERY_SCHEMA:
-            self.recovery_calls.append(content)
-            if self.recovery_error:
-                raise TimeoutError("recovery")
-            import ast
-            records = ast.literal_eval(content.split("### REDDEDİLEN ADAYLAR\n", 1)[1])
-            eligible = [r for r in records if r["fallback_eligible"]]
-            return {"winner_id": eligible[0]["id"] if eligible else "", "reason": "Bağımsız değerlendirme.",
-                    "weakness": "Açılış zayıf.", "assessments": [
-                        {"id": r["id"], "classification": "critic_false_rejection" if r["fallback_eligible"] else "fact_lock_rejection",
-                         "reason": "Gerekçe ve görüntü karşılaştırıldı.",
-                         "safety": "SAFE" if r["fallback_eligible"] else "UNSAFE",
-                         "usable": r["fallback_eligible"]} for r in records]}, "independent-model"
-        if schema is selection.SELECTOR_SCHEMA:
-            self.selectors.append(content)
-            if self.selector_error:
-                raise TimeoutError("selector")
-            # Extract identifiers from the finalist JSON embedded in content.
-            import re
-            ids = list(dict.fromkeys(re.findall(r"\x27id\x27:\s*\x27((?:DUO|SOLO)-\d-\d)\x27", content)))
-            return {"winner_id": ids[-1], "reason": "Daha anlaşılır", "weakness": "Kısa final",
-                    "other_candidates": [{"id": i, "reason": "Daha az akıcı"} for i in ids[:-1]]}, "selector-model"
-        label = "DUO" if schema is selection.DUO_CANDIDATE_CRITIC_SCHEMA else "SOLO"
-        if label == "SOLO":
-            self.solo_prompt = prompt
-        else:
-            self.duo_prompt = prompt
-        self.critics.append(label)
-        index = sum(1 for v in self.critics if v == label)
-        outcome = self.outcomes.get((label, index), "approved")
-        if outcome == "error":
-            raise TimeoutError("critic")
-        names = selection.DUO_DIMENSIONS if label == "DUO" else selection.SOLO_DIMENSIONS
-        dimensions = {n: {"score": 8, "reason": "Somut değerlendirme yeterli."} for n in names}
-        if outcome == "rejected":
-            dimensions["hook"]["score"] = 4
-        return {"score": 8, "dimensions": dimensions, "approved": outcome == "approved",
-                "safety": "UNSAFE" if outcome == "unsafe" else "SAFE",
-                "safety_reason": "Kaynak karşılaştırıldı.", "feedback": "Düzelt."}, "critic-model"
-
-
-def script_for(mode, number):
-    if mode == "DUO":
-        segments = [{"speaker": "female", "tts_tag": "[meraklı]", "text": f"Görülen olay {number}. Açıkça izliyoruz."},
-                    {"speaker": "male", "tts_tag": "[vurgulu]", "text": "Evet, bu görüntüde belirgin. Sonucu görüyoruz."}]
-    else:
-        segments = [{"speaker": "female", "tts_tag": "[meraklı]", "text": f"Görülen olay {number}. Sonucu dikkatle izliyoruz."}]
-    return {"segments": segments, "yorum_tetikleyici_soru": "Sizce nasıl?"}
+from _kurgu_router import Router, script_for  # noqa: E402
 
 
 def run_selection(router, writer_calls):

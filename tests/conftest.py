@@ -8,10 +8,24 @@ P1-1 ve P1-4 ile birlikte bot artık iki kalıcı depo kullanıyor:
 Bu autouse fixture her testte bu kökleri geçici dizine yönlendirir. Böylece
 testler depo içindeki gerçek veriye dokunmaz, testler arasında kalıntı kaydı
 taşınmaz ve "önceki testten kalan bekleyen girdi" yanlış sonuç üretmez.
+
+B-2 (test ortam değişkeni izolasyonu): Bu modül tüm test modüllerinden ÖNCE
+yüklenir; ``GEMINI_API_KEY`` / ``TELEGRAM_BOT_TOKEN`` test varsayılanları
+burada, ``core.config`` (dolaylı olarak da ``telegram.vds_bot``) import
+edilmeden ÖNCE tanımlanır. ``core.config`` anahtar yokken import anında
+``RuntimeError`` fırlattığı için, bu setdefault'lar tek dosyanın bile ortam
+değişkeni tanımlı olmadan çalışmasını sağlar. ``setdefault`` kullanıldığı
+için CI'ın sağladığı gerçek değerler korunur, hiçbiri ezilmez.
 """
+import os
 import sys
 import threading
 from pathlib import Path
+
+# B-2: core.config / telegram importlarından ÖNCE uygulanmalıdır (aşağıda).
+# Değerler CI'daki test değerleriyle aynıdır; ortamda zaten varsa korunur.
+os.environ.setdefault("GEMINI_API_KEY", "test-only-not-a-real-key")
+os.environ.setdefault("TELEGRAM_BOT_TOKEN", "123456789:test-only-token-value")
 
 # NOT: `pytest` konsol betiği (CI'da `pytest -q`) depo kökünü sys.path'e eklemez
 # (`python -m pytest` ekler). Bu conftest test modüllerinden ÖNCE yüklendiği için

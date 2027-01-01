@@ -23,11 +23,7 @@ from telegram import controlled_pipeline_worker as worker
 from telegram import telegram_pipeline_worker as tpw
 from telegram import vds_bot
 from telegram.delivery_ledger import DeliveryLedger, TaskPayloadStore
-from test_manual_cover_preview import _fake_kapak_hazirla, _kapak_session
-from test_manual_cover_preview_remediation import (
-    _run_parent_cover_task,
-    _strip_gate_marker,
-)
+from _kurgu_kapak import _fake_kapak_hazirla, _kapak_session, _run_parent_cover_task, _strip_gate_marker
 
 
 def _mutate(store, sid, fn):
