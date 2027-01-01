@@ -599,11 +599,23 @@ def izole_tmp(tmp_path, monkeypatch):
 # B-5: Aynı suredeki kaynak video süreç boyunca bir kez üretilir; çağrılar
 # baytları birebir kopyalar. Kademe-sınırı assert'leri (ör. "0.55 MB -> idx==1")
 # dosya boyutuna bağlıdır; bu yüzden preset değiştirilmez, aynı baytlar taşınır.
-# Önbellek kökü import anında sabitlenir: izole_tmp fixture'ı test sırasında
-# tempfile.tempdir'i yamalar; önbellek o yamalı dizine DÜŞMEMELİDİR (testler
-# is_tmp içeriğini birebir doğrular).
+# Önbellek kökü varsayılanı import anında sabitlenir (fixture'sız elle
+# kullanımlar için yedek). pytest altında aşağıdaki oturum kapsamlı autouse
+# fixture kökü tmp_path_factory'nin yönettiği oturum dizinine taşır: izole_tmp
+# test sırasında tempfile.tempdir'i yamalasa da basetemp mutlak yol olduğundan
+# önbellek is_tmp içine DÜŞMEZ (testler is_tmp içeriğini birebir doğrular).
+# Beklenmedik kapanışta kalan kök dizinler pytest'in basetemp döndürmesiyle
+# sonraki koşularda temizlenir; sure alt dizinleri için atexit kaydı her iki
+# yolda da korunur (basetemp altında zararsızdır).
 _GERCEK_VIDEO_CACHE = {}
 _GERCEK_VIDEO_KOKU = Path(tempfile.gettempdir()) / "pr53_kaynak_cache"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _pr53_kaynak_koku(tmp_path_factory):
+    """Önbellek kökünü pytest'in yönettiği oturum dizinine taşır."""
+    global _GERCEK_VIDEO_KOKU
+    _GERCEK_VIDEO_KOKU = tmp_path_factory.mktemp("pr53_kaynak_cache")
 
 
 def _gercek_video(path, sure=3):
