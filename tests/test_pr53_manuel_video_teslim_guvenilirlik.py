@@ -608,6 +608,9 @@ def izole_tmp(tmp_path, monkeypatch):
 # Beklenmedik kapanışta (SIGKILL) kalan kök dizinler basetemp saklama
 # politikasıyla (son 3 koşu) sonraki koşularda temizlenir. pytest'siz doğrudan
 # kullanım yedeği _kaynak_koku()'ndaki mkdtemp + tek atexit kaydıdır (P2-3).
+# P2-A: Oturum sonunda sözlük ve kök de finally bloğunda sıfırlanır; böylece
+# aynı süreçte ikinci bir pytest oturumu (pytest.main() tekrarı) silinmiş eski
+# köke işaret eden bayat önbellek girdisi görmez.
 _GERCEK_VIDEO_CACHE = {}
 _GERCEK_VIDEO_KOKU = None
 
@@ -617,13 +620,18 @@ def _pr53_kaynak_koku(tmp_path_factory):
     """Önbellek kökünü pytest'in yönettiği oturum dizininde açar.
 
     Oturum sonunda yalnızca bu fixture'ın ürettiği kök dizin silinir; pytest'in
-    basetemp saklama politikasına ve başka testlerin dosyalarına dokunulmaz.
+    basetemp saklama politikasına ve başka testlerin dosyalarına/önbellek
+    alanlarına dokunulmaz. Sıfırlamalar güvenli finally bloğundadır (P2-A).
     """
     global _GERCEK_VIDEO_KOKU
     kok = tmp_path_factory.mktemp("pr53_kaynak_cache")
     _GERCEK_VIDEO_KOKU = kok
-    yield kok
-    shutil.rmtree(kok, ignore_errors=True)
+    try:
+        yield kok
+    finally:
+        shutil.rmtree(kok, ignore_errors=True)
+        _GERCEK_VIDEO_CACHE.clear()
+        _GERCEK_VIDEO_KOKU = None
 
 
 def _kaynak_koku():
