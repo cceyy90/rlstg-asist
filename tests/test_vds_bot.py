@@ -28,10 +28,19 @@ def test_text_and_start():
 
 
 def test_allowlist(monkeypatch):
+    """P1-2: yetki listesi yoksa/boşsa erişim KAPALI (güvenli varsayılan).
+
+    Bu test eskiden "değişken yoksa herkes yetkili" davranışını sabitliyordu;
+    o davranış canlı öncesi güvenilirlik düzeltmesiyle kapatıldı.
+    """
     monkeypatch.delenv("ALLOWED_CHAT_IDS", raising=False)
-    assert chat_allowed(1)
+    assert not chat_allowed(1)
+    monkeypatch.setenv("ALLOWED_CHAT_IDS", "")
+    assert not chat_allowed(1)
+    monkeypatch.setenv("ALLOWED_CHAT_IDS", "  ,  , ")
+    assert not chat_allowed(1)
     monkeypatch.setenv("ALLOWED_CHAT_IDS", "42, 99")
-    assert chat_allowed(42) and not chat_allowed(7)
+    assert chat_allowed(42) and chat_allowed(99) and not chat_allowed(7)
 
 
 # --- Geçici dosya yönetimi -------------------------------------------------
@@ -417,6 +426,8 @@ def test_gecici_klasor_olusturma_hatasinda_secim_mesaji_silinir(monkeypatch):
 
 
 def test_buton_secim_mesaj_id_kalici_kuyruga_tasinir(monkeypatch):
+    # P1-2: yetki listesi yoksa erişim kapalı; bu test yetkili sohbeti açar.
+    monkeypatch.setenv("ALLOWED_CHAT_IDS", "42")
     bekleyen = {"77": {"chat_id": 42, "update_id": "77", "type": "text",
                        "text": "örnek", "created": time.time()}}
     kayitlar = []
@@ -453,6 +464,7 @@ def test_buton_secim_mesaj_id_kalici_kuyruga_tasinir(monkeypatch):
 
 
 def test_buton_kuyruga_alma_hatasinda_pending_kaybi_yasanmaz(monkeypatch):
+    monkeypatch.setenv("ALLOWED_CHAT_IDS", "42")
     bekleyen = {"78": {"chat_id": 42, "update_id": "78", "type": "text",
                        "text": "örnek", "created": time.time()}}
 
@@ -480,6 +492,7 @@ def test_buton_kuyruga_alma_hatasinda_pending_kaybi_yasanmaz(monkeypatch):
 
 
 def test_manual_secimi_ayni_durable_worker_uzerinden_a_asamasina_kuyruklanir(monkeypatch):
+    monkeypatch.setenv("ALLOWED_CHAT_IDS", "42")
     pending = {"91": {"chat_id": 42, "update_id": "91", "type": "video",
                       "file_id": "FILE", "filename": "video.mp4", "file_size": 100,
                       "note": "Fiyatı özellikle doğrula.", "created": time.time()}}

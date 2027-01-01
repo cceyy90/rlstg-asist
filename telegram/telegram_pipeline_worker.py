@@ -25,6 +25,118 @@ from core.social_fallbacks import looks_like_artifact, text as _text
 
 _DELIVERY_CONTEXT = None
 
+# P1-4: kurtarılabilir final video deposu. Kök, DATA_DIR altındadır (geçici iş
+# klasörünün DIŞINDA), böylece parent worker'ın güvenli rmtree temizliği final
+# videoyu silemez. Testler bu değeri izole bir dizine yönlendirir.
+FINAL_ARTIFACT_ROOT = Path(__file__).resolve().parent.parent / "data" / "final_artifacts"
+_FINAL_ARTIFACT_STORE = None
+
+
+def _final_artifact_store():
+    """Depoyu tembel kurar; kurulamazsa None (üretim/teslimat asla durmaz)."""
+    global _FINAL_ARTIFACT_STORE
+    if _FINAL_ARTIFACT_STORE is None:
+        try:
+            from telegram.final_artifact import FinalArtifactStore
+            _FINAL_ARTIFACT_STORE = FinalArtifactStore(FINAL_ARTIFACT_ROOT)
+        except Exception as exc:
+            _log_raw(f"Kurtarılabilir artefakt deposu açılamadı: {type(exc).__name__}: {exc}")
+            return None
+    return _FINAL_ARTIFACT_STORE
+
+
+def _log_raw(text):
+    """log() kullanılamayan yerlerde güvenli, token'sız düz log."""
+    try:
+        print(_scrub(text), flush=True)
+    except Exception:
+        pass
+
+
+def _preserve_final_video(final_path, log):
+    """Final videoyu teslimattan ÖNCE kurtarılabilir depoya alır (P1-4).
+
+    Dönüş: manifest sözlüğü ya da None (zamanlanmış görev yok / depo kurulamadı).
+    Kayıt, görev kimliğiyle delivery ledger'a da yazılır; böylece bot yeniden
+    başlasa da dosya↔görev ilişkisi korunur.
+    """
+    context = _delivery_context()
+    if not context:
+        return None
+    store = _final_artifact_store()
+    if store is None:
+        return None
+    task_id = str(os.environ.get("DELIVERY_TASK_ID", "")).strip()
+    if not task_id:
+        return None
+    try:
+        basladi = time.monotonic()
+        manifest = store.preserve(
+            final_path, task_id,
+            chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""),
+            mode="AUTO",
+            delivery_status="pending",
+        )
+        sure = time.monotonic() - basladi
+        log(
+            f"🗄️ Final video kurtarılabilir depoya alındı "
+            f"({manifest.get('placement')}, {manifest.get('size_bytes', 0)} bayt, "
+            f"sha256={str(manifest.get('sha256'))[:12]}…, {sure:.2f}s)."
+        )
+        try:
+            from telegram.final_artifact import artifact_ledger_record
+            context[0].record_recoverable_artifact(
+                artifact_ledger_record(manifest, "preserved"), "preserved",
+            )
+        except Exception as exc:
+            log(f"⚠️ Kurtarılabilir artefakt defteri yazılamadı: {type(exc).__name__}: {exc}")
+        return manifest
+    except Exception as exc:
+        # Kurtarma kaydı kurulamazsa üretim/teslimat yine de devam eder.
+        log(f"⚠️ Final video kurtarılabilir depoya alınamadı: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _finalize_final_video_artifact(manifest, delivery_status, log):
+    """Teslimat sonucuna göre korunan kopyayı bırakır ya da KORUR (P1-4).
+
+    * Video teslim edildi  → korunan kopya silinir (mevcut güvenli temizlik).
+    * Kesin ret / belirsiz → kopya KORUNUR; belirsiz sonuçta otomatik tekrar
+      gönderim yapılmaz (çift gönderim riski).
+    """
+    if not manifest:
+        return
+    store = _final_artifact_store()
+    if store is None:
+        return
+    task_id = str(manifest.get("task_id") or "")
+    if not task_id:
+        return
+    video_status = str((delivery_status or {}).get("video") or "pending")
+    try:
+        from telegram.final_artifact import artifact_ledger_record
+        if video_status == "delivered":
+            guncel = store.mark_delivery(task_id, "delivered")
+            store.release(task_id, reason="delivered")
+            kayit = artifact_ledger_record(guncel, "released")
+        else:
+            durum = "failed_definitive" if video_status in {"failed"} else "ambiguous"
+            if video_status not in {"failed", "ambiguous"}:
+                durum = "pending"
+            guncel = store.mark_delivery(task_id, durum)
+            kayit = artifact_ledger_record(guncel, "preserved")
+            retention_days = max(0.0, (float(guncel.get("retention_until") or 0.0) - time.time()) / 86400)
+            log(
+                f"🗄️ Final video teslim edilemedi ({video_status}); kurtarılabilir kopya "
+                f"korundu (görev={task_id}, ~{retention_days:.0f} gün). Otomatik tekrar "
+                "gönderim yapılmadı."
+            )
+        context = _delivery_context()
+        if context:
+            context[0].record_recoverable_artifact(kayit, kayit["status"])
+    except Exception as exc:
+        log(f"⚠️ Kurtarılabilir artefakt kapanışı yazılamadı: {type(exc).__name__}: {exc}")
+
 
 def _delivery_context():
     global _DELIVERY_CONTEXT
@@ -1976,6 +2088,10 @@ def process(path):
         result["sync_note"] = str(result["sync_note"])
     else:
         result["sync_note"] = _senkron_varsayilani(result)
+    # P1-4: final video, Telegram'a gönderim DENENMEDEN önce kurtarılabilir
+    # depoya alınır. Böylece teslimat sırasında bir hata/çökme olursa dosya
+    # parent worker'ın geçici klasör temizliğinden etkilenmez.
+    final_artifact = _preserve_final_video(final, log)
     caption, hashtags, threads = _ensure_social_outputs(result, warnings)
     caption_mesaji = _caption_mesaji(caption, hashtags)
     delivery_status = {"video": "pending", "caption": "pending", "threads": "pending", "final_report": "pending"}
@@ -2029,6 +2145,9 @@ def process(path):
     else:
         delivery_status["threads"] = "quarantined" if _social_quarantined(result, "threads") else "not_available"
     _worker_stage(log, "delivery", "warning" if delivery_errors else "done", "Varlık bazlı sonuçlar aşağıda")
+    # Teslimat sonucu kesinleşti: başarılıysa korunan kopya bırakılır, aksi
+    # hâlde kurtarılabilir final video saklanır (otomatik tekrar yok).
+    _finalize_final_video_artifact(final_artifact, delivery_status, log)
     result["stage_results"] = _worker_detail_snapshot(log)
     result["telegram_delivery_status"] = dict(delivery_status)
     _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=False, qa_pass=result.get("qa_pass"))
