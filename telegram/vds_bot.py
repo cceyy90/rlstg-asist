@@ -4,8 +4,11 @@ Cloudflare Worker + GitHub Actions yerine geçer. Mevcut Reels üretim
 pipeline'ını değiştirmeden girdiyi kalıcı AUTO kuyruğuna alır ve tek worker
 olarak alt süreçte çalıştırır. İşler sırayla yürür.
 """
+import errno
+import fcntl
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -26,12 +29,186 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from telegram.telegram_webhook_intake import _safe_filename  # noqa: E402
 from core import disk_guard  # noqa: E402
 from core.production_scheduler import ProductionScheduler, LeaseError, TaskNotFound  # noqa: E402
-from telegram.delivery_ledger import DeliveryLedger, TaskPayloadStore  # noqa: E402
+from telegram.delivery_ledger import (  # noqa: E402
+    DeliveryLedger, PendingInputStore, TaskPayloadStore,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 TASK_QUEUE_ROOT = DATA_DIR / "production_queue"
+
+
+def _env_int(ad, varsayilan):
+    """Ortam değişkenini güvenli biçimde tam sayıya çevirir (hatalıysa varsayılan)."""
+    ham = str(os.environ.get(ad, "") or "").strip()
+    if not ham:
+        return int(varsayilan)
+    try:
+        return int(ham)
+    except ValueError:
+        return int(varsayilan)
+
+
 SCHEDULER_LEASE_SECONDS = 180.0
+# P1-3: iki AYRI yürütme slotu — 1 AUTO + 1 MANUEL. AUTO için 1 slot rezerve
+# edilir (auto_reserved_slots=1), MANUEL en fazla 1 slot kullanabilir. Böylece
+# çalışan bir hafif MANUEL aşaması AUTO'yu beklemez; AUTO tarafında ise TEK talep
+# eden (claim) döngü olduğu için aynı anda en fazla bir AUTO üretimi çalışır.
+SCHEDULER_MAX_CONCURRENT = 2
+SCHEDULER_AUTO_REZERV_SLOT = 1
+# MANUEL alt süreçleri düşük CPU önceliğiyle (nice) çalışır: çakışma anında CPU
+# payı AUTO üretiminde kalır. 0 = kapalı. (FFmpeg/görüntü parametreleri DEĞİŞMEZ.)
+MANUEL_NICE_SEC = max(0, min(19, _env_int("RLSTG_MANUEL_NICE", 10)))
+# MANUEL yeni aşama, yalnızca sistemde yeterli boş RAM varsa başlatılır; AUTO'ya
+# kaynak baskısı oluşturulmaz. 0 = kontrol kapalı.
+MANUEL_MIN_BOS_RAM_MB = max(0, _env_int("RLSTG_MANUEL_MIN_BOS_RAM_MB", 1024))
+MANUEL_KAYNAK_BEKLEME_SECONDS = 15.0
+# AĞIR RENDER MUTEX'I (P1-3/AUTO koruması):
+# Ölçüm (2 vCPU, tek çekirdeğe pinlenmiş gerçek FFmpeg/x264): AUTO tek başına
+# 0,73 s; yanında nice(10) MANUEL render varken 1,05 s (AUTO %+45), nice(0)
+# iken 1,77 s (AUTO %+143). Yani eş zamanlı iki AĞIR render, AUTO'nun hızını
+# ölçülebilir biçimde düşürüyor. Bu yüzden yalnız HAFİF MANUEL aşamaları (A/B/C:
+# model/API ağırlıklı) AUTO ile paralel çalışır; MANUEL Stage E (video render)
+# ile AUTO asla aynı anda çalışmaz. Böylece "gereksiz bekleme" kalkar, AUTO'nun
+# hızı/kalitesi korunur. RLSTG_AGIR_RENDER_PARALELLIK=1 ile bilinçli olarak
+# açılabilir (o durumda ölçülen AUTO yavaşlaması kabul edilir).
+#
+# Kilit SÜREÇ İÇİ (threading) ve SÜREÇLER ARASI (fcntl.flock) koruma sağlar:
+# aynı VDS'te ikinci bir bot süreci başlarsa da iki AĞIR render çakışmaz.
+# ``acquire()`` kısmi kilit bırakmaz; ``release()`` çekirdek tarafından da
+# serbest bırakılır (süreç çökse bile kilit asılı kalmaz).
+AGIR_RENDER_KILIT_YOLU = DATA_DIR / "agir_render.lock"
+# Kilit bırakıldığında bekleyenleri uyandırır (zamanlayıcıya bağlı kalmadan).
+AGIR_RENDER_BOSALDI = threading.Event()
+# MANUEL Stage E kuyruğa alınırken ve slot "sıradaki iş ağır mı" kararını
+# verirken AYNI kilit tutulur: tarama ile görev sahiplenme arasına yeni bir
+# Stage E işi giremez (P1-3 yarışının kök nedeni buydu).
+AGIR_KOORDINASYON_KILIDI = threading.Lock()
+# Görev sahiplenildikten sonra kilidin kesinleşmesi için en fazla bekleme
+# süresi; bu süre içinde kilit alınamazsa görev kayıpsız biçimde kuyruğa döner.
+AGIR_KILIT_BEKLEME_SECONDS = 120.0
+
+
+class _AgirRenderKilidi:
+    """Ağır render mutex'i: süreç içi + süreçler arası (flock) koruma.
+
+    * Aynı süreçteki iki slot: ``threading.Lock``.
+    * Birden fazla bot süreci: ``<DATA_DIR>/agir_render.lock`` üzerinde
+      ``LOCK_EX``. Kilit dosyası yalnızca kilit amacıyla açılır; içine yazılmaz.
+    * ``fcntl`` yoksa (Windows) yalnız süreç içi koruma vardır ve bu durum bir
+      kez loglanır (VDS Linux'tur; tek süreç varsayımı böylece belgelenmiş olur).
+    * ``threading.Lock`` ile aynı arayüz: ``acquire(blocking=False)`` /
+      ``release()`` / ``locked()``.
+    """
+
+    # Aynı hata saniyede bir tekrarlanır (boş AUTO döngüsü) — log spam'i olmasın
+    # diye açıklama en fazla bu aralıkla yazılır.
+    UYARI_ARALIGI_SECONDS = 60.0
+
+    def __init__(self, yol=None):
+        self._ic = threading.Lock()
+        self._yol = Path(yol) if yol is not None else AGIR_RENDER_KILIT_YOLU
+        self._fd = None
+        self._son_uyari = None
+
+    def _uyar(self, metin):
+        """Uyarıyı yazar; LOG HATASI kilit kararını asla etkilemez (P3-4).
+
+        Kilit hatası sırasında ``log()`` da hata verirse eskiden istisna
+        yukarıya sızıp süreç içi kilidi tutulu bırakabiliyordu. Artık loglama
+        hatası yutulur: karar (fail-closed) değişmez, kilit serbest kalır.
+        """
+        try:
+            su_an = time.monotonic()
+            if self._son_uyari is None or su_an - self._son_uyari >= self.UYARI_ARALIGI_SECONDS:
+                self._son_uyari = su_an
+                log(metin)
+        except Exception:
+            pass
+
+    def _flock_al(self):
+        """Süreçler arası kilidi alır; alınamazsa False (kısmi kilit yok).
+
+        FAIL-CLOSED: kilit dosyası açılamıyor ya da ``flock`` hata veriyorsa
+        kilit ALINMIŞ SAYILMAZ. Ağır render (AUTO pipeline / MANUEL Stage E)
+        kilit kanıtlanmadan başlatılmaz; çağıranlar mevcut güvenli bekleme ve
+        yeniden kuyruğa alma yolunu kullanır. Sessiz fail-open YOK.
+        """
+        try:
+            # Kilit dizini yoksa oluşturulur (taze kurulum). Oluşturulamıyorsa
+            # aşağıdaki except devreye girer ve kilit ALINMAZ.
+            self._yol.parent.mkdir(parents=True, exist_ok=True)
+            dosya = os.open(str(self._yol), os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            self._uyar(f"⚠️ Ağır render kilit dosyası açılamadı "
+                       f"({type(exc).__name__}); ağır render başlatılmayacak.")
+            return False
+        try:
+            fcntl.flock(dosya, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            # Kilit başka slot/süreçte olabilir: normal "meşgul" durumu. Dosya
+            # tanımlayıcısı kapatılır, kısmi kilit bırakılmaz.
+            os.close(dosya)
+            if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
+                # Beklenen "meşgul" kodları dışındaki hatalar görünür olmalı.
+                self._uyar(f"⚠️ Ağır render kilidi alınamadı "
+                           f"({type(exc).__name__}, errno={exc.errno}); "
+                           "ağır render başlatılmayacak.")
+            return False
+        self._fd = dosya
+        return True
+
+    def acquire(self, blocking=True, timeout=None):
+        if timeout is not None:
+            alindi = self._ic.acquire(timeout=timeout)
+        else:
+            alindi = self._ic.acquire(blocking=blocking)
+        if not alindi:
+            return False
+        try:
+            flock_alindi = self._flock_al()
+        except BaseException:
+            # Beklenmeyen hata (ör. loglama): süreç içi kilit TUTULU BIRAKILMAZ,
+            # ağır render başlatılmaz (fail-closed) — kilit yeniden kullanılabilir.
+            try:
+                self._ic.release()
+            except RuntimeError:
+                pass
+            return False
+        if not flock_alindi:
+            try:
+                self._ic.release()
+            except RuntimeError:
+                pass
+            return False
+        AGIR_RENDER_BOSALDI.clear()
+        return True
+
+    def release(self):
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            self._ic.release()
+        except RuntimeError:
+            pass
+        AGIR_RENDER_BOSALDI.set()
+
+    def locked(self):
+        return self._ic.locked()
+
+
+AGIR_RENDER_KILIDI = _AgirRenderKilidi()
+AGIR_RENDER_PARALELLIK = str(
+    os.environ.get("RLSTG_AGIR_RENDER_PARALELLIK", "0")
+).strip().lower() in {"1", "true", "evet"}
 SCHEDULER_HEARTBEAT_SECONDS = SCHEDULER_LEASE_SECONDS / 3
 SCHEDULER_HEARTBEAT_RETRY_SECONDS = 1.0
 JOB_TIMEOUT_SECONDS = 30 * 60
@@ -73,6 +250,17 @@ KLAVYE = {"inline_keyboard": [
 
 PENDING = {}
 PENDING_LOCK = threading.Lock()
+# P1-1: seçim bekleyen girdiler artık yalnız bellekte değil, data/pending_inputs
+# altında atomik JSON kayıtları olarak da tutulur. Bot yeniden başlarsa bu
+# kayıtlar PENDING'e geri yüklenir; eski seçim butonu çalışmaya devam eder.
+PENDING_INPUT_ROOT = DATA_DIR / "pending_inputs"
+# P1-4: kurtarılabilir final video deposu (geçici iş klasörlerinin DIŞINDA).
+FINAL_ARTIFACT_ROOT = DATA_DIR / "final_artifacts"
+_FINAL_ARTEFAKT_DEPOSU = None
+PENDING_TEMIZLIK_ARALIGI_SECONDS = 60.0
+_SON_PENDING_TEMIZLIGI = 0.0
+_PENDING_STORE = None
+_PENDING_STORE_LOCK = threading.Lock()
 JOBS = queue.Queue()
 STATE = {"running": False}
 SCHEDULER_WAKE = threading.Event()
@@ -80,6 +268,7 @@ _SCHEDULER = None
 _PAYLOAD_STORE = None
 _WORKER_ID = None
 _SCHEDULER_INIT_LOCK = threading.Lock()
+_NOTIFY_LOCK = threading.Lock()
 
 
 class LeaseLostError(RuntimeError):
@@ -92,12 +281,147 @@ def _scheduler_components():
         with _SCHEDULER_INIT_LOCK:
             if _SCHEDULER is None:
                 _SCHEDULER = ProductionScheduler(
-                    root=TASK_QUEUE_ROOT, max_concurrent=1, auto_reserved_slots=0,
+                    root=TASK_QUEUE_ROOT,
+                    max_concurrent=SCHEDULER_MAX_CONCURRENT,
+                    auto_reserved_slots=SCHEDULER_AUTO_REZERV_SLOT,
                     lease_seconds=SCHEDULER_LEASE_SECONDS, max_attempts=3,
                 )
                 _PAYLOAD_STORE = TaskPayloadStore(TASK_QUEUE_ROOT)
                 _WORKER_ID = f"vds-{os.getpid()}-{uuid.uuid4().hex[:12]}"
     return _SCHEDULER, _PAYLOAD_STORE, _WORKER_ID
+
+
+def _slot_worker_id(mode):
+    """Slot başına sabit worker kimliği (lease sahipliği ile aynı)."""
+    _scheduler, _payload_store, worker_id = _scheduler_components()
+    return f"{worker_id}-{str(mode or 'AUTO').lower()}"
+
+
+def _pending_store():
+    """Seçim bekleyen girdilerin kalıcı deposu (erişilemezse None).
+
+    Depo kurulamazsa giriş akışı ASLA durmaz: girdi bellekteki PENDING ile
+    işlenmeye devam eder, yalnız yeniden başlatma dayanıklılığı kaybedilir ve
+    durum loga yazılır.
+    """
+    global _PENDING_STORE
+    if _PENDING_STORE is None:
+        with _PENDING_STORE_LOCK:
+            if _PENDING_STORE is None:
+                try:
+                    _PENDING_STORE = PendingInputStore(PENDING_INPUT_ROOT)
+                except Exception as exc:
+                    log(f"Kalıcı bekleyen girdi deposu açılamadı "
+                        f"(girdi akışı bellekte sürüyor): {type(exc).__name__}: {exc}")
+                    return None
+    return _PENDING_STORE
+
+
+def _pending_kaydet(uid, kayit):
+    """Girdiyi Telegram'dan alındığı ANDA kalıcı olarak yazar."""
+    depo = _pending_store()
+    if depo is None:
+        return False
+    try:
+        depo.put({**kayit, "update_id": str(uid)})
+        return True
+    except Exception as exc:
+        # Kalıcılık kaybı kullanıcıyı engellemez; seçim bellekte çalışmaya devam eder.
+        log(f"Bekleyen girdi kalıcı kaydedilemedi ({uid}): {type(exc).__name__}: {exc}")
+        return False
+
+
+def _pending_sil(uid):
+    """Kuyruk kabulünden SONRA kalıcı kaydı siler (hata akışı bozmaz)."""
+    depo = _pending_store()
+    if depo is None:
+        return
+    try:
+        depo.delete(str(uid))
+    except Exception as exc:
+        log(f"Bekleyen girdi kaydı silinemedi ({uid}): {type(exc).__name__}: {exc}")
+
+
+def _pending_geri_getir(uid, chat_id=None):
+    """Bellekte yoksa kalıcı kayıttan getirir (yeniden başlatma sonrası)."""
+    depo = _pending_store()
+    if depo is None:
+        return None
+    try:
+        kayit = depo.get(str(uid))
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        log(f"Bekleyen girdi okunamadı ({uid}): {type(exc).__name__}: {exc}")
+        return None
+    if time.time() - float(kayit.get("created") or 0) >= PENDING_TTL_SECONDS:
+        _pending_sil(uid)
+        return None
+    if chat_id is not None and str(kayit.get("chat_id")) != str(chat_id):
+        # Kayıt başka bir sohbete ait: bu callback'e asla verilmez.
+        return None
+    return kayit
+
+
+def _girdi_gorevi_kuyrukta_mi(chat_id, uid):
+    """Bu girdi için daha önce kuyruğa alınmış bir görev var mı?
+
+    Kuyruğa alma ile PENDING kaydının silinmesi arasında bir kesinti olursa
+    yeniden başlatmada kayıt geri yüklenir; kullanıcı aynı butona tekrar basarsa
+    aynı görev kimliği kullanılır ve İKİNCİ bir görev oluşmaz. Kayıt bu durumda
+    tamamen düşürülür.
+    """
+    scheduler, _payload_store, _worker_id = _scheduler_components()
+    for task_id in (f"tg_auto_{chat_id}_{uid}", f"tg_man_{chat_id}_{uid}"):
+        try:
+            scheduler.get(task_id)
+            return True
+        except TaskNotFound:
+            continue
+        except Exception as exc:
+            log(f"Görev kimliği doğrulanamadı ({task_id}): {type(exc).__name__}: {exc}")
+            return True  # kuyruk okunamıyorsa temkinli davran: kaydı geri yükle
+    return False
+
+
+def _bekleyen_girdileri_kurtar():
+    """Yeniden başlatmada kalıcı bekleyen girdileri PENDING'e yükler (P1-1).
+
+    * TTL'si dolmuş kayıtlar güvenli biçimde silinir.
+    * Kuyruğa alınmış girdiler düşürülür (çift görev oluşmaz).
+    * Kalanlar yeniden yüklenir; böylece eski seçim butonu aynı girdiye bağlı
+      olarak çalışmaya devam eder.
+    """
+    depo = _pending_store()
+    if depo is None:
+        return 0
+    try:
+        kayitlar = depo.list()
+    except Exception as exc:
+        log(f"Bekleyen girdi kurtarma okunamadı: {type(exc).__name__}: {exc}")
+        return 0
+    su_an = time.time()
+    geri_yuklenen = 0
+    for kayit in kayitlar:
+        uid = str(kayit.get("update_id") or "")
+        try:
+            if su_an - float(kayit.get("created") or 0) >= PENDING_TTL_SECONDS:
+                depo.delete(uid)
+                log(f"Süresi dolmuş bekleyen girdi temizlendi: {uid}")
+                continue
+            chat_id = kayit.get("chat_id")
+            if _girdi_gorevi_kuyrukta_mi(chat_id, uid):
+                depo.delete(uid)
+                continue
+            with PENDING_LOCK:
+                PENDING.setdefault(uid, {**kayit, "created": float(kayit.get("created") or su_an)})
+            geri_yuklenen += 1
+        except Exception as exc:
+            log(f"Bekleyen girdi geri yüklenemedi ({uid}): {type(exc).__name__}: {exc}")
+    if geri_yuklenen:
+        log(f"♻️ {geri_yuklenen} bekleyen girdi kalıcı kayıttan geri yüklendi; "
+            "seçim butonları çalışmaya devam ediyor.")
+    return geri_yuklenen
 
 
 def _recover_durable_payloads():
@@ -299,6 +623,16 @@ def _notify_exhausted_tasks():
     task payloads are fetched only for exhausted tasks instead of listing
     and re-reading every durable payload on every dispatcher loop.
     """
+    if not _NOTIFY_LOCK.acquire(blocking=False):
+        # Diğer slot bu taramayı yapıyor; iki bildirim yarışı oluşmasın.
+        return
+    try:
+        _notify_exhausted_tasks_locked()
+    finally:
+        _NOTIFY_LOCK.release()
+
+
+def _notify_exhausted_tasks_locked():
     scheduler, payload_store, _worker_id = _scheduler_components()
     try:
         exhausted = [
@@ -544,14 +878,54 @@ def delete_message(chat_id, message_id):
         log(f"deleteMessage hatası (mesaj temizliği üretimi etkilemez): {exc}")
 
 
+_ALLOWLIST_UYARISI_VERILDI = threading.Event()
+
+
 def allowed_chats():
-    ham = os.environ.get("ALLOWED_CHAT_IDS", "").strip()
-    return {x.strip() for x in ham.split(",") if x.strip()} if ham else None
+    """Yetkili sohbet kimlikleri (boş küme = yapılandırma YOK).
+
+    P1-2: Eskiden değişken tanımsız/boşken ``None`` dönüyordu ve çağıran bunu
+    "herkes serbest" olarak yorumluyordu. Artık yapılandırma yoksa BOŞ küme
+    döner; yetkilendirme kararı ``chat_allowed()`` içinde fail-closed verilir.
+    """
+    ham = str(os.environ.get("ALLOWED_CHAT_IDS", "") or "")
+    return {parca.strip() for parca in ham.split(",") if parca.strip()}
+
+
+def _allowlist_uyarisini_bir_kez_logla():
+    """Eksik yapılandırmayı token/ID içermeyen tek satırla bildirir."""
+    if _ALLOWLIST_UYARISI_VERILDI.is_set():
+        return
+    _ALLOWLIST_UYARISI_VERILDI.set()
+    log("⛔ ALLOWED_CHAT_IDS tanımlı değil veya boş: güvenli varsayılan uygulanıyor, "
+        "bot hiçbir sohbete üretim/erişim izni vermiyor. Yetkili sohbet kimliklerini "
+        "virgülle ayrılmış biçimde tanımlayın (ör. ALLOWED_CHAT_IDS=123456789).")
+
+
+def _allowlist_baslangic_kontrolu():
+    """Başlangıçta yetki yapılandırmasının durumunu loglar (kimlik yazmadan)."""
+    izinli = allowed_chats()
+    if not izinli:
+        _allowlist_uyarisini_bir_kez_logla()
+        return False
+    log(f"🔐 Yetkili sohbet listesi etkin: {len(izinli)} sohbet.")
+    return True
 
 
 def chat_allowed(chat_id):
+    """Mesaj ve callback girişlerinin ORTAK yetki kuralı (fail-closed).
+
+    ALLOWED_CHAT_IDS tanımsız, boş ya da yalnızca boşluk/virgülden oluşuyorsa
+    hiçbir sohbet yetkili sayılmaz; hatalı yapılandırma sessizce "herkese açık"
+    moda düşmez.
+    """
+    if chat_id is None or not str(chat_id).strip():
+        return False
     izinli = allowed_chats()
-    return izinli is None or str(chat_id) in izinli
+    if not izinli:
+        _allowlist_uyarisini_bir_kez_logla()
+        return False
+    return str(chat_id).strip() in izinli
 
 
 class TelegramDosyaLimiti(RuntimeError):
@@ -704,6 +1078,86 @@ def _son_etkinlik(klasor):
     return son
 
 
+def _guvenli_zaman(deger):
+    """``created_at`` benzeri alanı güvenle float'a çevirir; geçersizse None (P3-5).
+
+    Marker elle/yarım yazılmış olabilir (``"created_at": ""``, ``"abc"``, ``NaN``).
+    Eski kod ``float(...)`` çağrısını doğrudan yapıyordu ve temizlik taraması
+    istisna ile kesilebiliyordu; artık geçersiz değer "bilinmiyor" sayılır.
+    """
+    if deger is None or isinstance(deger, bool):
+        return None
+    try:
+        sayi = float(deger)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(sayi) or sayi <= 0:
+        return None
+    return sayi
+
+
+def _kurtarilan_is_klasoru_korunuyor(klasor, simdi=None):
+    """İş klasörü kurtarılamamış bir final video nedeniyle korunuyor mu? (P1-4)
+
+    * ``unprotected`` işareti: saklama süresi dolana kadar korunur.
+    * ``preserved`` işareti ama depodaki kopya doğrulanamıyor (dosya eksik/bozuk):
+      tek kopya olabileceği için yine saklama süresi boyunca korunur.
+    * ``preserved`` ve hedef dosya doğrulanıyor: silinebilir (dosya depoda duruyor).
+    * İşaret YOK (sert çökme ya da işaret yazılamaması): klasörde kurtarılabilecek
+      bir video varsa saklama süresi dolana kadar korunur — koruma kanıtlanmadığı
+      için tek kopya bu olabilir.
+    * İşaret yok ve video yok: eski davranış (korunmaz).
+    """
+    simdi = time.time() if simdi is None else simdi
+    isaret = _final_artefakt_isareti_oku(klasor)
+    if not isaret:
+        if _is_klasorunde_final_video_adayi(klasor, logla=False) is None:
+            return False
+        return (simdi - _son_etkinlik(klasor)) < _final_artefakt_saklama_suresi()
+    if (str(isaret.get("state") or "") == "preserved"
+            and _final_artefakt_isareti_guvenilir(
+                isaret, str(isaret.get("task_id") or ""))):
+        return False
+    olusturma = _guvenli_zaman(isaret.get("created_at"))
+    if olusturma is None:
+        # Tarih yok/bozuk (P3-5): koruma kanıtlanamıyor. Klasörde video varsa
+        # silinmez; yaş ölçütü olarak klasörün son etkinliği kullanılır — böylece
+        # ne veri kaybı ne de süresiz birikme olur.
+        if _is_klasorunde_final_video_adayi(klasor, logla=False) is None:
+            return False
+        return (simdi - _son_etkinlik(klasor)) < _final_artefakt_saklama_suresi()
+    return (simdi - olusturma) < _final_artefakt_saklama_suresi()
+
+
+def _eski_kurtarilan_finalleri_temizle(log_ekle=None, simdi=None):
+    """DATA_DIR altındaki son çare final video kopyalarını yaşlandırır (P1-4).
+
+    Bu kopyalar yalnız kurtarılabilir depo kurulamadığında oluşur; saklama
+    süresi dolmadan SİLİNMEZLER.
+    """
+    silinen = []
+    simdi = time.time() if simdi is None else simdi
+    sinir = simdi - _final_artefakt_saklama_suresi()
+    try:
+        adaylar = list(DATA_DIR.glob(f"{KURTARILAN_FINAL_ONEKI}*"))
+    except OSError:
+        return silinen
+    for eski in adaylar:
+        try:
+            if eski.is_symlink() or not eski.is_file():
+                continue
+            if os.path.getmtime(eski) > sinir:
+                continue
+            eski.unlink(missing_ok=True)
+            eski.with_suffix(eski.suffix + ".json").unlink(missing_ok=True)
+            silinen.append(eski.name)
+        except OSError:
+            continue
+    if silinen and callable(log_ekle):
+        log_ekle(f"🧹 Saklama süresi dolmuş {len(silinen)} son çare final video kopyası silindi.")
+    return silinen
+
+
 def _eski_is_klasorlerini_temizle(log_ekle=None, simdi=None):
     """Yalnızca KANITLANMIŞ eski iş klasörlerini siler.
 
@@ -725,6 +1179,10 @@ def _eski_is_klasorlerini_temizle(log_ekle=None, simdi=None):
                 continue  # çalışan botumuzun (veya PID'i bilinmeyen) aktif işi
             if simdi - _son_etkinlik(eski) < JOB_TIMEOUT_SECONDS * 2:
                 continue  # yakın zamanda kullanılmış: yetim worker olabilir
+            if _kurtarilan_is_klasoru_korunuyor(eski, simdi):
+                # P1-4: korunmuş (kurtarılamamış) final video içeren klasör
+                # saklama süresi dolmadan SİLİNMEZ.
+                continue
             shutil.rmtree(eski, ignore_errors=True)
             silinen.append(eski.name)
         except OSError:
@@ -839,6 +1297,498 @@ def _eski_kalici_gorevleri_temizle(log_ekle=None):
     return len(task_ids)
 
 
+def _final_artefakt_deposu():
+    """Kurtarılabilir final video deposu (kurulamazsa None)."""
+    global _FINAL_ARTEFAKT_DEPOSU
+    if _FINAL_ARTEFAKT_DEPOSU is None:
+        try:
+            from telegram.final_artifact import FinalArtifactStore
+            _FINAL_ARTEFAKT_DEPOSU = FinalArtifactStore(FINAL_ARTIFACT_ROOT)
+        except Exception as exc:
+            log(f"Kurtarılabilir artefakt deposu açılamadı: {type(exc).__name__}: {exc}")
+            return None
+    return _FINAL_ARTEFAKT_DEPOSU
+
+
+def _final_artefakt_teslim_edildi_mi(task_id):
+    """Teslimat defterine göre final video gerçekten teslim edildi mi?"""
+    try:
+        assets = DeliveryLedger(TASK_QUEUE_ROOT, task_id).summary().get("assets") or {}
+    except Exception:
+        return None
+    return (assets.get("video") or {}).get("status")
+
+
+# --------------------------------------------------------------------------
+# P1-4: parent worker temizliğinde final videoyu KORUMA (son savunma hattı)
+# --------------------------------------------------------------------------
+FINAL_ARTEFAKT_ISARET_ADI = ".rlstg_final_artifact.json"
+KURTARILAN_FINAL_ONEKI = "kurtarilan_final_"
+_VIDEO_UZANTILARI = frozenset({".mp4", ".mov", ".webm", ".m4v", ".mkv", ".avi", ".3gp"})
+
+
+def _final_artefakt_isareti_oku(klasor):
+    """İş klasöründeki koruma işaretini okur (yoksa/bozuksa None)."""
+    try:
+        yol = Path(klasor) / FINAL_ARTEFAKT_ISARET_ADI
+        if yol.is_symlink() or not yol.is_file():
+            return None
+        kayit = json.loads(yol.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return kayit if isinstance(kayit, dict) else None
+
+
+def _final_artefakt_isareti_yaz(klasor, kayit):
+    """Koruma işaretini yazar (başarısız olursa temizlik kararı değişmez)."""
+    try:
+        from telegram.delivery_ledger import _atomic_json
+        _atomic_json(Path(klasor) / FINAL_ARTEFAKT_ISARET_ADI, kayit)
+        return True
+    except Exception as exc:
+        log(f"Final video koruma işareti yazılamadı: {type(exc).__name__}: {exc}")
+        return False
+
+
+def _is_klasorunde_final_video_adayi(klasor, isaret=None, logla=True):
+    """İş klasöründe HERHANGİ bir video var mı? (P2-1: final KARARI DEĞİL)
+
+    UYARI: Bu fonksiyon yalnız "kurtarılacak bir video var mı / klasör korunmalı
+    mı" sorusunu yanıtlar. İşaret yoksa en büyük video dosyasını döndürür; bu
+    dosya analiz/sıkıştırma kopyası olabilir, bu yüzden **final video seçimi için
+    kullanılamaz**. Final seçimi yalnız ``_final_artefakt_kanitli_aday()``
+    üzerinden (alt worker'ın işareti + doğrulanmış SHA-256) yapılır.
+    """
+    kok = Path(klasor)
+    if isaret:
+        ad = str(isaret.get("source_name") or "")
+        if ad and "/" not in ad and "\\" not in ad and ad not in {".", ".."}:
+            aday = kok / ad
+            if aday.is_file() and not aday.is_symlink():
+                return aday
+    try:
+        adaylar = [
+            yol for yol in kok.iterdir()
+            if yol.is_file() and not yol.is_symlink()
+            and yol.suffix.lower() in _VIDEO_UZANTILARI
+        ]
+    except OSError:
+        return None
+    if not adaylar:
+        return None
+    adaylar.sort(key=lambda yol: (yol.stat().st_size, yol.name), reverse=True)
+    if logla:
+        log(f"Final video işareti yok/bozuk; en büyük video adayı seçildi: "
+            f"{adaylar[0].name} ({adaylar[0].stat().st_size} bayt).")
+    return adaylar[0]
+
+
+def _final_artefakt_kanitli_aday(klasor, isaret, task_id=""):
+    """GERÇEK final video için kanıt arar; kanıt yoksa ``None`` (P2-1/P2-2).
+
+    Final kararı dosya BOYUTU, UZANTISI veya ADI üzerinden VERİLMEZ. Tek kanıt,
+    üretimi yapan alt worker'ın (``telegram_pipeline_worker``) işaretidir:
+    pipeline'ın kendi ``final_video`` çıktısını adıyla ve SHA-256'sıyla kaydeder.
+
+    Kabul koşulları (hepsi zorunlu):
+      * işaret sözlü ve ``source_name`` güvenli bir dosya adı (yol bileşeni yok),
+      * dosya klasörde gerçekten var, symlink değil,
+      * işaret ``sha256`` taşıyor **ve** dosyanın hash'i eşleşiyor (boyut da varsa),
+      * ``task_id`` bu klasörün göreviyle uyumlu (boş bırakılmışsa kabul).
+
+    Eski sürümlerde parent'ın kendisi ``unprotected`` işaret yazıyordu; o kayıtlarda
+    ``sha256`` boştur ve bu yüzden kanıt SAYILMAZ (yanlış dosyayı final yapmamak
+    için). Dönüş: ``{"path": Path, "sha256": str, "size_bytes": int}`` ya da None.
+    """
+    if not isinstance(isaret, dict):
+        return None
+    if str(isaret.get("state") or "") not in {"preserved", "unprotected"}:
+        return None
+    if str(isaret.get("task_id") or "") not in {"", str(task_id)}:
+        return None  # başka görevin işareti: bu klasör için kanıt değil
+    ad = str(isaret.get("source_name") or "")
+    if not ad or "/" in ad or "\\" in ad or ad in {".", ".."}:
+        return None
+    beklenen_sha = str(isaret.get("sha256") or "")
+    if not beklenen_sha:
+        return None  # kanıtsız işaret (ör. eski parent kaydı): final seçilemez
+    yol = Path(klasor) / ad
+    if yol.is_symlink() or not yol.is_file():
+        return None
+    try:
+        boyut = yol.stat().st_size
+        beklenen_boyut = isaret.get("size_bytes")
+        if beklenen_boyut not in (None, "") and int(beklenen_boyut) != boyut:
+            log(f"⚠️ Final video kanıtı boyutla uyuşmuyor ({ad}); final olarak kaydedilmedi.")
+            return None
+        from telegram.final_artifact import sha256_of
+        if sha256_of(yol) != beklenen_sha:
+            log(f"⚠️ Final video kanıtı SHA-256 ile uyuşmuyor ({ad}); final olarak kaydedilmedi.")
+            return None
+    except Exception as exc:
+        log(f"⚠️ Final video kanıtı doğrulanamadı ({ad}): {type(exc).__name__}: {exc}")
+        return None
+    return {"path": yol, "sha256": beklenen_sha, "size_bytes": boyut}
+
+
+def _final_artefakt_isareti_guvenilir(isaret, task_id):
+    """İşaret "preserved" diyorsa ve depodaki kopya GERÇEKTEN sağlamsa True.
+
+    Manifest kaydının varlığı kanıt değildir: hedef video dosyasının varlığı,
+    boyutu ve SHA-256'sı ``FinalArtifactStore.verify()`` ile yeniden doğrulanır.
+    Dosya eksik/bozuksa işaret güvenilmez sayılır; çağıran videoyu yeniden
+    kurtarmayı dener (kaynak hâlâ klasördeyken).
+    """
+    if not isaret or str(isaret.get("state") or "") != "preserved":
+        return False
+    if str(isaret.get("task_id") or "") not in {"", str(task_id)}:
+        return False
+    depo = _final_artefakt_deposu()
+    if depo is None:
+        return False
+    try:
+        manifest = depo.read(str(task_id))
+    except Exception:
+        return False
+    sha = str(manifest.get("sha256") or "")
+    if not sha or (isaret.get("sha256") and sha != isaret.get("sha256")):
+        return False
+    # Varlık + boyut + SHA-256 (dosya her çağrıda yeniden okunur).
+    return bool(depo.verify(str(task_id)))
+
+
+def _deftere_gore_video_teslim_durumu(task_id):
+    """Kurtarılan video için teslimat durumu: delivered / failed_definitive / ambiguous."""
+    try:
+        ozet = DeliveryLedger(TASK_QUEUE_ROOT, task_id).recover()
+    except Exception:
+        return "ambiguous"
+    video = ((ozet.get("assets") or {}).get("video") or {}).get("status")
+    if video == "delivered":
+        return "delivered"
+    if video in {"failed", "failed_definitive"}:
+        return "failed_definitive"
+    # Belirsiz sonuç: otomatik tekrar gönderim YOK, kayıt operatör kararına kalır.
+    return "ambiguous"
+
+
+def _kurtarilan_final_kaydet(task_id, manifest, durum="preserved", goreli_yol=None):
+    """Kurtarılan videoyu teslimat defterine görev kimliğiyle yazar (P1-4).
+
+    ``goreli_yol`` verilirse (son çare kopyası) defter gerçek dosyayı gösterir;
+    aksi hâlde depo kaydının yolu (``<görev>/final_video.mp4``) kullanılır.
+    """
+    try:
+        from telegram.final_artifact import artifact_ledger_record
+        kayit = artifact_ledger_record(manifest, durum)
+        if goreli_yol:
+            kayit["relative_path"] = str(goreli_yol)
+        DeliveryLedger(TASK_QUEUE_ROOT, task_id).record_recoverable_artifact(kayit, durum)
+        return True
+    except Exception as exc:
+        log(f"Kurtarılan final video deftere yazılamadı ({task_id}): "
+            f"{type(exc).__name__}: {exc}")
+        return False
+
+
+def _final_videoyu_karantinaya_al(kaynak, task_id, chat_id, teslim_durumu):
+    """Son çare: final videoyu DATA_DIR altında görev kimliğiyle saklar (P1-4).
+
+    Kurtarılabilir depo kurulamadığında (disk dolu, kök yazılamıyor) dosya yine
+    de kaybolmaz: DATA_DIR içine ``kurtarilan_final_<görev>_<zaman>.mp4`` olarak
+    fsync'li kopyalanır, SHA-256/boyut doğrulanır ve görev kimliğiyle en az bir
+    kalıcı ilişkilendirme (JSON sidecar **veya** teslimat defteri) yazılır.
+    İkisi de yazılamazsa hata yükseltilir: çağıran orijinal iş klasörünü korur.
+    Saklama süresi dolunca günlük temizlik kopyaları da siler.
+    """
+    import hashlib
+
+    kaynak = Path(kaynak)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    zaman = time.strftime("%Y%m%d%H%M%S", time.localtime())
+    hedef = DATA_DIR / f"{KURTARILAN_FINAL_ONEKI}{task_id}_{zaman}{kaynak.suffix.lower() or '.mp4'}"
+    gecici = hedef.with_name(f".{hedef.name}.kopya")
+    digest = hashlib.sha256()
+    boyut = 0
+    try:
+        with open(kaynak, "rb") as kaynak_akis, open(gecici, "wb") as cikti:
+            while True:
+                blok = kaynak_akis.read(1024 * 1024)
+                if not blok:
+                    break
+                digest.update(blok)
+                boyut += len(blok)
+                cikti.write(blok)
+            cikti.flush()
+            os.fsync(cikti.fileno())
+        if gecici.stat().st_size != boyut or boyut != kaynak.stat().st_size:
+            raise OSError("Kurtarılan final video boyutu doğrulanamadı.")
+        from telegram.final_artifact import sha256_of
+        if sha256_of(gecici) != digest.hexdigest():
+            raise OSError("Kurtarılan final video SHA-256 doğrulaması başarısız.")
+        os.replace(gecici, hedef)
+        klasor_fd = os.open(DATA_DIR, os.O_RDONLY)
+        try:
+            os.fsync(klasor_fd)
+        finally:
+            os.close(klasor_fd)
+    finally:
+        try:
+            gecici.unlink(missing_ok=True)
+        except OSError:
+            pass
+    kayit = {
+        "schema_version": 1,
+        "task_id": str(task_id),
+        "chat_id": str(chat_id or ""),
+        "mode": "AUTO",
+        "artifact": hedef.name,
+        "sha256": digest.hexdigest(),
+        "size_bytes": int(boyut),
+        "placement": "quarantine",
+        "delivery_status": str(teslim_durumu),
+        "created_at": time.time(),
+        "retention_until": time.time() + _final_artefakt_saklama_suresi(),
+    }
+    # Görev↔video ilişkilendirmesi ZORUNLU: sidecar (JSON) ve teslimat defteri
+    # bağımsız iki kalıcı kayıttır; en az biri yazılmalıdır. İkisi de yazılamazsa
+    # kopya "korundu" sayılmaz (çağıran orijinal klasörü silmez).
+    yan_kayit_yazildi = False
+    try:
+        from telegram.delivery_ledger import _atomic_json
+        _atomic_json(hedef.with_suffix(hedef.suffix + ".json"), kayit)
+        yan_kayit_yazildi = True
+    except Exception as exc:
+        log(f"Kurtarılan final video kaydı yazılamadı ({task_id}): "
+            f"{type(exc).__name__}: {exc}")
+    deftere_yazildi = _kurtarilan_final_kaydet(
+        task_id, kayit, "preserved", goreli_yol=hedef.name,
+    )
+    if not (yan_kayit_yazildi or deftere_yazildi):
+        raise OSError(
+            "Kurtarılan final video görevle ilişkilendirilemedi "
+            "(sidecar ve teslimat defteri yazılamadı); kopya tek başına koruma sayılmaz."
+        )
+    return hedef, kayit
+
+
+def _klasordeki_videolar(klasor):
+    """Klasördeki video dosyaları (boyuta göre büyükten küçüğe)."""
+    try:
+        videolar = [
+            yol for yol in Path(klasor).iterdir()
+            if yol.is_file() and not yol.is_symlink()
+            and yol.suffix.lower() in _VIDEO_UZANTILARI
+        ]
+    except OSError:
+        return []
+    try:
+        videolar.sort(key=lambda yol: (yol.stat().st_size, yol.name), reverse=True)
+    except OSError:
+        pass
+    return videolar
+
+
+def _farkli_icerikli_video(videolar, sha256_beklenen):
+    """Depodaki doğrulanmış kopyadan FARKLI içerikli ilk video (yoksa None).
+
+    Hash okunamayan dosya "farklı" sayılır: doğrulanmış kopyayı korumak için
+    ihtiyatlı davranılır (aday silinmez, klasör saklama süresince korunur).
+    """
+    if not sha256_beklenen:
+        return None
+    try:
+        from telegram.final_artifact import sha256_of
+    except Exception:
+        return videolar[0] if videolar else None
+    for yol in videolar:
+        try:
+            if sha256_of(yol) != sha256_beklenen:
+                return yol
+        except Exception:
+            return yol
+    return None
+
+
+def _final_artefakt_saklama_suresi():
+    """Kurtarılabilir final video saklama süresi (saniye)."""
+    try:
+        from telegram.final_artifact import retention_seconds
+        return float(retention_seconds())
+    except Exception:
+        return 14 * 24 * 60 * 60.0
+
+
+def _guvenli_is_klasoru_temizle(is_klasoru, job, lease_context=None):
+    """AUTO iş klasörünü final video KORUNDUKTAN sonra siler (P1-4).
+
+    Normal akış (alt worker videoyu depoya aldı ve ``preserved`` işareti bıraktı)
+    değişmez: klasör eskisi gibi silinir. Koruma kurulamamışsa (disk dolu,
+    manifest/kopya hatası, hardlink hatası, çökme) parent worker videoyu önce
+    kurtarmayı dener; hiçbir yol başarılı olmazsa klasör SİLİNMEZ ve başlangıç
+    temizliği de bu klasöre saklama süresi dolmadan dokunmaz.
+
+    P2-1/P2-2: kurtarma için "en büyük video" gibi bir tahmin KULLANILMAZ. Dosya
+    yalnız alt worker'ın işareti (gerçek ``final_video`` çıktısı + doğrulanmış
+    SHA-256) ile final kabul edilir; kanıt yoksa video final olarak KAYDEDİLMEZ
+    (klasör korunur). Depoda doğrulanmış bir artefakt varsa adayla değiştirilmez.
+
+    MANUEL aşamaları bu yolu kullanmaz (``_manual_job_calistir``), davranışı
+    değişmez.
+    """
+    klasor = Path(is_klasoru)
+    task_id = str((lease_context or {}).get("task_id") or "").strip()
+    isaret = _final_artefakt_isareti_oku(klasor)
+    if _final_artefakt_isareti_guvenilir(isaret, task_id):
+        # Alt worker videoyu doğrulanmış biçimde depoya aldı: mevcut temizlik.
+        shutil.rmtree(klasor, ignore_errors=True)
+        return True
+    if not task_id:
+        # Zamanlanmış görev kimliği yok (eski/doğrudan çağrı): davranış korunur.
+        shutil.rmtree(klasor, ignore_errors=True)
+        return True
+    teslim = _deftere_gore_video_teslim_durumu(task_id)
+    if teslim == "delivered":
+        # Video Telegram'a ulaştı: kurtarma kopyası gerekmez, mevcut güvenli
+        # temizlik aynen uygulanır (gereksiz kopya bırakılmaz).
+        log(f"🧹 Final video teslim edilmiş; geçici iş klasörü silindi "
+            f"(görev={task_id}, kurtarma kopyası gerekmiyor).")
+        shutil.rmtree(klasor, ignore_errors=True)
+        return True
+    depo = _final_artefakt_deposu()
+    # P2-1: Bu görev için DEPODA DOĞRULANMIŞ bir artefakt zaten varsa, iş
+    # klasöründeki doğrulanmamış bir adayla ASLA değiştirilmez. Kurtarma
+    # tamamlanmıştır; mevcut (sağlam) kopya korunur, klasör silinir.
+    if depo is not None:
+        depo_sha = ""
+        try:
+            if depo.verify(task_id):
+                depo_sha = str((depo.read(task_id) or {}).get("sha256") or "")
+        except Exception as exc:
+            depo_sha = ""
+            log(f"⚠️ Depodaki artefakt doğrulanamadı (görev={task_id}): "
+                f"{type(exc).__name__}: {exc}")
+        if depo_sha:
+            # Depoda DOĞRULANMIŞ artefakt var: kurtarma tamamlanmıştır ve doğru
+            # kopya adayla DEĞİŞTİRİLMEZ. Klasördeki doğrulanmamış videolar
+            # (analiz kopyası ya da yarım deneme) final olarak kaydedilmez;
+            # klasör mevcut güvenli temizlikle silinir.
+            farkli = _farkli_icerikli_video(_klasordeki_videolar(klasor), depo_sha)
+            if farkli is None:
+                log(f"🗄️ Doğrulanmış final artefakt depoda mevcut; iş klasöründeki "
+                    f"adayla değiştirilmedi (görev={task_id}).")
+            else:
+                log(f"🗄️ Doğrulanmış final artefakt depoda mevcut; iş klasöründeki "
+                    f"farklı video ({farkli.name}) final olarak KAYDEDİLMEDİ "
+                    f"(görev={task_id}).")
+            shutil.rmtree(klasor, ignore_errors=True)
+            return True
+    kanit = _final_artefakt_kanitli_aday(klasor, isaret, task_id)
+    if kanit is None:
+        if _is_klasorunde_final_video_adayi(klasor, logla=False) is None:
+            # Final video yok (ör. metin işi): kurtarılacak üretim çıktısı yok.
+            shutil.rmtree(klasor, ignore_errors=True)
+            return True
+        # Video var ama GERÇEK final olduğu kanıtlanamıyor (P2-1/P2-2): analiz
+        # videosunu final diye kaydetmemek için KAYDETME; klasör korunur.
+        log(f"⚠️ Final video kanıtı yok (işaret/doğrulanmış kayıt yok); dosya final "
+            f"olarak KAYDEDİLMEDİ, iş klasörü korundu (görev={task_id}).")
+        _final_artefakt_isareti_yaz(klasor, {
+            "schema_version": 1,
+            "state": "unprotected",
+            "task_id": task_id,
+            "source_name": "",
+            "sha256": "",
+            "size_bytes": 0,
+            "created_at": time.time(),
+            "reason": "final_kaniti_yok",
+        })
+        return False
+    aday = kanit["path"]
+    # 1) Kurtarılabilir depoya al (görev kimliğiyle, doğrulanmış).
+    if depo is not None:
+        try:
+            manifest = depo.preserve(
+                aday, task_id, chat_id=job.get("chat_id"),
+                mode="AUTO", delivery_status=teslim,
+            )
+            _kurtarilan_final_kaydet(task_id, manifest, "preserved")
+            log(f"🗄️ Final video parent temizliğinde kurtarıldı "
+                f"(görev={task_id}, {manifest.get('placement')}, "
+                f"{manifest.get('size_bytes', 0)} bayt, teslimat={teslim}). "
+                "Otomatik tekrar gönderim yapılmadı.")
+            shutil.rmtree(klasor, ignore_errors=True)
+            return True
+        except Exception as exc:
+            log(f"⚠️ Final video parent temizliğinde depoya alınamadı "
+                f"(görev={task_id}): {type(exc).__name__}: {exc}")
+    # 2) Son çare: DATA_DIR altında görev kimliğiyle kopya.
+    try:
+        hedef, kayit = _final_videoyu_karantinaya_al(
+            aday, task_id, job.get("chat_id"), teslim,
+        )
+        log(f"🗄️ Final video son çare konumda korundu: {hedef.name} "
+            f"(görev={task_id}, {kayit['size_bytes']} bayt, teslimat={teslim}).")
+        shutil.rmtree(klasor, ignore_errors=True)
+        return True
+    except Exception as exc:
+        log(f"❌ Final video kurtarılamadı; iş klasörü SİLİNMEDİ "
+            f"(görev={task_id}): {type(exc).__name__}: {exc}")
+    # 3) Hiçbiri olmadı: klasör olduğu gibi bırakılır, temizlik onu korur.
+    _final_artefakt_isareti_yaz(klasor, {
+        "schema_version": 1,
+        "state": "unprotected",
+        "task_id": task_id,
+        "source_name": aday.name,
+        "sha256": kanit["sha256"],
+        "size_bytes": kanit["size_bytes"],
+        "created_at": time.time(),
+        "reason": "kurtarma_basarisiz",
+    })
+    return False
+
+
+def _eski_final_artefaktlarini_temizle(log_ekle=None):
+    """Saklama politikası (P1-4): yalnızca süresi DOLMUŞ kayıtlar silinir.
+
+    Kurtarılabilir final video disk temizliğinde ASLA erken silinmez; teslimat
+    defteri "delivered" diyorsa (başarılı teslimat, kayıt bırakılamadan kesinti)
+    güvenle bırakılır. Defter kesin ret/belirsiz diyorsa kayıt saklama süresi
+    dolana kadar korunur.
+    """
+    depo = _final_artefakt_deposu()
+    if depo is None:
+        return []
+
+    def _defteri_isaretle(task_id, manifest, neden):
+        """Silinen kaydın defterdeki durumunu güncelle (denetim izi)."""
+        if manifest is None:
+            return
+        try:
+            from telegram.final_artifact import artifact_ledger_record
+            DeliveryLedger(TASK_QUEUE_ROOT, task_id).record_recoverable_artifact(
+                artifact_ledger_record(manifest, "expired"),
+                "released" if neden in {"delivered", "ledger_delivered"} else "expired",
+            )
+        except Exception as exc:
+            log(f"Artefakt defter kaydı güncellenemedi ({task_id}): {type(exc).__name__}")
+
+    try:
+        silinen = depo.cleanup(
+            ledger_delivery=_final_artefakt_teslim_edildi_mi,
+            on_release=_defteri_isaretle,
+        )
+    except Exception as exc:
+        if callable(log_ekle):
+            log_ekle(f"Kurtarılabilir artefakt temizliği atlandı: {type(exc).__name__}: {exc}")
+        return []
+    if silinen and callable(log_ekle):
+        log_ekle(f"🧹 Süresi dolmuş/teslim edilmiş {len(silinen)} kurtarılabilir final video kaydı temizlendi.")
+    # Son çare kopyaları da aynı saklama politikasına tabidir.
+    _eski_kurtarilan_finalleri_temizle(log_ekle)
+    return silinen
+
+
 def _gerekirse_gecici_temizlik_yap(son_temizlik, log_ekle=None, simdi=None):
     """Günde bir kez sahipsiz geçici dosyaları temizler; sonraki kontrol zamanını döndürür.
 
@@ -853,6 +1803,7 @@ def _gerekirse_gecici_temizlik_yap(son_temizlik, log_ekle=None, simdi=None):
     _eski_is_klasorlerini_temizle(log_ekle, simdi=simdi)
     _eski_orijinal_videolari_temizle(log_ekle, simdi=simdi)
     _eski_onayli_kapak_klasorlerini_temizle(log_ekle, simdi=simdi)
+    _eski_final_artefaktlarini_temizle(log_ekle)
     try:
         _eski_kalici_gorevleri_temizle(log_ekle)
     except Exception as exc:
@@ -1043,10 +1994,38 @@ def _surec_grubunu_sonlandir(proc, bekleme=10):
             pass
 
 
-def _worker_calistir(env, timeout=None, komut=None, cancel_event=None, poll_interval=0.5):
+# MANUEL alt sürecini düşük CPU önceliğine alan minik başlatıcı. preexec_fn
+# çok iş parçacıklı süreçlerde önerilmediği için ayrı bir exec sarmalayıcı
+# kullanılır: nice değeri ayarlanır ve aynı PID ile asıl komut exec edilir.
+# Bu yalnızca ZAMANLAMA önceliğidir; hiçbir FFmpeg/render parametresi değişmez.
+_NICE_BASLATICI = (
+    "import os, sys\n"
+    "try:\n"
+    "    os.nice(int(sys.argv[1]))\n"
+    "except OSError:\n"
+    "    pass\n"
+    "os.execv(sys.argv[2], sys.argv[2:])\n"
+)
+
+
+def _nice_sarmalayici(komut, nice_degeri):
+    """Komutu düşük öncelikli başlatıcıyla sarar (nice 0 ise dokunmaz)."""
+    try:
+        deger = int(nice_degeri)
+    except (TypeError, ValueError):
+        return list(komut)
+    if deger <= 0:
+        return list(komut)
+    return [sys.executable, "-c", _NICE_BASLATICI, str(deger), *komut]
+
+
+def _worker_calistir(env, timeout=None, komut=None, cancel_event=None, poll_interval=0.5,
+                     dusuk_oncelik=False):
     """Worker ve FFmpeg torunlarını timeout veya lease kaybında birlikte durdurur."""
     timeout = JOB_TIMEOUT_SECONDS if timeout is None else timeout
     komut = komut or [sys.executable, "-m", "telegram.telegram_pipeline_worker"]
+    if dusuk_oncelik:
+        komut = _nice_sarmalayici(komut, MANUEL_NICE_SEC)
     proc = subprocess.Popen(
         komut, cwd=str(ROOT), env=env, start_new_session=True,
     )
@@ -1194,7 +2173,16 @@ def job_calistir(job, lease_context=None):
         if heartbeat_thread is not None:
             heartbeat_stop.set()
             heartbeat_thread.join(timeout=10)
-        shutil.rmtree(is_klasoru, ignore_errors=True)
+        # P1-4: final video KORUNDUĞU KANITLANMADAN geçici klasör silinmez.
+        # (Normal akışta alt worker videoyu depoya alır ve klasör eskisi gibi
+        # silinir; koruma kurulamadıysa dosya burada kurtarılır ya da kalır.)
+        try:
+            _guvenli_is_klasoru_temizle(is_klasoru, job, lease_context)
+        except Exception as exc:
+            # Temizlik kararı verilemiyorsa dosya kaybı yerine disk kullanımı
+            # tercih edilir: klasör bırakılır, hata loglanır.
+            log(f"⚠️ İş klasörü güvenli temizliği atlandı, klasör korundu "
+                f"({is_klasoru.name}): {type(exc).__name__}: {exc}")
         if video_yolu is not None:
             try:
                 video_yolu.unlink(missing_ok=True)
@@ -1315,6 +2303,8 @@ def _manual_job_calistir(job, lease_context=None):
         return _worker_calistir(
             env, cancel_event=cancel_event if lease_context else None,
             komut=[sys.executable, "-m", "telegram.controlled_pipeline_worker"],
+            # CPU payı AUTO üretiminde kalır (yalnızca zamanlama önceliği).
+            dusuk_oncelik=True,
         )
     finally:
         if heartbeat_thread is not None:
@@ -1648,19 +2638,253 @@ def _scheduled_task_run(task, scheduler, payload_store, worker_id):
             send(job["chat_id"], message)
 
 
-def isci():
-    scheduler, payload_store, worker_id = _scheduler_components()
-    log(f"Kalıcı AUTO worker başladı: {worker_id} (tek slot, paralellik kapalı).")
+_MANUEL_RAM_UYARISI_VERILDI = threading.Event()
+
+
+def _bos_ram_bayt():
+    """MemAvailable (bayt) ya da ölçülemiyorsa None."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for satir in fh:
+                if satir.startswith("MemAvailable:"):
+                    return int(satir.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _manuel_baslatma_uygun():
+    """MANUEL yeni aşama AUTO'ya kaynak baskısı yapmadan başlayabilir mi?
+
+    Ölçüm başarısızsa üretim SEBEPSİZ engellenmez (fail-open, disk_guard ile
+    aynı felsefe). Yalnızca MANUEL slotu bu kapıdan geçer; AUTO yolu hiç
+    değişmez.
+    """
+    if MANUEL_MIN_BOS_RAM_MB > 0:
+        bos = _bos_ram_bayt()
+        if bos is not None and bos < MANUEL_MIN_BOS_RAM_MB * 1024 * 1024:
+            if not _MANUEL_RAM_UYARISI_VERILDI.is_set():
+                _MANUEL_RAM_UYARISI_VERILDI.set()
+                log(f"⏸️ MANUEL aşama bekletiliyor: boş RAM {bos / (1024 * 1024):.0f} MB < "
+                    f"eşik {MANUEL_MIN_BOS_RAM_MB} MB (AUTO üretimi korunuyor).")
+            return False, "ram"
+    return True, ""
+
+
+def _agir_render_kilidi_al(blocking=False):
+    """Ağır render kilidini almayı dener (varsayılan: beklemeden)."""
+    try:
+        return bool(AGIR_RENDER_KILIDI.acquire(blocking=blocking))
+    except TypeError:
+        # Testte yerine konan düz ``threading.Lock`` uyumluluğu.
+        return bool(AGIR_RENDER_KILIDI.acquire(False))
+
+
+def _agir_render_kilidini_birak():
+    """Kilidi bırakır ve bekleyen slotları uyandırır (hata akışında da güvenli)."""
+    try:
+        AGIR_RENDER_KILIDI.release()
+    except RuntimeError:
+        pass
+    finally:
+        AGIR_RENDER_BOSALDI.set()
+
+
+def _agir_kilidi_bekle(sure=1.0):
+    """Kilit doluyken slot döngüsünü bekletir (mevcut uyandırma düzeni korunur)."""
+    SCHEDULER_WAKE.wait(timeout=sure)
+    SCHEDULER_WAKE.clear()
+
+
+def _manuel_slotunun_sonraki_gorevi(scheduler):
+    """MANUEL slotunun bir sonraki talep edeceği görev (talep sırasının aynısı).
+
+    Dönüş: ``(gorev, belirsiz)``. ``belirsiz=True`` ise kuyruk okunamadı; çağıran
+    temkinli davranıp işi AĞIR kabul eder (AUTO'nun hızı riske atılmaz).
+    """
+    try:
+        adaylar = [
+            task for task in scheduler.tasks_with_state("queued")
+            if task.get("mode") == "MANUEL"
+        ]
+    except Exception as exc:
+        log(f"Ağır MANUEL iş taraması yapılamadı: {type(exc).__name__}: {exc}")
+        return None, True
+    if not adaylar:
+        return None, False
+    # claim_next() sırası: (created_at, task_id). Aynı sıra burada da uygulanır.
+    adaylar.sort(key=lambda task: (float(task.get("created_at") or 0.0),
+                                   str(task.get("task_id") or "")))
+    return adaylar[0], False
+
+
+def _manuel_slotu_gorev_talep_et(scheduler, worker_id):
+    """MANUEL görevini ağır render kilidiyle KOORDİNELİ biçimde talep eder.
+
+    Kök neden (P1-3): eskiden "sırada ağır iş var mı" taraması ile
+    ``claim_next`` arasında yeni bir Stage E işi kuyruğa girebiliyordu; o zaman
+    MANUEL slotu Stage E'yi kilidi ALMADAN çalıştırıyor, AUTO da kendi kilidini
+    alıp render'a giriyordu (iki ağır render aynı anda).
+
+    Çözüm: tarama + (gerekirse) kilit alma + talep AYNI koordinasyon kilidi
+    altında yapılır; Stage E kuyruğa alınırken de bu kilit tutulur. Böylece
+    tarama ile talep arasına yeni bir ağır iş giremez.
+
+    Dönüş: ``(task, kilit_tutuluyor, beklemeli)``.
+      * ``beklemeli=True``: kilit başka slotta; görev TALEP EDİLMEDİ.
+      * ``kilit_tutuluyor=True``: ağır render kilidi bu slotta.
+    """
+    kilit = False
+    try:
+        with AGIR_KOORDINASYON_KILIDI:
+            aday, belirsiz = _manuel_slotunun_sonraki_gorevi(scheduler)
+            agir = belirsiz or (
+                aday is not None and str(aday.get("stage") or "").upper() == "E"
+            )
+            if agir:
+                if not _agir_render_kilidi_al():
+                    return None, False, True
+                kilit = True
+            task = scheduler.claim_next(worker_id, require_mode="MANUEL")
+    except BaseException:
+        if kilit:
+            _agir_render_kilidini_birak()
+        raise
+    if kilit and task is not None and str(task.get("stage") or "").upper() != "E":
+        # Sıradaki iş bu arada hafif çıktı: kilit gereksiz yere TUTULMAZ.
+        _agir_render_kilidini_birak()
+        kilit = False
+    return task, kilit, False
+
+
+def _agir_render_kilidini_kesinlestir(scheduler, task, worker_id):
+    """Sahiplenilen ağır görev için kilidi KESİNLEŞTİRİR (P1-3 emniyet ağı).
+
+    Tarama+talep atomik olduğu için bu yol yalnız iki durumda gerekir:
+      * lease süresi dolmuş bir Stage E işi ``claim_next`` içinde yeniden
+        kuyruğa dönüp aynı çağrıda sahiplenildiyse,
+      * kuyruk başka bir süreç tarafından değiştirildiyse.
+    Kilit alınana kadar beklenir; bu sırada lease YENİLENİR (iş kaybolmaz).
+    Kilit alınamazsa False döner ve çağıran görevi kayıpsız biçimde kuyruğa
+    geri bırakır: ağır render ASLA kilitsiz başlatılmaz.
+    """
+    bitis = time.monotonic() + AGIR_KILIT_BEKLEME_SECONDS
+    son_yenileme = time.monotonic()
+    while True:
+        if _agir_render_kilidi_al():
+            return True
+        kalan = bitis - time.monotonic()
+        if kalan <= 0:
+            return False
+        if time.monotonic() - son_yenileme >= SCHEDULER_HEARTBEAT_SECONDS:
+            try:
+                scheduler.renew(task["task_id"], worker_id, task["lease_token"])
+            except Exception as exc:
+                log(f"Ağır render kilidi beklenirken lease yenilenemedi: "
+                    f"{type(exc).__name__}: {exc}")
+                return False
+            son_yenileme = time.monotonic()
+        # Uyandırma kaybolursa bile döngü en geç 5 s içinde yeniden dener
+        # (meşgul bekleme yok, süre sınırı korunur).
+        AGIR_RENDER_BOSALDI.clear()
+        AGIR_RENDER_BOSALDI.wait(timeout=min(kalan, 5.0))
+
+
+def isci(mode=None):
+    """Tek bir yürütme slotunun döngüsü (P1-3).
+
+    ``mode`` verilirse slot YALNIZCA o modun görevini talep eder:
+      * AUTO slotu: tek AUTO talep eden döngüdür → aynı anda en fazla bir AUTO
+        üretimi çalışır, kapasite/hız/paralellik düzeni değişmez.
+      * MANUEL slotu: HAFİF MANUEL aşamaları (A/B/C) AUTO ile paralel çalışır;
+        AUTO kendi rezerve slotundan hemen başlar. AĞIR MANUEL Stage E (video
+        render) ile AUTO aynı anda çalışmaz (ölçülen AUTO yavaşlaması nedeniyle,
+        bkz. AGIR_RENDER_KILIDI).
+
+    Kilit, görev TALEP EDİLMEDEN ÖNCE alınır ve "sıradaki iş ağır mı" taraması
+    ile talep AYNI koordinasyon kilidi altında yapılır; bu yüzden tarama ile
+    talep arasına giren bir Stage E işi kilitsiz çalıştırılamaz. Kilit hem süreç
+    içinde (threading) hem süreçler arasında (fcntl.flock) geçerlidir.
+    ``mode=None`` eski davranışı (tek genel döngü) korur.
+    """
+    slot = str(mode).strip().upper() if mode else None
+    scheduler, payload_store, _base_worker = _scheduler_components()
+    worker_id = _slot_worker_id(slot) if slot else _base_worker
+    if slot == "AUTO":
+        log(f"Kalıcı AUTO worker başladı: {worker_id} "
+            f"(ayrılmış AUTO slotu; aynı anda tek AUTO üretimi).")
+    elif slot == "MANUEL":
+        log(f"Kalıcı MANUEL worker başladı: {worker_id} "
+            f"(ayrı slot; nice={MANUEL_NICE_SEC}, RAM eşiği={MANUEL_MIN_BOS_RAM_MB} MB).")
+    else:
+        log(f"Kalıcı worker başladı: {worker_id} (genel kuyruk döngüsü).")
     while True:
         task = None
+        kilit_tutuluyor = False
         STATE["running"] = False
         try:
-            task = scheduler.claim_next(worker_id)
+            if slot == "MANUEL":
+                uygun, _neden = _manuel_baslatma_uygun()
+                if not uygun:
+                    # Yalnızca MANUEL slotu bekler; AUTO kendi slotunda devam eder.
+                    if SCHEDULER_WAKE.wait(timeout=MANUEL_KAYNAK_BEKLEME_SECONDS):
+                        SCHEDULER_WAKE.clear()
+                    continue
+            if not AGIR_RENDER_PARALELLIK:
+                if slot == "AUTO":
+                    # Ağır MANUEL render sürüyorsa AUTO talep etmez: AUTO'nun
+                    # render hızı korunur (ölçülen %+45 kaybın önüne geçilir).
+                    # Kilit, görev TALEP EDİLMEDEN ÖNCE alınır.
+                    if not _agir_render_kilidi_al():
+                        _agir_kilidi_bekle()
+                        continue
+                    kilit_tutuluyor = True
+                    task = scheduler.claim_next(worker_id, require_mode=slot)
+                elif slot == "MANUEL":
+                    # Tarama + kilit + talep atomik (koordinasyon kilidi).
+                    task, kilit_tutuluyor, beklemeli = _manuel_slotu_gorev_talep_et(
+                        scheduler, worker_id,
+                    )
+                    if beklemeli:
+                        _agir_kilidi_bekle()
+                        continue
+                else:
+                    # Eski genel döngü (mode=None): tarama yapılmaz, kilit yok.
+                    task = scheduler.claim_next(worker_id, require_mode=slot)
+            else:
+                task = scheduler.claim_next(worker_id, require_mode=slot)
             _notify_exhausted_tasks()
             if task is None:
-                SCHEDULER_WAKE.wait(timeout=1)
-                SCHEDULER_WAKE.clear()
+                if kilit_tutuluyor:
+                    _agir_render_kilidini_birak()
+                    kilit_tutuluyor = False
+                _agir_kilidi_bekle()
                 continue
+            if (not AGIR_RENDER_PARALELLIK and slot == "MANUEL"
+                    and not kilit_tutuluyor
+                    and str(task.get("stage") or "").upper() == "E"):
+                # Emniyet ağı: kilit alınmadan ağır render BAŞLATILMAZ.
+                if _agir_render_kilidini_kesinlestir(scheduler, task, worker_id):
+                    kilit_tutuluyor = True
+                else:
+                    log(f"⚠️ Ağır render kilidi {AGIR_KILIT_BEKLEME_SECONDS:.0f} s içinde "
+                        f"alınamadı; görev kayıpsız biçimde kuyruğa geri bırakıldı "
+                        f"(görev={task.get('task_id')}).")
+                    try:
+                        scheduler.release(task["task_id"], worker_id, task["lease_token"],
+                                          retry=True, error="agir_render_kilidi_bekliyor")
+                    except Exception as release_exc:
+                        log(f"Ağır görev kuyruğa geri bırakılamadı: "
+                            f"{type(release_exc).__name__}: {release_exc}")
+                    task = None
+                    _agir_kilidi_bekle()
+                    continue
+            elif (kilit_tutuluyor and slot == "MANUEL"
+                    and str(task.get("stage") or "").upper() != "E"):
+                # Sıradaki iş hafif çıktı: kilit AUTO'ya bırakılır, MANUEL hafif
+                # aşaması AUTO ile paralel çalışır.
+                _agir_render_kilidini_birak()
+                kilit_tutuluyor = False
             STATE["running"] = True
             _scheduled_task_run(task, scheduler, payload_store, worker_id)
         except LeaseError as exc:
@@ -1675,14 +2899,36 @@ def isci():
                 except Exception:
                     pass
         finally:
+            if kilit_tutuluyor:
+                # Hata, timeout, lease kaybı ve döngü kapanışı: kilit her hâlde
+                # bırakılır (süreç ölürse çekirdek flock'u zaten serbest bırakır).
+                _agir_render_kilidini_birak()
             STATE["running"] = False
 
 
 def eski_bekleyenleri_temizle():
+    """TTL temizliği: hem bellekteki hem KALICI bekleyen girdileri kapsar."""
     sinir = time.time() - PENDING_TTL_SECONDS
     with PENDING_LOCK:
-        for anahtar in [k for k, v in PENDING.items() if v["created"] < sinir]:
+        for anahtar in [k for k, v in PENDING.items() if v.get("created", 0) < sinir]:
             PENDING.pop(anahtar, None)
+    depo = _pending_store()
+    if depo is None:
+        return
+    global _SON_PENDING_TEMIZLIGI
+    su_an = time.time()
+    # Kalıcı tarama her polling turunda değil, dakikada en fazla bir kez yapılır
+    # (ana döngü saniyede bir döner; kayıt sayısı küçük ama gereksiz I/O olmasın).
+    if su_an - _SON_PENDING_TEMIZLIGI < PENDING_TEMIZLIK_ARALIGI_SECONDS:
+        return
+    _SON_PENDING_TEMIZLIGI = su_an
+    try:
+        suresi_dolan = depo.prune(PENDING_TTL_SECONDS)
+    except Exception as exc:
+        log(f"Süresi dolmuş kalıcı girdiler temizlenemedi: {type(exc).__name__}: {exc}")
+        return
+    if suresi_dolan:
+        log(f"🧹 Süresi dolmuş {len(suresi_dolan)} bekleyen girdi kaydı silindi.")
 
 
 def _manual_task_id(chat_id, session_id, stage, action, update_id, identity=""):
@@ -1715,10 +2961,15 @@ def _enqueue_manual_task(chat_id, session_id, stage, action, *, note="", source_
     if str(stage).upper() == "E" and session_id:
         payload["delivery_task_id"] = f"controlled_{session_id}_E"
     payload_store.put(task_id, payload)
-    scheduler.enqueue(
-        task_id=task_id, session_id=session_id or f"tg_{update_id}",
-        chat_id=chat_id, mode="MANUEL", stage=stage,
-    )
+    # P1-3: MANUEL görevi kuyruğa alınırken koordinasyon kilidi tutulur. MANUEL
+    # slotu "sıradaki iş ağır mı" kararını (ve ağır render kilidini) aynı kilit
+    # altında verdiği için, tarama ile görev sahiplenme arasına yeni bir Stage E
+    # işi giremez; ağır iş asla kilitsiz başlamaz.
+    with AGIR_KOORDINASYON_KILIDI:
+        scheduler.enqueue(
+            task_id=task_id, session_id=session_id or f"tg_{update_id}",
+            chat_id=chat_id, mode="MANUEL", stage=stage,
+        )
     SCHEDULER_WAKE.set()
     return task_id
 
@@ -2394,8 +3645,26 @@ def mesaj_isle(update):
             send(chat_id, "🤖 Reels Asistanı hazır.\n\n🎥 Video gönderirsen düzenleyip final videoyu üretirim.\n📝 Sadece metin gönderirsen ses + açıklama + başlık + Threads üretirim.\n\nVideoyu açıklamayla gönderebilirsin; açıklamadaki marka/model ve talepler tüm aşamalarda öncelikli kullanılır.")
         return
     uid = str(update["update_id"])
+    kayit = {**girdi, "chat_id": chat_id, "update_id": uid, "created": time.time()}
     with PENDING_LOCK:
-        PENDING[uid] = {**girdi, "chat_id": chat_id, "update_id": uid, "created": time.time()}
+        PENDING[uid] = kayit
+    # P1-1: girdi, seçim butonu sunulmadan ÖNCE kalıcı olarak yazılır; böylece
+    # bot bu andan sonra yeniden başlasa da girdi ve butonu kaybolmaz.
+    # Kalıcı yazma BAŞARISIZ olursa seçim butonu GÖSTERİLMEZ: buton, yeniden
+    # başlatmada kaybolacak bellekteki bir kayda bağlı olurdu ve kullanıcı
+    # seçimini yaptıktan sonra "bu girdi artık yok" cevabı alırdı. Bu yüzden
+    # girdi bellekte kontrollü biçimde geri alınır ve kullanıcıdan tekrar
+    # göndermesi istenir (kalıcılık garantisi olmadan kabul edilmez).
+    if not _pending_kaydet(uid, kayit):
+        with PENDING_LOCK:
+            PENDING.pop(uid, None)
+        send(
+            chat_id,
+            "❌ Girdin güvenli biçimde saklanamadı (depolama hatası). Seçim "
+            "butonu bu yüzden gösterilmedi; bot yeniden başladığında kaybolurdu. "
+            "Lütfen videoyu/metni tekrar gönder.",
+        )
+        return
     if girdi["type"] == "video":
         intro = "📥 Videonu aldım."
         if girdi["note"]:
@@ -2421,8 +3690,16 @@ def buton_isle(callback):
         except Exception:
             pass
         return
+    uid = veri[2]
     with PENDING_LOCK:
-        bekleyen = PENDING.get(veri[2])
+        bekleyen = PENDING.get(uid)
+    if bekleyen is None:
+        # P1-1: bot yeniden başladıysa bellek boştur; girdi kalıcı kayıttan
+        # gelir, böylece eski seçim butonu aynı girdiye bağlı çalışmaya devam eder.
+        bekleyen = _pending_geri_getir(uid, chat_id)
+        if bekleyen is not None:
+            with PENDING_LOCK:
+                PENDING.setdefault(uid, bekleyen)
     if bekleyen is None:
         try:
             api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Bu girdi artık yok; tekrar gönder."})
@@ -2460,7 +3737,11 @@ def buton_isle(callback):
         send(chat_id, "⚠️ Girdin güvenli biçimde kaydedildi ancak kuyruk onayı alınamadı. Servis kurtarma sırasında tekrar kuyruğa alacak; lütfen aynı videoyu/metni yeniden gönderme.")
         return
     with PENDING_LOCK:
-        PENDING.pop(veri[2], None)
+        PENDING.pop(uid, None)
+    # Kuyruk kabulünden SONRA silinir: bu noktadan önce bir kesinti olursa
+    # kayıt yeniden yüklenir, ancak aynı görev kimliği kullanıldığı için ikinci
+    # bir görev oluşmaz (_girdi_gorevi_kuyrukta_mi).
+    _pending_sil(uid)
     SCHEDULER_WAKE.set()
     snapshot = scheduler.snapshot()
     if manual_selected:
@@ -2483,17 +3764,26 @@ def main():
     # Yalnızca sahibi ölmüş klasörler silinir; başka bir örneğin aktif işi korunur.
     _eski_is_klasorlerini_temizle(log)
     _eski_orijinal_videolari_temizle(log)
+    _eski_final_artefaktlarini_temizle(log)
     son_disk_temizligi = time.time()
-    # Eski Cloudflare webhook'u açıksa getUpdates çalışmaz.
+    _allowlist_baslangic_kontrolu()
+    # Eski Cloudflare webhook'u açıksa getUpdates çalışmaz. drop_pending_updates
+    # True kalır: Telegram'ın kendi kuyruğundaki ESKİ update'ler yeniden
+    # işlenmez. Dayanıklılık sınırı botun KABUL ETTİĞİ girdilerdir ve bunlar
+    # kalıcı bekleyen girdi deposunda tutulur (P1-1).
     api("deleteWebhook", {"drop_pending_updates": True})
     _scheduler_components()
     _recover_durable_payloads()
+    _bekleyen_girdileri_kurtar()
     _notify_exhausted_tasks()
     try:
         _eski_kalici_gorevleri_temizle(log)
     except Exception as exc:
         log(f"Kalıcı görev başlangıç temizliği atlandı (üretim etkilenmedi): {type(exc).__name__}: {exc}")
-    threading.Thread(target=isci, name="isci", daemon=True).start()
+    # P1-3: iki bağımsız yürütme slotu. AUTO slotu rezerve kapasiteyle çalışır;
+    # hafif MANUEL aşamaları çalışırken AUTO beklemez, AUTO paralelliği artmaz.
+    threading.Thread(target=isci, args=("AUTO",), name="isci-auto", daemon=True).start()
+    threading.Thread(target=isci, args=("MANUEL",), name="isci-manuel", daemon=True).start()
     log("VDS botu başladı (long polling).")
     offset = None
     while True:

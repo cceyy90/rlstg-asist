@@ -324,11 +324,32 @@ class ProductionScheduler:
             return self._reap_expired_unlocked(state, float(self._clock()))
         return self._mutate(mutate)
 
-    def claim_next(self, worker_id: str, lease_seconds: float | None = None) -> dict[str, Any] | None:
+    def claim_next(
+        self,
+        worker_id: str,
+        lease_seconds: float | None = None,
+        *,
+        require_mode: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Claim the next task, optionally limited to one production mode.
+
+        ``require_mode`` lets a deployment run a dedicated AUTO claimant slot
+        next to a MANUEL slot (P1-3): the AUTO slot can only ever take AUTO
+        work and the MANUEL slot only MANUEL work, so a running MANUEL stage
+        cannot make AUTO wait for the single shared worker loop, while the
+        number of concurrently running AUTO productions stays at one (there is
+        exactly one AUTO claimant). Capacity, priority, lease, retry and
+        recovery semantics are unchanged; ``None`` keeps the previous
+        behaviour of every existing caller.
+        """
         worker_id = _safe_text(worker_id, "worker_id")
         duration = self.lease_seconds if lease_seconds is None else float(lease_seconds)
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError("lease_seconds must be a finite positive number.")
+        if require_mode is not None:
+            require_mode = str(require_mode).strip().upper()
+            if require_mode not in MODES:
+                raise ValueError("require_mode must be AUTO, MANUEL or None.")
 
         def mutate(state):
             now = float(self._clock())
@@ -338,7 +359,11 @@ class ProductionScheduler:
             if len(running) >= self.max_concurrent:
                 return None
             manual_running = sum(task.get("mode") == "MANUEL" for task in running)
-            candidates = [task for task in tasks if task.get("state") == "queued"]
+            candidates = [
+                task for task in tasks
+                if task.get("state") == "queued"
+                and (require_mode is None or task.get("mode") == require_mode)
+            ]
             candidates.sort(key=lambda task: (
                 0 if task["mode"] == "AUTO" else 1,
                 float(task["created_at"]),

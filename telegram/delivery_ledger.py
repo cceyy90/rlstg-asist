@@ -8,6 +8,7 @@ from __future__ import annotations
 import fcntl
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -20,6 +21,8 @@ from typing import Any, Callable
 
 _TASK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _TERMINAL = {"delivered", "not_available", "quarantined"}
+# DeliveryLedger.recoverable_artifacts anahtarı: görev başına tek final video.
+ARTIFACT_KEY = "final_video"
 
 
 class PayloadConflict(RuntimeError):
@@ -109,6 +112,136 @@ class _LockedJson:
                 return state
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+class PendingInputStore:
+    """Durable intake records for inputs awaiting content-type selection (P1-1).
+
+    A Telegram video/text used to be kept only in the bot's in-memory
+    ``PENDING`` map until the user pressed a content-type button. A restart in
+    that window destroyed the input and the button that belonged to it. The
+    record is therefore written here the moment the input is accepted (before
+    the selection keyboard is offered) and removed only after the durable
+    scheduler has accepted the corresponding task.
+
+    Records are keyed by Telegram ``update_id`` (digits only), which keeps a
+    re-delivered update idempotent: the same input can never produce two
+    queue entries. Reads are strict: a corrupt record is reported instead of
+    being silently treated as "no pending input".
+    """
+
+    def __init__(self, root: str | Path):
+        raw = Path(root)
+        if raw.is_symlink():
+            raise DeliveryLedgerError("Pending input root cannot be a symlink.")
+        raw.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.root = raw
+
+    def _path(self, update_id: str | int) -> Path:
+        value = str(update_id)
+        if not value.isdigit() or len(value) > 40:
+            raise ValueError("Invalid Telegram update_id.")
+        return self.root / f"{value}.json"
+
+    @staticmethod
+    def validate(record: dict[str, Any]) -> None:
+        if not isinstance(record, dict):
+            raise DeliveryLedgerError("Pending input must be an object.")
+        created = record.get("created")
+        if (
+            record.get("type") not in {"video", "text"}
+            or not str(record.get("chat_id") or "").strip()
+            or not str(record.get("update_id") or "").strip().isdigit()
+            or not isinstance(created, (int, float))
+            or isinstance(created, bool)
+            or not math.isfinite(float(created))
+        ):
+            raise DeliveryLedgerError("Pending input is missing required fields.")
+        if record["type"] == "video" and (
+            not str(record.get("file_id") or "").strip()
+            or not str(record.get("filename") or "").strip()
+        ):
+            raise DeliveryLedgerError("Pending video input is incomplete.")
+        if record["type"] == "text" and not str(record.get("text") or "").strip():
+            raise DeliveryLedgerError("Pending text input is incomplete.")
+
+    def put(self, record: dict[str, Any]) -> Path:
+        """Persist one intake record atomically (same update_id overwrites)."""
+        self.validate(record)
+        path = self._path(record["update_id"])
+        state = json.loads(json.dumps(record, ensure_ascii=False, allow_nan=False))
+        locked = _LockedJson(path, self.root / f".{path.stem}.lock")
+
+        def save(current):
+            current.clear()
+            current.update(state)
+
+        locked.mutate({}, save)
+        return path
+
+    def get(self, update_id: str | int) -> dict[str, Any]:
+        path = self._path(update_id)
+        state = _LockedJson(path, self.root / f".{path.stem}.lock").read({})
+        if not state:
+            raise FileNotFoundError(f"Pending input not found: {update_id}")
+        self.validate(state)
+        return state
+
+    def delete(self, update_id: str | int) -> None:
+        path = self._path(update_id)
+        lock = self.root / f".{path.stem}.lock"
+        if path.is_symlink() or lock.is_symlink():
+            raise DeliveryLedgerError("Pending input paths cannot be symlinks.")
+        with lock.open("a+b") as stream:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            try:
+                if path.is_symlink():
+                    raise DeliveryLedgerError("Pending input cannot be a symlink.")
+                path.unlink(missing_ok=True)
+                directory_fd = os.open(self.root, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+    def list(self) -> list[dict[str, Any]]:
+        """All durable pending inputs, oldest first; bad records are skipped."""
+        records = []
+        for path in sorted(self.root.glob("*.json")):
+            if path.is_symlink():
+                raise DeliveryLedgerError("Pending input files cannot be symlinks.")
+            try:
+                record = self.get(path.stem)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Skipping invalid pending input %s (%s).", path.name, type(exc).__name__,
+                )
+                continue
+            records.append(record)
+        records.sort(key=lambda record: (float(record["created"]), str(record["update_id"])))
+        return records
+
+    def prune(self, max_age_seconds: float, *, now: float | None = None) -> list[str]:
+        """Delete expired records; the caller owns the TTL policy."""
+        max_age = float(max_age_seconds)
+        if not math.isfinite(max_age) or max_age < 0:
+            raise ValueError("max_age_seconds must be a finite non-negative number.")
+        cutoff = (time.time() if now is None else float(now)) - max_age
+        removed = []
+        for record in self.list():
+            if float(record["created"]) >= cutoff:
+                continue
+            try:
+                self.delete(record["update_id"])
+                removed.append(str(record["update_id"]))
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Expired pending input could not be removed %s (%s).",
+                    record["update_id"], type(exc).__name__,
+                )
+        return removed
 
 
 class TaskPayloadStore:
@@ -230,7 +363,8 @@ class DeliveryLedger:
     def _initial(self):
         return {"schema_version": 1, "task_id": self.task_id, "assets": {},
                 "report_update_status": {"status": "not_attempted"},
-                "production_status": {"status": "not_started"}, "updated_at": time.time()}
+                "production_status": {"status": "not_started"},
+                "recoverable_artifacts": {}, "updated_at": time.time()}
 
     def _validate(self, state):
         if (type(state.get("schema_version")) is not int or state.get("schema_version") != 1
@@ -246,6 +380,19 @@ class DeliveryLedger:
         if (not isinstance(production_status, dict)
                 or production_status.get("status") not in {"not_started", "running", "succeeded", "failed"}):
             raise DeliveryLedgerError("Delivery production status is invalid.")
+        artifacts = state.get("recoverable_artifacts", {})
+        if not isinstance(artifacts, dict):
+            raise DeliveryLedgerError("Delivery recoverable-artifact record is invalid.")
+        for key, artifact in artifacts.items():
+            if (
+                not isinstance(key, str) or not key
+                or not isinstance(artifact, dict)
+                or artifact.get("status") not in {"preserved", "released", "expired"}
+                or not isinstance(artifact.get("sha256"), str)
+                or len(artifact["sha256"]) != 64
+                or type(artifact.get("size_bytes", 0)) is not int
+            ):
+                raise DeliveryLedgerError("Delivery recoverable-artifact record is invalid.")
         for key, asset in state["assets"].items():
             if (not isinstance(key, str) or not isinstance(asset, dict)
                     or asset.get("status") not in allowed
@@ -451,6 +598,51 @@ class DeliveryLedger:
 
         self._store.mutate(self._initial(), update)
 
+    def record_recoverable_artifact(self, record: dict[str, Any], status: str) -> None:
+        """Associate a preserved final video with this task/ledger (P1-4).
+
+        Additive record: existing readers ignore the new key. The ledger is the
+        second durable link (the artifact manifest is the first), so the
+        file↔task relationship survives a restart even if the queue record is
+        pruned later.
+        """
+        if status not in {"preserved", "released", "expired"}:
+            raise ValueError("Invalid recoverable artifact status.")
+        if not isinstance(record, dict):
+            raise ValueError("Invalid recoverable artifact record.")
+        sha = str(record.get("sha256") or "")
+        if len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha):
+            raise ValueError("Invalid recoverable artifact digest.")
+        size = record.get("size_bytes", 0)
+        if type(size) is not int or size < 0:
+            raise ValueError("Invalid recoverable artifact size.")
+        entry = {
+            "status": status,
+            "task_id": self.task_id,
+            "sha256": sha,
+            "size_bytes": size,
+            "relative_path": str(record.get("relative_path") or "")[:300],
+            "delivery_status": str(record.get("delivery_status") or "pending")[:40],
+            "mode": str(record.get("mode") or "AUTO")[:20],
+            "created_at": float(record.get("created_at") or 0.0),
+            "retention_until": float(record.get("retention_until") or 0.0),
+            "updated_at": time.time(),
+        }
+
+        def update(state):
+            self._validate(state)
+            artifacts = state.setdefault("recoverable_artifacts", {})
+            previous = artifacts.get(ARTIFACT_KEY, {})
+            if previous.get("sha256") and previous["sha256"] != sha:
+                # Bir görev yalnızca tek final video üretir; farklı bir içerik
+                # kaydı eski kaydı sessizce ezmemeli.
+                raise DeliveryLedgerError("Recoverable artifact digest conflict.")
+            entry["preserved_at"] = float(previous.get("preserved_at") or entry["created_at"])
+            artifacts[ARTIFACT_KEY] = entry
+            state["updated_at"] = time.time()
+
+        self._store.mutate(self._initial(), update)
+
     def delete(self) -> None:
         """Remove an old terminal ledger while retaining its lock inode."""
         path = self._store.path
@@ -496,6 +688,7 @@ class DeliveryLedger:
             "assets": state["assets"],
             "report_update_status": state.get("report_update_status", {"status": "not_attempted"}),
             "production_status": state.get("production_status", {"status": "not_started"}),
+            "recoverable_artifacts": state.get("recoverable_artifacts", {}),
         }
 
 

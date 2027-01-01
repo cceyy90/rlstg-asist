@@ -22,8 +22,190 @@ from core.prompts import kullanici_notu_temizle
 from core.production_metrics import diagnostic, editorial_trace, production_metrics, usage_snapshot
 from core.dikey import analiz_kopyasi_olustur
 from core.social_fallbacks import looks_like_artifact, text as _text
+from telegram.final_artifact import ArtifactConflictError
 
 _DELIVERY_CONTEXT = None
+
+# P1-4: kurtarılabilir final video deposu. Kök, DATA_DIR altındadır (geçici iş
+# klasörünün DIŞINDA), böylece parent worker'ın güvenli rmtree temizliği final
+# videoyu silemez. Testler bu değeri izole bir dizine yönlendirir.
+FINAL_ARTIFACT_ROOT = Path(__file__).resolve().parent.parent / "data" / "final_artifacts"
+_FINAL_ARTIFACT_STORE = None
+# P1-4: parent worker'ın geçici klasörü silmeden ÖNCE okuyacağı işaret dosyası.
+# İş klasörünün (TMPDIR) içine yazılır; parent temizliği final videoyu yalnız
+# "preserved" durumunda silebilir.
+PRESERVE_MARKER_NAME = ".rlstg_final_artifact.json"
+MARKER_SCHEMA_VERSION = 1
+
+
+def _final_artifact_store():
+    """Depoyu tembel kurar; kurulamazsa None (üretim/teslimat asla durmaz)."""
+    global _FINAL_ARTIFACT_STORE
+    if _FINAL_ARTIFACT_STORE is None:
+        try:
+            from telegram.final_artifact import FinalArtifactStore
+            _FINAL_ARTIFACT_STORE = FinalArtifactStore(FINAL_ARTIFACT_ROOT)
+        except Exception as exc:
+            _log_raw(f"Kurtarılabilir artefakt deposu açılamadı: {type(exc).__name__}: {exc}")
+            return None
+    return _FINAL_ARTIFACT_STORE
+
+
+def _log_raw(text):
+    """log() kullanılamayan yerlerde güvenli, token'sız düz log."""
+    try:
+        print(_scrub(text), flush=True)
+    except Exception:
+        pass
+
+
+def _preserve_final_video(final_path, log):
+    """Final videoyu teslimattan ÖNCE kurtarılabilir depoya alır (P1-4).
+
+    Dönüş: manifest sözlüğü ya da None (zamanlanmış görev yok / depo kurulamadı).
+    Kayıt, görev kimliğiyle delivery ledger'a da yazılır; böylece bot yeniden
+    başlasa da dosya↔görev ilişkisi korunur.
+    """
+    context = _delivery_context()
+    if not context:
+        return None
+    store = _final_artifact_store()
+    if store is None:
+        return None
+    task_id = str(os.environ.get("DELIVERY_TASK_ID", "")).strip()
+    if not task_id:
+        return None
+    try:
+        basladi = time.monotonic()
+        manifest = store.preserve(
+            final_path, task_id,
+            chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""),
+            mode="AUTO",
+            delivery_status="pending",
+        )
+        sure = time.monotonic() - basladi
+        log(
+            f"🗄️ Final video kurtarılabilir depoya alındı "
+            f"({manifest.get('placement')}, {manifest.get('size_bytes', 0)} bayt, "
+            f"sha256={str(manifest.get('sha256'))[:12]}…, {sure:.2f}s)."
+        )
+        try:
+            from telegram.final_artifact import artifact_ledger_record
+            context[0].record_recoverable_artifact(
+                artifact_ledger_record(manifest, "preserved"), "preserved",
+            )
+        except Exception as exc:
+            log(f"⚠️ Kurtarılabilir artefakt defteri yazılamadı: {type(exc).__name__}: {exc}")
+        return manifest
+    except ArtifactConflictError as exc:
+        # P2-1: aynı görev için DOĞRULANMIŞ farklı bir artefakt var. Yeni içerik
+        # kaydedilmedi; depodaki sağlam kopya korunur ve döndürülür ki işaret ve
+        # teslimat defteri gerçekten korunan dosyayı göstersin. Üretim/teslimat
+        # durmaz (kontrollü sonuç).
+        log(f"⚠️ Final video kaydedilmedi: bu görev için doğrulanmış farklı bir kopya "
+            f"zaten var; MEVCUT kopya korundu, yeni icerik reddedildi "
+            f"(görev={task_id}): {_scrub(str(exc))[:200]}")
+        try:
+            return store.read(task_id)
+        except Exception as okuma_exc:
+            log(f"⚠️ Korunan artefakt kaydı okunamadı: {type(okuma_exc).__name__}")
+            return None
+    except Exception as exc:
+        # Kurtarma kaydı kurulamazsa üretim/teslimat yine de devam eder.
+        log(f"⚠️ Final video kurtarılabilir depoya alınamadı: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _marker_path():
+    """İş klasöründeki (TMPDIR) koruma işaretinin yolu.
+
+    Parent worker iş klasörünü ``TMPDIR`` ile verir; işaret tam olarak o klasöre
+    yazılmalıdır (aksi hâlde parent temizliği onu göremez).
+    """
+    kok = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    return Path(kok) / PRESERVE_MARKER_NAME
+
+
+def _write_final_artifact_marker(final_path, manifest, log):
+    """Final videonun koruma durumunu iş klasörüne yazar (P1-4).
+
+    ``state``:
+      * ``preserved``   — dosya kurtarılabilir depoda DOĞRULANMIŞ olarak duruyor;
+        parent worker klasörü güvenle silebilir (mevcut temizlik korunur).
+      * ``unprotected`` — koruma kurulamadı; parent temizliği dosyayı kurtarmadan
+        SİLMEMELİ. İşaret, watchdog/başlangıç temizliği için de kanıttır.
+
+    İşaret yazılamazsa üretim/teslimat durmaz: parent worker o durumda depoyu ve
+    iş klasörünü kendisi denetler (fail-safe).
+    """
+    durum = "preserved" if manifest else "unprotected"
+    try:
+        kaynak = Path(final_path)
+        sha = str((manifest or {}).get("sha256") or "")
+        boyut = int((manifest or {}).get("size_bytes") or 0)
+        # Ad, kayıttaki dosyayı gösterir: çakışma durumunda korunan dosya (A)
+        # yeni aday (B) değil; işaret ad↔hash tutarlı kalır (P2-1).
+        kaynak_adi = str((manifest or {}).get("source_name") or "") or kaynak.name
+        if not sha:
+            from telegram.final_artifact import sha256_of
+            sha = sha256_of(kaynak)
+            boyut = kaynak.stat().st_size
+        from telegram.delivery_ledger import _atomic_json
+        _atomic_json(_marker_path(), {
+            "schema_version": MARKER_SCHEMA_VERSION,
+            "state": durum,
+            "task_id": str(os.environ.get("DELIVERY_TASK_ID", "")).strip(),
+            "source_name": kaynak_adi,
+            "sha256": sha,
+            "size_bytes": boyut,
+            "created_at": time.time(),
+        })
+        if durum == "unprotected":
+            log("⚠️ Final video kurtarılabilir depoya alınamadı; iş klasörü "
+                "parent worker tarafından korunacak (dosya silinmeyecek).")
+    except Exception as exc:
+        log(f"⚠️ Final video koruma işareti yazılamadı: {type(exc).__name__}: {exc}")
+
+
+def _finalize_final_video_artifact(manifest, delivery_status, log):
+    """Teslimat sonucuna göre korunan kopyayı bırakır ya da KORUR (P1-4).
+
+    * Video teslim edildi  → korunan kopya silinir (mevcut güvenli temizlik).
+    * Kesin ret / belirsiz → kopya KORUNUR; belirsiz sonuçta otomatik tekrar
+      gönderim yapılmaz (çift gönderim riski).
+    """
+    if not manifest:
+        return
+    store = _final_artifact_store()
+    if store is None:
+        return
+    task_id = str(manifest.get("task_id") or "")
+    if not task_id:
+        return
+    video_status = str((delivery_status or {}).get("video") or "pending")
+    try:
+        from telegram.final_artifact import artifact_ledger_record
+        if video_status == "delivered":
+            guncel = store.mark_delivery(task_id, "delivered")
+            store.release(task_id, reason="delivered")
+            kayit = artifact_ledger_record(guncel, "released")
+        else:
+            durum = "failed_definitive" if video_status in {"failed"} else "ambiguous"
+            if video_status not in {"failed", "ambiguous"}:
+                durum = "pending"
+            guncel = store.mark_delivery(task_id, durum)
+            kayit = artifact_ledger_record(guncel, "preserved")
+            retention_days = max(0.0, (float(guncel.get("retention_until") or 0.0) - time.time()) / 86400)
+            log(
+                f"🗄️ Final video teslim edilemedi ({video_status}); kurtarılabilir kopya "
+                f"korundu (görev={task_id}, ~{retention_days:.0f} gün). Otomatik tekrar "
+                "gönderim yapılmadı."
+            )
+        context = _delivery_context()
+        if context:
+            context[0].record_recoverable_artifact(kayit, kayit["status"])
+    except Exception as exc:
+        log(f"⚠️ Kurtarılabilir artefakt kapanışı yazılamadı: {type(exc).__name__}: {exc}")
 
 
 def _delivery_context():
@@ -1976,6 +2158,13 @@ def process(path):
         result["sync_note"] = str(result["sync_note"])
     else:
         result["sync_note"] = _senkron_varsayilani(result)
+    # P1-4: final video, Telegram'a gönderim DENENMEDEN önce kurtarılabilir
+    # depoya alınır. Böylece teslimat sırasında bir hata/çökme olursa dosya
+    # parent worker'ın geçici klasör temizliğinden etkilenmez.
+    final_artifact = _preserve_final_video(final, log)
+    # P1-4: parent worker'ın finally temizliği bu işareti okur. Koruma
+    # kurulamadıysa klasör SİLİNMEZ; video görev kimliğiyle kurtarılır.
+    _write_final_artifact_marker(final, final_artifact, log)
     caption, hashtags, threads = _ensure_social_outputs(result, warnings)
     caption_mesaji = _caption_mesaji(caption, hashtags)
     delivery_status = {"video": "pending", "caption": "pending", "threads": "pending", "final_report": "pending"}
@@ -2029,6 +2218,9 @@ def process(path):
     else:
         delivery_status["threads"] = "quarantined" if _social_quarantined(result, "threads") else "not_available"
     _worker_stage(log, "delivery", "warning" if delivery_errors else "done", "Varlık bazlı sonuçlar aşağıda")
+    # Teslimat sonucu kesinleşti: başarılıysa korunan kopya bırakılır, aksi
+    # hâlde kurtarılabilir final video saklanır (otomatik tekrar yok).
+    _finalize_final_video_artifact(final_artifact, delivery_status, log)
     result["stage_results"] = _worker_detail_snapshot(log)
     result["telegram_delivery_status"] = dict(delivery_status)
     _sync_pipeline_step_status(step_status, result["stage_results"], text_mode=False, qa_pass=result.get("qa_pass"))
