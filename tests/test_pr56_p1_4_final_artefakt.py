@@ -321,3 +321,349 @@ def test_manuel_akis_kurtarma_deposuna_dokunmaz(sahne, monkeypatch):
     monkeypatch.setattr(worker, "_FINAL_ARTIFACT_STORE", None)
     assert worker._preserve_final_video(sahne.final_video, lambda *_a, **_k: None) is None
     assert not sahne.artefakt.exists()
+
+
+# ==========================================================================
+# REVİZYON (denetim bulgusu): koruma kurulamadığında parent temizliği
+# ==========================================================================
+# Kök neden: ``_preserve_final_video()`` başarısız olduğunda ``process()``
+# teslimata devam ediyordu; teslimat başarısız olursa parent worker'ın
+# ``finally`` bloğundaki ``shutil.rmtree(is_klasoru)`` final videoyu yine
+# siliyordu. Yani kurtarma deposu çalışmadığında kayıp senaryosu açıktı.
+#
+# Çözüm: alt worker iş klasörüne koruma işareti yazar (``preserved`` /
+# ``unprotected``). Parent temizliği artık videoyu KORUNDUĞU KANITLANMADAN
+# silmez: depoya almayı yeniden dener, olmazsa DATA_DIR altına görev kimliğiyle
+# kopyalar, o da olmazsa klasörü bırakır (başlangıç temizliği de saklama süresi
+# dolmadan dokunmaz). MANUEL akışı bu yolu kullanmaz.
+# ==========================================================================
+import inspect  # noqa: E402
+
+
+class _AUTOIs:
+    """Parent worker temizlik sahnesi: iş klasörü + kurtarma deposu + defter."""
+
+    def __init__(self, tmp_path, monkeypatch, *, task_id=TASK_ID, video_durumu=None):
+        self.task_id = task_id
+        self.veri = tmp_path / "data"
+        self.veri.mkdir()
+        self.is_klasoru = tmp_path / f"rlstg_is_{os.getpid()}_500_abcd"
+        self.is_klasoru.mkdir()
+        self.final = self.is_klasoru / "output_deadbeef.mp4"
+        self.final.write_bytes(os.urandom(48 * 1024))
+        self.final_sha = sha256_of(self.final)
+        # Geçici klasörde başka video dosyaları da olur: işaret/seçim önemli.
+        (self.is_klasoru / "analiz_ara.mp4").write_bytes(os.urandom(2 * 1024))
+        self.kuyruk = tmp_path / "queue"
+        monkeypatch.setattr(vds_bot, "DATA_DIR", self.veri, raising=False)
+        monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", self.kuyruk, raising=False)
+        monkeypatch.setattr(vds_bot, "FINAL_ARTIFACT_ROOT", tmp_path / "final_artifacts", raising=False)
+        monkeypatch.setattr(vds_bot, "_FINAL_ARTEFAKT_DEPOSU", None, raising=False)
+        self.ledger = DeliveryLedger(self.kuyruk, task_id)
+        self.ledger.initialize_assets({"video": "pending"})
+        if video_durumu == "delivered":
+            self.ledger.begin("video", 0, 1, lease_valid=lambda: True)
+            self.ledger.finish("video", 0, "delivered", message_id=9001)
+        if video_durumu == "failed_definitive":
+            self.ledger.begin("video", 0, 1, lease_valid=lambda: True)
+            self.ledger.finish("video", 0, "failed_definitive")
+        elif video_durumu == "ambiguous":
+            self.ledger.begin("video", 0, 1, lease_valid=lambda: True)
+            self.ledger.finish("video", 0, "ambiguous")
+        self.gonderim = []
+
+    @property
+    def depo(self):
+        return FinalArtifactStore(vds_bot.FINAL_ARTIFACT_ROOT)
+
+    def isaret_yaz(self, state, *, sha=None, ad=None):
+        return vds_bot._final_artefakt_isareti_yaz(self.is_klasoru, {
+            "schema_version": 1,
+            "state": state,
+            "task_id": self.task_id,
+            "source_name": ad or self.final.name,
+            "sha256": sha if sha is not None else sha256_of(self.final),
+            "size_bytes": self.final.stat().st_size,
+            "created_at": time.time(),
+        })
+
+    def temizle(self):
+        return vds_bot._guvenli_is_klasoru_temizle(
+            self.is_klasoru, {"chat_id": CHAT_ID}, {"task_id": self.task_id},
+        )
+
+    def karantina_dosyalari(self):
+        return sorted(self.veri.glob(f"{vds_bot.KURTARILAN_FINAL_ONEKI}*"))
+
+    def yaslandir(self, yas=30 * 24 * 60 * 60):
+        """Klasördeki TÜM girdileri eskitir (temizlik yaşı dosyalara bakar)."""
+        eski = time.time() - yas
+        for yol in sorted(self.is_klasoru.rglob("*")) + [self.is_klasoru]:
+            os.utime(yol, (eski, eski))
+
+
+def test_parent_temizligi_korunan_videoyu_silmez(tmp_path, monkeypatch):
+    sahne = _AUTOIs(tmp_path, monkeypatch)
+    manifest = sahne.depo.preserve(sahne.final, sahne.task_id, chat_id=CHAT_ID)
+    assert sahne.isaret_yaz("preserved", sha=manifest["sha256"])
+
+    assert sahne.temizle() is True
+
+    assert not sahne.is_klasoru.exists(), "korunan video varken klasör silinmeli"
+    assert sahne.depo.verify(sahne.task_id)
+    assert sahne.karantina_dosyalari() == []
+
+
+def test_parent_temizligi_koruma_yoksa_videoyu_kurtarir(tmp_path, monkeypatch):
+    """İşaret yok (koruma başarısız): parent videoyu görev kimliğiyle kurtarır."""
+    sahne = _AUTOIs(tmp_path, monkeypatch)
+
+    assert sahne.temizle() is True
+
+    assert not sahne.is_klasoru.exists()
+    assert sahne.depo.verify(sahne.task_id), "final video depoda doğrulanamadı"
+    manifest = sahne.depo.read(sahne.task_id)
+    assert manifest["sha256"] == sahne.final_sha
+    assert manifest["task_id"] == sahne.task_id
+    assert manifest["delivery_status"] == "ambiguous"  # teslimat sonucu belirsiz
+    kayit = DeliveryLedger(sahne.kuyruk, sahne.task_id).summary()["recoverable_artifacts"][ARTIFACT_KEY]
+    assert kayit["status"] == "preserved" and kayit["task_id"] == sahne.task_id
+    assert sahne.gonderim == []  # otomatik tekrar gönderim YOK
+
+
+def test_kesin_ret_durumunda_kurtarilan_kayit_isaretlenir(tmp_path, monkeypatch):
+    sahne = _AUTOIs(tmp_path, monkeypatch, video_durumu="failed_definitive")
+    assert sahne.temizle() is True
+    assert sahne.depo.read(sahne.task_id)["delivery_status"] == "failed_definitive"
+    assert sahne.depo.verify(sahne.task_id)
+
+
+def test_hardlink_ve_kopya_basarisizsa_son_care_kopya_korunur(tmp_path, monkeypatch):
+    """Depo yazamıyorsa video DATA_DIR altında görev kimliğiyle saklanır."""
+    sahne = _AUTOIs(tmp_path, monkeypatch)
+    depo = vds_bot._final_artefakt_deposu()
+
+    def patlat(*_a, **_k):
+        raise FinalArtifactError("disk dolu / kopyalama hatası")
+
+    monkeypatch.setattr(depo, "preserve", patlat)
+
+    assert sahne.temizle() is True
+    assert not sahne.is_klasoru.exists()
+
+    dosyalar = [y for y in sahne.karantina_dosyalari() if y.suffix == ".mp4"]
+    assert len(dosyalar) == 1
+    kopya = dosyalar[0]
+    assert kopya.name.startswith(f"{vds_bot.KURTARILAN_FINAL_ONEKI}{sahne.task_id}_")
+    assert sha256_of(kopya) == sahne.final_sha
+    yan_kayit = kopya.with_suffix(kopya.suffix + ".json")
+    assert yan_kayit.exists()
+    kayit = __import__("json").loads(yan_kayit.read_text(encoding="utf-8"))
+    assert kayit["task_id"] == sahne.task_id and kayit["sha256"] == sahne.final_sha
+    assert kayit["delivery_status"] == "ambiguous"
+    assert kayit["retention_until"] > time.time()
+    # Defterde de görevle eşleşiyor.
+    defter = DeliveryLedger(sahne.kuyruk, sahne.task_id).summary()["recoverable_artifacts"]
+    assert defter[ARTIFACT_KEY]["status"] == "preserved"
+    assert defter[ARTIFACT_KEY]["sha256"] == sahne.final_sha
+
+
+def test_manifest_yazimi_basarisizsa_video_kaybolmaz(tmp_path, monkeypatch):
+    """Manifest yazılamazsa depo kaydı kurulamaz: video yine kurtarılır."""
+    from telegram import final_artifact as artefakt_modulu
+
+    sahne = _AUTOIs(tmp_path, monkeypatch)
+
+    def patlat(*_a, **_k):
+        raise OSError("manifest yazılamadı")
+
+    monkeypatch.setattr(artefakt_modulu, "_atomic_json", patlat)
+
+    assert sahne.temizle() is True
+    dosyalar = [y for y in sahne.karantina_dosyalari() if y.suffix == ".mp4"]
+    assert len(dosyalar) == 1 and sha256_of(dosyalar[0]) == sahne.final_sha
+    assert not sahne.is_klasoru.exists()
+
+
+def test_disk_yazma_hatasinda_sessiz_kayip_olmaz(tmp_path, monkeypatch):
+    """Depo + son çare kopya da başarısızsa klasör SİLİNMEZ."""
+    sahne = _AUTOIs(tmp_path, monkeypatch)
+    depo = vds_bot._final_artefakt_deposu()
+
+    def patlat(*_a, **_k):
+        raise FinalArtifactError("depo yazılamıyor")
+
+    def karantina_patlat(*_a, **_k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(depo, "preserve", patlat)
+    monkeypatch.setattr(vds_bot, "_final_videoyu_karantinaya_al", karantina_patlat)
+
+    assert sahne.temizle() is False
+    assert sahne.is_klasoru.exists(), "kurtarılamayan video sessizce silindi"
+    assert sahne.final.exists()
+    isaret = vds_bot._final_artefakt_isareti_oku(sahne.is_klasoru)
+    assert isaret["state"] == "unprotected"
+    assert isaret["task_id"] == sahne.task_id
+    # Başlangıç temizliği bu klasörü saklama süresi dolmadan silmez.
+    assert vds_bot._kurtarilan_is_klasoru_korunuyor(sahne.is_klasoru) is True
+
+
+def test_baslangic_temizligi_korunan_klasoru_silmez(tmp_path, monkeypatch):
+    sahne = _AUTOIs(tmp_path, monkeypatch)
+    sahne.isaret_yaz("unprotected")
+    sahne.yaslandir()
+    monkeypatch.setattr(vds_bot.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    silinen = vds_bot._eski_is_klasorlerini_temizle()
+
+    assert silinen == []
+    assert sahne.is_klasoru.exists() and sahne.final.exists()
+
+    # Koruma işareti tazeyse/saklama süresi dolduysa temizlenebilir.
+    assert vds_bot._kurtarilan_is_klasoru_korunuyor(
+        sahne.is_klasoru, simdi=time.time() + 30 * 24 * 60 * 60,
+    ) is False
+
+
+def test_baslangic_temizligi_iskaretsiz_eski_klasoru_siler(tmp_path, monkeypatch):
+    """Koruma işareti olmayan eski klasör davranışı değişmedi."""
+    sahne = _AUTOIs(tmp_path, monkeypatch)
+    sahne.yaslandir()
+    monkeypatch.setattr(vds_bot.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    silinen = vds_bot._eski_is_klasorlerini_temizle()
+
+    assert silinen == [sahne.is_klasoru.name]
+    assert not sahne.is_klasoru.exists()
+
+
+def test_karantina_kopyasi_saklama_suresi_dolmadan_silinmez(tmp_path, monkeypatch):
+    sahne = _AUTOIs(tmp_path, monkeypatch)
+    depo = vds_bot._final_artefakt_deposu()
+    monkeypatch.setattr(depo, "preserve", lambda *_a, **_k: (_ for _ in ()).throw(FinalArtifactError("yok")))
+    assert sahne.temizle() is True
+    kopya = [y for y in sahne.karantina_dosyalari() if y.suffix == ".mp4"]
+    assert kopya
+
+    assert vds_bot._eski_kurtarilan_finalleri_temizle() == []
+    assert kopya[0].exists()
+
+    eski_zaman = time.time() - 30 * 24 * 60 * 60
+    os.utime(kopya[0], (eski_zaman, eski_zaman))
+    silinen = vds_bot._eski_kurtarilan_finalleri_temizle()
+    assert silinen == [kopya[0].name]
+    assert not kopya[0].exists()
+
+
+def test_restart_sonrasi_kurtarilan_video_gorevle_eslesir(tmp_path, monkeypatch):
+    """Deployment yeniden başlasa da dosya↔görev ilişkisi kalıcıdır."""
+    sahne = _AUTOIs(tmp_path, monkeypatch)
+    depo = vds_bot._final_artefakt_deposu()
+    monkeypatch.setattr(depo, "preserve", lambda *_a, **_k: (_ for _ in ()).throw(FinalArtifactError("yok")))
+    assert sahne.temizle() is True
+
+    # "Yeniden başlatma": yalnız diskteki kayıtlar okunur.
+    monkeypatch.setattr(vds_bot, "_FINAL_ARTEFAKT_DEPOSU", None, raising=False)
+    defter = DeliveryLedger(sahne.kuyruk, sahne.task_id).summary()["recoverable_artifacts"]
+    kayit = defter[ARTIFACT_KEY]
+    assert kayit["task_id"] == sahne.task_id
+    dosya = sahne.veri / kayit["relative_path"]
+    assert dosya.exists()
+    assert sha256_of(dosya) == kayit["sha256"]
+
+
+def test_marker_yazilamasa_da_parent_depoyu_denetler(tmp_path, monkeypatch):
+    """İşaret yazılamamış ama depo kaydı varsa: klasör güvenle silinir."""
+    sahne = _AUTOIs(tmp_path, monkeypatch)
+    manifest = sahne.depo.preserve(sahne.final, sahne.task_id, chat_id=CHAT_ID)
+    assert not (sahne.is_klasoru / vds_bot.FINAL_ARTEFAKT_ISARET_ADI).exists()
+
+    assert sahne.temizle() is True
+
+    assert not sahne.is_klasoru.exists()
+    assert sahne.depo.read(sahne.task_id)["sha256"] == manifest["sha256"]
+    assert sahne.karantina_dosyalari() == []  # gereksiz ikinci kopya yok
+    assert len(list(vds_bot.FINAL_ARTIFACT_ROOT.iterdir())) == 1
+
+
+def test_isaret_korundu_diyor_ama_depo_bossa_video_yeniden_korunur(tmp_path, monkeypatch):
+    sahne = _AUTOIs(tmp_path, monkeypatch)
+    manifest = sahne.depo.preserve(sahne.final, sahne.task_id, chat_id=CHAT_ID)
+    sahne.isaret_yaz("preserved", sha=manifest["sha256"])
+    depo = vds_bot._final_artefakt_deposu()
+    depo.release(sahne.task_id)  # depodaki kopya kayboldu (tek kopya tehlikesi)
+
+    assert sahne.temizle() is True
+
+    assert not sahne.is_klasoru.exists()
+    assert sahne.depo.verify(sahne.task_id), "işaret 'korundu' dese de dosya kaybolmamalı"
+
+
+# --- Alt worker işareti ---------------------------------------------------
+def test_worker_koruma_isareti_preserved_yazar(tmp_path, monkeypatch):
+    import json as _json
+
+    is_klasoru = tmp_path / "is"
+    is_klasoru.mkdir()
+    final = is_klasoru / "output_abc.mp4"
+    final.write_bytes(os.urandom(8 * 1024))
+    monkeypatch.setattr(worker, "_marker_path", lambda: is_klasoru / worker.PRESERVE_MARKER_NAME)
+
+    manifest = {"task_id": TASK_ID, "sha256": sha256_of(final), "size_bytes": final.stat().st_size}
+    worker._write_final_artifact_marker(final, manifest, lambda *_a, **_k: None)
+
+    kayit = _json.loads((is_klasoru / worker.PRESERVE_MARKER_NAME).read_text(encoding="utf-8"))
+    assert kayit["state"] == "preserved"
+    assert kayit["sha256"] == manifest["sha256"]
+    assert kayit["source_name"] == final.name
+    assert kayit["schema_version"] == worker.MARKER_SCHEMA_VERSION
+
+
+def test_worker_koruma_isareti_unprotected_yazar(tmp_path, monkeypatch):
+    import json as _json
+
+    is_klasoru = tmp_path / "is"
+    is_klasoru.mkdir()
+    final = is_klasoru / "output_abc.mp4"
+    final.write_bytes(os.urandom(8 * 1024))
+    monkeypatch.setattr(worker, "_marker_path", lambda: is_klasoru / worker.PRESERVE_MARKER_NAME)
+    uyarilar = []
+
+    worker._write_final_artifact_marker(final, None, lambda metin, *_a, **_k: uyarilar.append(metin))
+
+    kayit = _json.loads((is_klasoru / worker.PRESERVE_MARKER_NAME).read_text(encoding="utf-8"))
+    assert kayit["state"] == "unprotected"
+    assert kayit["sha256"] == sha256_of(final)
+    assert uyarilar and "korunacak" in uyarilar[0]
+
+
+def test_worker_isareti_yazilamazsa_uretim_durmaz(tmp_path, monkeypatch):
+    final = tmp_path / "output.mp4"
+    final.write_bytes(b"x")
+
+    def patlat():
+        raise OSError("disk dolu")
+
+    monkeypatch.setattr(worker, "_marker_path", patlat)
+    # İstisna yükselmez: teslimat akışı durmaz.
+    worker._write_final_artifact_marker(final, None, lambda *_a, **_k: None)
+
+
+# --- MANUEL akışı değişmedi ----------------------------------------------
+def test_manuel_temizligi_bu_koruma_yolunu_kullanmaz():
+    kaynak = inspect.getsource(vds_bot._manual_job_calistir)
+    assert "_guvenli_is_klasoru_temizle" not in kaynak
+    assert "shutil.rmtree(work_dir, ignore_errors=True)" in kaynak
+    assert vds_bot.FINAL_ARTEFAKT_ISARET_ADI == ".rlstg_final_artifact.json"
+
+
+def test_teslim_edilen_video_icin_gereksiz_kopya_birakilmaz(tmp_path, monkeypatch):
+    """Teslimat başarılıysa (koruma kurulamamış olsa da) kopya birikmez."""
+    sahne = _AUTOIs(tmp_path, monkeypatch, video_durumu="delivered")
+
+    assert sahne.temizle() is True
+
+    assert not sahne.is_klasoru.exists()
+    assert sahne.karantina_dosyalari() == []
+    assert not (vds_bot.FINAL_ARTIFACT_ROOT / sahne.task_id).exists()

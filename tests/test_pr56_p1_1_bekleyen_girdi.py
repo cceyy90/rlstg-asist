@@ -273,17 +273,53 @@ def test_kalicı_payload_kurtarma_akisi_bozulmadi(ortam):
     assert gorevler[0]["mode"] == "AUTO"
 
 
-def test_kalicı_girdi_deposu_kurulamazsa_giris_akisi_durmaz(tmp_path, monkeypatch):
-    """Depo açılamazsa bile mesaj kabul edilir (bellek yolu korunur)."""
-    ortam_scheduler = ProductionScheduler(tmp_path / "q", max_concurrent=2, auto_reserved_slots=1)
+# --------------------------------------------------------------------------
+# Kalıcı yazma BAŞARISIZ: buton gösterilmez, kullanıcı tekrar göndermeye çağrılır
+# --------------------------------------------------------------------------
+class _BozukDepo:
+    """Gerçek depo yerine geçen, yazma sırasında disk hatası veren depo."""
+
+    def __init__(self, hata=None):
+        self.hata = hata or OSError("disk yazma hatası")
+        self.yazilan = {}
+        self.put_cagrisi = 0
+
+    def put(self, kayit, **_kwargs):
+        self.put_cagrisi += 1
+        raise self.hata
+
+    def get(self, uid):
+        raise FileNotFoundError(uid)
+
+    def list(self):
+        return []
+
+    def delete(self, uid):
+        return False
+
+    def prune(self, *_a, **_k):
+        return []
+
+
+def _hata_ortami(tmp_path, monkeypatch):
+    """Kalıcı depo kurulamıyor / yazamıyor; Telegram yüzeyi taklit edilir."""
+    scheduler = ProductionScheduler(tmp_path / "q", max_concurrent=2, auto_reserved_slots=1)
     payloads = TaskPayloadStore(tmp_path / "q")
     pending = {}
     sent = []
     monkeypatch.setattr(vds_bot, "_scheduler_components",
-                        lambda: (ortam_scheduler, payloads, "worker-1"))
+                        lambda: (scheduler, payloads, "worker-1"))
     monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
     monkeypatch.setattr(vds_bot, "PENDING", pending)
-    monkeypatch.setattr(vds_bot, "send", lambda chat, text, **extra: sent.append(text) or {"message_id": 1})
+    monkeypatch.setattr(vds_bot, "send",
+                        lambda chat, text, **extra: sent.append({"text": str(text), "extra": extra}) or {"message_id": 1})
+    monkeypatch.setattr(vds_bot, "api", lambda method, params=None, timeout=60: {"message_id": 1})
+    return scheduler, payloads, pending, sent
+
+
+def test_kalici_girdi_deposu_kurulamazsa_secim_butonu_gosterilmez(tmp_path, monkeypatch):
+    """Depo açılamıyorsa kalıcılık garantisi yoktur: buton GÖSTERİLMEZ."""
+    _scheduler, _payloads, pending, sent = _hata_ortami(tmp_path, monkeypatch)
 
     def patlat(*_a, **_k):
         raise OSError("depo açılamadı")
@@ -295,5 +331,59 @@ def test_kalicı_girdi_deposu_kurulamazsa_giris_akisi_durmaz(tmp_path, monkeypat
         "chat": {"id": CHAT_ID}, "text": "depo yokken metin",
     }})
 
-    assert "113" in pending
-    assert any("İçerik türünü seç" in text for text in sent)
+    # Ne buton ne de bellekte yarım kayıt kalır.
+    assert pending == {}
+    assert sent, "kullanıcı bilgilendirilmedi"
+    assert all("İçerik türünü seç" not in kayit["text"] for kayit in sent)
+    assert all("reply_markup" not in kayit["extra"] for kayit in sent)
+    assert "saklanamadı" in sent[-1]["text"]
+    assert "tekrar gönder" in sent[-1]["text"]
+
+
+def test_kalici_kayit_disk_hatasi_verirse_buton_gosterilmez_ve_bellek_temizlenir(
+    tmp_path, monkeypatch,
+):
+    """``put()`` disk hatası verirse buton gösterilmez, bellek kaydı silinir."""
+    _scheduler, _payloads, pending, sent = _hata_ortami(tmp_path, monkeypatch)
+    depo = _BozukDepo(OSError("disk dolu"))
+    monkeypatch.setattr(vds_bot, "_PENDING_STORE", depo, raising=False)
+
+    vds_bot.mesaj_isle({"update_id": 114, "message": {
+        "chat": {"id": CHAT_ID},
+        "video": {"file_id": "FILE-114", "file_size": 1000},
+        "caption": "disk dolu senaryosu",
+    }})
+
+    assert depo.put_cagrisi == 1
+    assert pending == {}  # geçici bellek kaydı kontrollü biçimde temizlendi
+    assert all("İçerik türünü seç" not in kayit["text"] for kayit in sent)
+    assert "saklanamadı" in sent[-1]["text"]
+
+
+def test_put_hatasindan_sonra_kuyrukta_hicbir_gorev_olusmaz(tmp_path, monkeypatch):
+    """Kalıcılık hatası çift/yetim görev üretmez; sonraki girdi normal çalışır."""
+    scheduler, _payloads, pending, sent = _hata_ortami(tmp_path, monkeypatch)
+    depo = _BozukDepo()
+    monkeypatch.setattr(vds_bot, "_PENDING_STORE", depo, raising=False)
+
+    vds_bot.mesaj_isle({"update_id": 115, "message": {
+        "chat": {"id": CHAT_ID}, "text": "kaydedilemeyen girdi",
+    }})
+    assert scheduler.tasks_with_state("queued") == []
+    assert pending == {}
+
+    # Depo düzeldiğinde akış eskisi gibi devam eder: buton gelir, seçim tek
+    # görev üretir.
+    monkeypatch.setattr(vds_bot, "_PENDING_STORE", None, raising=False)
+    vds_bot.mesaj_isle({"update_id": 116, "message": {
+        "chat": {"id": CHAT_ID}, "text": "kaydedilen girdi",
+    }})
+    assert "İçerik türünü seç" in sent[-1]["text"]
+    assert _depo().get("116")["text"] == "kaydedilen girdi"
+
+    vds_bot.buton_isle({
+        "id": "cb-116", "data": "mode:dengeli:116",
+        "message": {"message_id": 700, "chat": {"id": CHAT_ID}},
+    })
+    gorevler = scheduler.tasks_with_state("queued") + scheduler.tasks_with_state("running")
+    assert [g["task_id"] for g in gorevler] == [f"tg_auto_{CHAT_ID}_116"]

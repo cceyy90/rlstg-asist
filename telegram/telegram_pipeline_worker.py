@@ -30,6 +30,11 @@ _DELIVERY_CONTEXT = None
 # videoyu silemez. Testler bu değeri izole bir dizine yönlendirir.
 FINAL_ARTIFACT_ROOT = Path(__file__).resolve().parent.parent / "data" / "final_artifacts"
 _FINAL_ARTIFACT_STORE = None
+# P1-4: parent worker'ın geçici klasörü silmeden ÖNCE okuyacağı işaret dosyası.
+# İş klasörünün (TMPDIR) içine yazılır; parent temizliği final videoyu yalnız
+# "preserved" durumunda silebilir.
+PRESERVE_MARKER_NAME = ".rlstg_final_artifact.json"
+MARKER_SCHEMA_VERSION = 1
 
 
 def _final_artifact_store():
@@ -95,6 +100,54 @@ def _preserve_final_video(final_path, log):
         # Kurtarma kaydı kurulamazsa üretim/teslimat yine de devam eder.
         log(f"⚠️ Final video kurtarılabilir depoya alınamadı: {type(exc).__name__}: {exc}")
         return None
+
+
+def _marker_path():
+    """İş klasöründeki (TMPDIR) koruma işaretinin yolu.
+
+    Parent worker iş klasörünü ``TMPDIR`` ile verir; işaret tam olarak o klasöre
+    yazılmalıdır (aksi hâlde parent temizliği onu göremez).
+    """
+    kok = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    return Path(kok) / PRESERVE_MARKER_NAME
+
+
+def _write_final_artifact_marker(final_path, manifest, log):
+    """Final videonun koruma durumunu iş klasörüne yazar (P1-4).
+
+    ``state``:
+      * ``preserved``   — dosya kurtarılabilir depoda DOĞRULANMIŞ olarak duruyor;
+        parent worker klasörü güvenle silebilir (mevcut temizlik korunur).
+      * ``unprotected`` — koruma kurulamadı; parent temizliği dosyayı kurtarmadan
+        SİLMEMELİ. İşaret, watchdog/başlangıç temizliği için de kanıttır.
+
+    İşaret yazılamazsa üretim/teslimat durmaz: parent worker o durumda depoyu ve
+    iş klasörünü kendisi denetler (fail-safe).
+    """
+    durum = "preserved" if manifest else "unprotected"
+    try:
+        kaynak = Path(final_path)
+        sha = str((manifest or {}).get("sha256") or "")
+        boyut = int((manifest or {}).get("size_bytes") or 0)
+        if not sha:
+            from telegram.final_artifact import sha256_of
+            sha = sha256_of(kaynak)
+            boyut = kaynak.stat().st_size
+        from telegram.delivery_ledger import _atomic_json
+        _atomic_json(_marker_path(), {
+            "schema_version": MARKER_SCHEMA_VERSION,
+            "state": durum,
+            "task_id": str(os.environ.get("DELIVERY_TASK_ID", "")).strip(),
+            "source_name": kaynak.name,
+            "sha256": sha,
+            "size_bytes": boyut,
+            "created_at": time.time(),
+        })
+        if durum == "unprotected":
+            log("⚠️ Final video kurtarılabilir depoya alınamadı; iş klasörü "
+                "parent worker tarafından korunacak (dosya silinmeyecek).")
+    except Exception as exc:
+        log(f"⚠️ Final video koruma işareti yazılamadı: {type(exc).__name__}: {exc}")
 
 
 def _finalize_final_video_artifact(manifest, delivery_status, log):
@@ -2092,6 +2145,9 @@ def process(path):
     # depoya alınır. Böylece teslimat sırasında bir hata/çökme olursa dosya
     # parent worker'ın geçici klasör temizliğinden etkilenmez.
     final_artifact = _preserve_final_video(final, log)
+    # P1-4: parent worker'ın finally temizliği bu işareti okur. Koruma
+    # kurulamadıysa klasör SİLİNMEZ; video görev kimliğiyle kurtarılır.
+    _write_final_artifact_marker(final, final_artifact, log)
     caption, hashtags, threads = _ensure_social_outputs(result, warnings)
     caption_mesaji = _caption_mesaji(caption, hashtags)
     delivery_status = {"video": "pending", "caption": "pending", "threads": "pending", "final_report": "pending"}

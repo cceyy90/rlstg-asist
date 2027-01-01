@@ -517,3 +517,352 @@ def test_kuyruk_talep_maliyeti_olculur(tmp_path):
     gecen = time.monotonic() - basladi
     print(f"100 claim+enqueue+complete: {gecen * 1000:.0f} ms")
     assert gecen < 30.0
+
+
+# ==========================================================================
+# REVİZYON (denetim bulgusu): tarama ile görev sahiplenme arasındaki yarış
+# ==========================================================================
+# Kök neden: ``_sirada_agir_manuel_var()`` kuyruğu tarıyor, SONRA ``claim_next``
+# çağrılıyordu. Araya giren bir Stage E işi kilitsiz çalışabiliyor, AUTO da
+# kendi kilidini alıp render'a girebiliyordu (iki ağır render aynı anda).
+# Ayrıca kilit yalnız ``threading.Lock`` idi: ikinci bir bot süreci korumasızdı.
+#
+# Çözüm: Stage E kuyruğa alınırken ve slot "sıradaki iş ağır mı" kararını
+# verirken AYNI koordinasyon kilidi tutulur; kilit süreç içi (threading) ve
+# süreçler arası (fcntl.flock) koruma sağlar; talep sonrası emniyet ağı kilidi
+# kesinleştirir ya da görevi kayıpsız biçimde kuyruğa geri bırakır.
+# ==========================================================================
+
+
+class _KontrolluKilit:
+    """Deterministik test kilidi: ``dolu=N`` iken N deneme "dolu" der, sonra açılır.
+
+    ``dolu=None`` ise kilit HİÇ açılmaz (sürekli ağır render sürüyor senaryosu).
+    """
+
+    def __init__(self, dolu=1):
+        self.kalan_dolu = dolu
+        self.alim_denemesi = 0
+        self.birakma = 0
+        self._ic = threading.Lock()
+
+    def acquire(self, blocking=True, timeout=None):
+        self.alim_denemesi += 1
+        if self.kalan_dolu is None:
+            return False
+        if self.kalan_dolu > 0:
+            self.kalan_dolu -= 1
+            return False
+        return self._ic.acquire(False)
+
+    def release(self):
+        self.birakma += 1
+        try:
+            self._ic.release()
+        except RuntimeError:
+            pass
+
+    def locked(self):
+        return self._ic.locked()
+
+
+class _AnindaEvent(threading.Event):
+    """``wait()`` anında dönen sahte event: bekleme testi zamana bağlı olmaz."""
+
+    def wait(self, timeout=None):
+        return self.is_set()
+
+
+class _ArayaGirenScheduler:
+    """Kuyruk taraması ile talep arasına Stage E işi sokan yarış sahnesi.
+
+    ``tasks_with_state`` (tarama) Stage E'yi HENÜZ görmüyor; ``claim_next`` ise
+    işi kuyruğa ekleyip hemen sahipleniyor. Denetimde tarif edilen yarışın
+    deterministik hâli budur.
+    """
+
+    def __init__(self, gercek, task_id="manE-gec", stage="E"):
+        self._gercek = gercek
+        self.task_id = task_id
+        self.stage = stage
+        self.eklendi = False
+
+    def tasks_with_state(self, state):
+        return []
+
+    def claim_next(self, worker_id, require_mode=None, lease_seconds=None):
+        if require_mode == "MANUEL" and not self.eklendi:
+            self.eklendi = True
+            self._gercek.enqueue(
+                task_id=self.task_id, session_id="s-gec", chat_id=CHAT_ID,
+                mode="MANUEL", stage=self.stage,
+            )
+        return self._gercek.claim_next(worker_id, require_mode=require_mode)
+
+    def __getattr__(self, ad):
+        return getattr(self._gercek, ad)
+
+
+def _yaris_ortami(tmp_path, monkeypatch, *, kilit, gecikme=5.0):
+    scheduler = _scheduler(tmp_path)
+    payloads = TaskPayloadStore(tmp_path / "queue")
+    yaris = _ArayaGirenScheduler(scheduler)
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (yaris, payloads, "worker-1"))
+    monkeypatch.setattr(vds_bot, "SCHEDULER_WAKE", threading.Event())
+    monkeypatch.setattr(vds_bot, "_notify_exhausted_tasks", lambda: None)
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_KILIDI", kilit)
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_PARALELLIK", False)
+    monkeypatch.setattr(vds_bot, "AGIR_KILIT_BEKLEME_SECONDS", gecikme)
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_BOSALDI", _AnindaEvent())
+    return scheduler, yaris
+
+
+# --- Kilit nesnesinin kendisi --------------------------------------------
+def test_agir_render_kilidi_ayni_surecte_tek_sahip(tmp_path):
+    kilit = vds_bot._AgirRenderKilidi(tmp_path / "agir_render.lock")
+    assert kilit.acquire(blocking=False) is True
+    assert kilit.locked() is True
+    assert kilit.acquire(blocking=False) is False  # ikinci sahip YOK
+    kilit.release()
+    assert kilit.locked() is False
+    assert kilit.acquire(blocking=False) is True
+    kilit.release()
+
+
+def test_agir_render_kilidi_birakilinca_bekleyen_uyanir(tmp_path, monkeypatch):
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_BOSALDI", threading.Event())
+    kilit = vds_bot._AgirRenderKilidi(tmp_path / "agir_render.lock")
+    assert kilit.acquire(blocking=False)
+    assert vds_bot.AGIR_RENDER_BOSALDI.is_set() is False
+    kilit.release()
+    assert vds_bot.AGIR_RENDER_BOSALDI.wait(5) is True
+
+
+def test_agir_render_kilidi_surecler_arasi_koruma(tmp_path, monkeypatch):
+    """İkinci bir SÜREÇ ağır render kilidini alamaz (flock)."""
+    yol = tmp_path / "agir_render.lock"
+    tutan = subprocess.Popen([
+        sys.executable, "-c",
+        "import fcntl,os,sys,time\n"
+        f"fd=os.open({str(yol)!r}, os.O_RDWR|os.O_CREAT, 0o600)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "print('KILIT-ALINDI', flush=True)\n"
+        "time.sleep(60)\n",
+    ], stdout=subprocess.PIPE, text=True)
+    try:
+        assert tutan.stdout.readline().strip() == "KILIT-ALINDI"
+        kilit = vds_bot._AgirRenderKilidi(yol)
+        assert kilit.acquire(blocking=False) is False, (
+            "başka süreçteki ağır render kilidi görülmedi"
+        )
+        assert kilit.locked() is False  # kısmi kilit kalmadı
+    finally:
+        tutan.kill()
+        tutan.wait(timeout=30)
+    # Süreç ölünce çekirdek kilidi bırakır: kilit asılı kalmaz.
+    kilit = vds_bot._AgirRenderKilidi(yol)
+    assert kilit.acquire(blocking=False) is True
+    kilit.release()
+
+
+# --- Koordinasyon: kuyruğa alma ve tarama aynı kilit altında -------------
+def test_stage_e_kuyruga_alma_koordinasyon_kilidi_altinda(tmp_path, monkeypatch):
+    scheduler = _scheduler(tmp_path)
+    payloads = TaskPayloadStore(tmp_path / "queue")
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (scheduler, payloads, "w"))
+    monkeypatch.setattr(vds_bot, "SCHEDULER_WAKE", threading.Event())
+    gozlem = []
+    gercek_enqueue = scheduler.enqueue
+
+    def gozlemli_enqueue(*args, **kwargs):
+        gozlem.append(vds_bot.AGIR_KOORDINASYON_KILIDI.locked())
+        return gercek_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler, "enqueue", gozlemli_enqueue)
+
+    vds_bot._enqueue_manual_task(CHAT_ID, "sess", "E", "run", update_id=1)
+    vds_bot._enqueue_manual_task(CHAT_ID, "sess", "A", "run", update_id=2)
+
+    # Kuyruğa alma, MANUEL slotunun tarama+talep bölgesiyle çakışamaz.
+    assert gozlem == [True, True]
+
+
+def test_manuel_slot_taramasi_koordinasyon_kilidi_altinda(tmp_path, monkeypatch):
+    scheduler = _scheduler(tmp_path)
+    _enqueue(scheduler, "manE", "MANUEL", stage="E")
+    gozlem = []
+    gercek_tara = scheduler.tasks_with_state
+
+    def gozlemli_tara(state):
+        gozlem.append(vds_bot.AGIR_KOORDINASYON_KILIDI.locked())
+        return gercek_tara(state)
+
+    monkeypatch.setattr(scheduler, "tasks_with_state", gozlemli_tara)
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_KILIDI", vds_bot._AgirRenderKilidi(tmp_path / "k"))
+
+    task, kilit, beklemeli = vds_bot._manuel_slotu_gorev_talep_et(scheduler, "manuel-slot")
+    assert gozlem == [True]
+    assert beklemeli is False and kilit is True and task["stage"] == "E"
+    vds_bot._agir_render_kilidini_birak()
+
+
+# --- Yarış: tarama ile talep arasına giren Stage E -----------------------
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_tarama_ile_talep_arasina_giren_stage_e_kilitsiz_calistirilmaz(
+    tmp_path, monkeypatch,
+):
+    """Tarama "hafif" derken sahiplenilen Stage E, kilit yoksa ÇALIŞMAZ."""
+    # Kilit hiç açılmıyor: AUTO ağır render'ı sürüyor varsayımı.
+    kilit = _KontrolluKilit(dolu=None)
+    scheduler, _yaris = _yaris_ortami(tmp_path, monkeypatch, kilit=kilit, gecikme=0.05)
+    calisan = []
+    monkeypatch.setattr(vds_bot, "_scheduled_task_run",
+                        lambda task, *_a, **_k: calisan.append(task["task_id"]))
+    monkeypatch.setattr(vds_bot, "SCHEDULER_WAKE", _StopWake(kalan=1))
+
+    thread = threading.Thread(target=vds_bot.isci, args=("MANUEL",), daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+
+    assert calisan == [], "ağır render kilitsiz başlatıldı"
+    kayit = scheduler.get("manE-gec")
+    assert kayit["state"] == "queued", "görev kayıpsız biçimde kuyruğa dönmeli"
+    assert kayit["attempts"] == 2  # talep + geri bırakma
+    assert kayit["last_error"] == "agir_render_kilidi_bekliyor"
+    assert kilit.locked() is False  # bu slotta kilit kalmadı
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_araya_giren_stage_e_kilit_alindiğinda_calisir(tmp_path, monkeypatch):
+    """Kilit boşalınca sahiplenilen Stage E kilidi ALARAK çalışır."""
+    kilit = _KontrolluKilit(dolu=1)
+    scheduler, _yaris = _yaris_ortami(tmp_path, monkeypatch, kilit=kilit)
+    basladi = threading.Event()
+
+    def sahte_run(task, *_a, **_k):
+        assert kilit.locked() is True, "Stage E kilit ALINMADAN çalıştı"
+        basladi.set()
+        raise SystemExit
+
+    monkeypatch.setattr(vds_bot, "_scheduled_task_run", sahte_run)
+    thread = threading.Thread(target=vds_bot.isci, args=("MANUEL",), daemon=True)
+    thread.start()
+
+    assert basladi.wait(10), "kilit açıldıktan sonra görev başlamadı"
+    thread.join(timeout=30)
+    assert kilit.locked() is False, "kilit hata sonrası bırakılmadı"
+    assert scheduler.get("manE-gec")["state"] == "running"
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_kilit_beklenirken_lease_yenilenir(tmp_path, monkeypatch):
+    """Kilit beklemek lease kaybına yol açmaz: bekleyen slot lease'i yeniler."""
+    kilit = _KontrolluKilit(dolu=3)
+    scheduler, _yaris = _yaris_ortami(tmp_path, monkeypatch, kilit=kilit)
+    yenilemeler = []
+    gercek_renew = scheduler.renew
+
+    def gozlemli_renew(*args, **kwargs):
+        yenilemeler.append(args[0])
+        return gercek_renew(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler, "renew", gozlemli_renew)
+    monkeypatch.setattr(vds_bot, "SCHEDULER_HEARTBEAT_SECONDS", 0.0)
+    basladi = threading.Event()
+
+    def sahte_run(task, *_a, **_k):
+        basladi.set()
+        raise SystemExit
+
+    monkeypatch.setattr(vds_bot, "_scheduled_task_run", sahte_run)
+    threading.Thread(target=vds_bot.isci, args=("MANUEL",), daemon=True).start()
+
+    assert basladi.wait(10)
+    assert yenilemeler and yenilemeler[0] == "manE-gec"
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_stage_e_hatasinda_kilit_serbest_kalir(tmp_path, monkeypatch):
+    kilit = vds_bot._AgirRenderKilidi(tmp_path / "agir_render.lock")
+    scheduler = _scheduler(tmp_path)
+    payloads = TaskPayloadStore(tmp_path / "queue")
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (scheduler, payloads, "w"))
+    monkeypatch.setattr(vds_bot, "SCHEDULER_WAKE", _StopWake(kalan=1))
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_KILIDI", kilit)
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_PARALELLIK", False)
+    monkeypatch.setattr(vds_bot, "_notify_exhausted_tasks", lambda: None)
+    _enqueue(scheduler, "manE-hata", "MANUEL", stage="E")
+
+    def patlat(*_a, **_k):
+        raise RuntimeError("render çöktü")
+
+    monkeypatch.setattr(vds_bot, "_scheduled_task_run", patlat)
+    thread = threading.Thread(target=vds_bot.isci, args=("MANUEL",), daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+
+    assert not thread.is_alive()
+    assert kilit.acquire(blocking=False) is True, "hata sonrası kilit asılı kaldı"
+    kilit.release()
+    assert scheduler.get("manE-hata")["state"] == "failed"
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_stage_e_lease_kaybinda_kilit_serbest_kalir(tmp_path, monkeypatch):
+    kilit = vds_bot._AgirRenderKilidi(tmp_path / "agir_render.lock")
+    scheduler = _scheduler(tmp_path)
+    payloads = TaskPayloadStore(tmp_path / "queue")
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (scheduler, payloads, "w"))
+    monkeypatch.setattr(vds_bot, "SCHEDULER_WAKE", _StopWake(kalan=1))
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_KILIDI", kilit)
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_PARALELLIK", False)
+    monkeypatch.setattr(vds_bot, "_notify_exhausted_tasks", lambda: None)
+    _enqueue(scheduler, "manE-lease", "MANUEL", stage="E")
+
+    def lease_kaybi(*_a, **_k):
+        raise vds_bot.LeaseError("lease kaybedildi")
+
+    monkeypatch.setattr(vds_bot, "_scheduled_task_run", lease_kaybi)
+    thread = threading.Thread(target=vds_bot.isci, args=("MANUEL",), daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+
+    assert not thread.is_alive()
+    assert kilit.acquire(blocking=False) is True, "lease kaybında kilit asılı kaldı"
+    kilit.release()
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_gercek_kilit_ile_auto_ve_manuel_stage_e_cakismaz(tmp_path, monkeypatch):
+    """Gerçek ``_AgirRenderKilidi`` (flock dâhil) uçtan uca: çakışma yok."""
+    kilit = vds_bot._AgirRenderKilidi(tmp_path / "data" / "agir_render.lock")
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_KILIDI", kilit)
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_PARALELLIK", False)
+    scheduler, _payloads = _slot_ortami(tmp_path, monkeypatch)
+    _enqueue(scheduler, "auto1", "AUTO")
+
+    auto_basladi = threading.Event()
+    manuel_basladi = threading.Event()
+    birak = threading.Event()
+    ic_ice = []
+
+    def sahte_run(task, *_a, **_k):
+        # Ağır render sırasında kilit GERÇEKTEN tutuluyor mu?
+        ic_ice.append(kilit.locked())
+        (auto_basladi if task["mode"] == "AUTO" else manuel_basladi).set()
+        birak.wait(20)
+        raise SystemExit
+
+    monkeypatch.setattr(vds_bot, "_scheduled_task_run", sahte_run)
+    threading.Thread(target=vds_bot.isci, args=("AUTO",), daemon=True).start()
+    assert auto_basladi.wait(10)
+
+    _enqueue(scheduler, "manE", "MANUEL", stage="E")
+    threading.Thread(target=vds_bot.isci, args=("MANUEL",), daemon=True).start()
+    assert not manuel_basladi.wait(1.0)
+    assert scheduler.get("manE")["state"] == "queued"
+
+    birak.set()
+    assert manuel_basladi.wait(10)
+    assert ic_ice == [True, True]
