@@ -37,7 +37,7 @@ from telegram.final_artifact import (  # noqa: E402
     ARTIFACT_NAME, FinalArtifactError, FinalArtifactStore, sha256_of,
 )
 
-from _kurgu import CHAT_ID, TASK_ID, _AUTOIs  # noqa: E402
+from _kurgu_auto import CHAT_ID, TASK_ID, _AUTOIs  # noqa: E402
 
 
 class Sahne:

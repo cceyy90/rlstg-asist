@@ -6,7 +6,7 @@ os.environ.setdefault("GEMINI_API_KEY", "test")
 
 from core.pipeline import _anlatim_modu_karari_ekle, _explicit_voice_mode_from_notes
 from core.agentic import agentic_icerik_uretimi
-from _kurgu import _Router, _critic, _detective, _hook, _metadata  # noqa: E402
+from _kurgu_router import _Router, _critic, _detective, _hook, _metadata  # noqa: E402
 
 
 def _script():

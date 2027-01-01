@@ -15,7 +15,7 @@ import pytest
 from core.session_manifest import InvalidTransition, SessionError
 from telegram import controlled_pipeline_worker as worker
 from telegram import vds_bot
-from _kurgu import (  # noqa: E402
+from _kurgu_kapak import (  # noqa: E402
     _Stack,
     _deliver_and_approve_visual,
     _kapak_session,

@@ -1,38 +1,28 @@
-"""Paylasilan test kurgusu (B-1).
+"""MANUEL kapak/session test yardımcıları (B-1).
 
-Daha once test dosyalarindan birbirine import edilen yardimcilar burada
-birebir toplanir; test dosyasi artik baska bir test dosyasini kütüphane gibi
-kullanmaz. Yardimcilarin govdeleri tasindigi dosyadaki haliyle AYNEN korunur:
-fixture kapsami, teardown ve assertion davranisi degismez. Bu modul bir test
-dosyasi DEGILDIR (pytest toplamaz); yalnizca yardimci icerir.
-
-Not: Ortam siniflari (6 dosya), _Log siniflari ve dosya-ozel fake router'lar
-bilincli olarak BURAYA TASINMADI; her biri farkli sorumluluk/semantik tasir
-(ayrinti icin PR #57 aciklamasindaki B-1 bolumu).
+Kapak önizleme zincirinin paylaşımlı kurgusu burada toplanır. Bu modül bir
+test dosyası DEĞİLDİR (pytest toplamaz); gövdeler eski halleriyle birebir
+taşınmıştır. Yalnızca kapak yardımcılarını kullanan testler, AUTO/candidate
+yardımcılarının modüllerini yüklemez.
 """
 import os
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-# B-2 ile ayni desen: core/telegram importlarindan ONCE test varsayilanlari.
-# (conftest de bunu yapar; buradaki tekrar dogrudan calistirmalarda bagimsizlik
-# icin vardir ve setdefault oldugu icin CI degerlerini ezmez.)
+# B-2 ile aynı desen: core/telegram importlarından ÖNCE test varsayılanları
+# (conftest de bunu yapar; tekrar yalnızca doğrudan çalıştırmalarda bağımsızlık
+# içindir ve setdefault olduğu için CI değerlerini ezmez).
 os.environ.setdefault("GEMINI_API_KEY", "test-only-not-a-real-key")
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "123456789:test-only-token-value")
 
-from core import candidate_selection as selection  # noqa: E402
 from core.controlled_pipeline import ControlledPipeline  # noqa: E402
 from core.production_scheduler import ProductionScheduler  # noqa: E402
 from core.session_manifest import SessionManifestStore  # noqa: E402
 from telegram import vds_bot  # noqa: E402
 from telegram.delivery_ledger import DeliveryLedger, TaskPayloadStore  # noqa: E402
-from telegram.final_artifact import FinalArtifactStore, sha256_of  # noqa: E402
 
-TASK_ID = "tg_auto_42_500"
-CHAT_ID = "42"
 
 def _titles(variant="a"):
     return [
@@ -296,192 +286,3 @@ def _run_parent_cover_task(tmp_path, monkeypatch, *, action, photo, text, record
     monkeypatch.setattr(vds_bot, "delete_message", lambda *_a: None)
     vds_bot._scheduled_task_run(task, scheduler, payloads, "parent-worker")
     return scheduler.get(task_id), sent_messages, payloads, task_id
-
-
-class _AUTOIs:
-    """Parent worker temizlik sahnesi: iş klasörü + kurtarma deposu + defter."""
-
-    def __init__(self, tmp_path, monkeypatch, *, task_id=TASK_ID, video_durumu=None):
-        self.task_id = task_id
-        self.veri = tmp_path / "data"
-        self.veri.mkdir()
-        self.is_klasoru = tmp_path / f"rlstg_is_{os.getpid()}_500_abcd"
-        self.is_klasoru.mkdir()
-        self.final = self.is_klasoru / "output_deadbeef.mp4"
-        self.final.write_bytes(os.urandom(48 * 1024))
-        self.final_sha = sha256_of(self.final)
-        # Geçici klasörde başka video dosyaları da olur: işaret/seçim önemli.
-        (self.is_klasoru / "analiz_ara.mp4").write_bytes(os.urandom(2 * 1024))
-        self.kuyruk = tmp_path / "queue"
-        monkeypatch.setattr(vds_bot, "DATA_DIR", self.veri, raising=False)
-        monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", self.kuyruk, raising=False)
-        monkeypatch.setattr(vds_bot, "FINAL_ARTIFACT_ROOT", tmp_path / "final_artifacts", raising=False)
-        monkeypatch.setattr(vds_bot, "_FINAL_ARTEFAKT_DEPOSU", None, raising=False)
-        self.ledger = DeliveryLedger(self.kuyruk, task_id)
-        self.ledger.initialize_assets({"video": "pending"})
-        if video_durumu == "delivered":
-            self.ledger.begin("video", 0, 1, lease_valid=lambda: True)
-            self.ledger.finish("video", 0, "delivered", message_id=9001)
-        if video_durumu == "failed_definitive":
-            self.ledger.begin("video", 0, 1, lease_valid=lambda: True)
-            self.ledger.finish("video", 0, "failed_definitive")
-        elif video_durumu == "ambiguous":
-            self.ledger.begin("video", 0, 1, lease_valid=lambda: True)
-            self.ledger.finish("video", 0, "ambiguous")
-        self.gonderim = []
-
-    @property
-    def depo(self):
-        return FinalArtifactStore(vds_bot.FINAL_ARTIFACT_ROOT)
-
-    def isaret_yaz(self, state, *, sha=None, ad=None):
-        return vds_bot._final_artefakt_isareti_yaz(self.is_klasoru, {
-            "schema_version": 1,
-            "state": state,
-            "task_id": self.task_id,
-            "source_name": ad or self.final.name,
-            "sha256": sha if sha is not None else sha256_of(self.final),
-            "size_bytes": self.final.stat().st_size,
-            "created_at": time.time(),
-        })
-
-    def temizle(self):
-        return vds_bot._guvenli_is_klasoru_temizle(
-            self.is_klasoru, {"chat_id": CHAT_ID}, {"task_id": self.task_id},
-        )
-
-    def karantina_dosyalari(self):
-        return sorted(self.veri.glob(f"{vds_bot.KURTARILAN_FINAL_ONEKI}*"))
-
-    def artefakt_sil(self):
-        sahne_video = self.depo.video_path(self.task_id)
-        if sahne_video.exists():
-            sahne_video.unlink()
-
-    def artefakt_boz(self):
-        """Depodaki hedefi AYNI boyutta farklı içerikle bozar (hash tutmaz).
-
-        Hedef kaynağa hardlink olabilir: bağ koparılarak bozulur ki kaynak sağlam
-        kalsın ("bozuk hedef, sağlam kaynak" senaryosu).
-        """
-        yol = self.depo.video_path(self.task_id)
-        boyut = yol.stat().st_size
-        yol.unlink()
-        yol.write_bytes(os.urandom(boyut))
-
-    def yaslandir(self, yas=30 * 24 * 60 * 60):
-        """Klasördeki TÜM girdileri eskitir (temizlik yaşı dosyalara bakar)."""
-        eski = time.time() - yas
-        for yol in sorted(self.is_klasoru.rglob("*")) + [self.is_klasoru]:
-            os.utime(yol, (eski, eski))
-
-
-class Router:
-    def __init__(self, outcomes=None, selector_error=False, recovery_error=False):
-        self.outcomes = outcomes or {}
-        self.selector_error = selector_error
-        self.recovery_error = recovery_error
-        self.recovery_calls = []
-        self.critics = []
-        self.selectors = []
-        self.solo_prompt = ""
-        self.duo_prompt = ""
-
-    def metin_uret(self, content, prompt, schema, log, **kwargs):
-        if schema is selection.RECOVERY_SCHEMA:
-            self.recovery_calls.append(content)
-            if self.recovery_error:
-                raise TimeoutError("recovery")
-            import ast
-            records = ast.literal_eval(content.split("### REDDEDİLEN ADAYLAR\n", 1)[1])
-            eligible = [r for r in records if r["fallback_eligible"]]
-            return {"winner_id": eligible[0]["id"] if eligible else "", "reason": "Bağımsız değerlendirme.",
-                    "weakness": "Açılış zayıf.", "assessments": [
-                        {"id": r["id"], "classification": "critic_false_rejection" if r["fallback_eligible"] else "fact_lock_rejection",
-                         "reason": "Gerekçe ve görüntü karşılaştırıldı.",
-                         "safety": "SAFE" if r["fallback_eligible"] else "UNSAFE",
-                         "usable": r["fallback_eligible"]} for r in records]}, "independent-model"
-        if schema is selection.SELECTOR_SCHEMA:
-            self.selectors.append(content)
-            if self.selector_error:
-                raise TimeoutError("selector")
-            # Extract identifiers from the finalist JSON embedded in content.
-            import re
-            ids = list(dict.fromkeys(re.findall(r"\x27id\x27:\s*\x27((?:DUO|SOLO)-\d-\d)\x27", content)))
-            return {"winner_id": ids[-1], "reason": "Daha anlaşılır", "weakness": "Kısa final",
-                    "other_candidates": [{"id": i, "reason": "Daha az akıcı"} for i in ids[:-1]]}, "selector-model"
-        label = "DUO" if schema is selection.DUO_CANDIDATE_CRITIC_SCHEMA else "SOLO"
-        if label == "SOLO":
-            self.solo_prompt = prompt
-        else:
-            self.duo_prompt = prompt
-        self.critics.append(label)
-        index = sum(1 for v in self.critics if v == label)
-        outcome = self.outcomes.get((label, index), "approved")
-        if outcome == "error":
-            raise TimeoutError("critic")
-        names = selection.DUO_DIMENSIONS if label == "DUO" else selection.SOLO_DIMENSIONS
-        dimensions = {n: {"score": 8, "reason": "Somut değerlendirme yeterli."} for n in names}
-        if outcome == "rejected":
-            dimensions["hook"]["score"] = 4
-        return {"score": 8, "dimensions": dimensions, "approved": outcome == "approved",
-                "safety": "UNSAFE" if outcome == "unsafe" else "SAFE",
-                "safety_reason": "Kaynak karşılaştırıldı.", "feedback": "Düzelt."}, "critic-model"
-
-
-def script_for(mode, number):
-    if mode == "DUO":
-        segments = [{"speaker": "female", "tts_tag": "[meraklı]", "text": f"Görülen olay {number}. Açıkça izliyoruz."},
-                    {"speaker": "male", "tts_tag": "[vurgulu]", "text": "Evet, bu görüntüde belirgin. Sonucu görüyoruz."}]
-    else:
-        segments = [{"speaker": "female", "tts_tag": "[meraklı]", "text": f"Görülen olay {number}. Sonucu dikkatle izliyoruz."}]
-    return {"segments": segments, "yorum_tetikleyici_soru": "Sizce nasıl?"}
-
-
-class _Router:
-    def __init__(self, responses):
-        self.responses = list(responses)
-        self.calls = 0
-
-    def metin_uret(self, *args, **kwargs):
-        response = self.responses[self.calls % len(self.responses)]
-        self.calls += 1
-        return response, f"fake-model-{self.calls}"
-
-    def ses_uret(self, text, voice, output, log, hiz_carpani=1.0, **kwargs):
-        Path(output).write_bytes(b"fake-audio-data")
-        return True, "fake-tts-model"
-
-
-def _detective():
-    return {
-        "kronik_sikayetler": ["Yakıt tüketimi yüksek"],
-        "turkiye_ozel_magduriyet": "ÖTV dilimi dezavantajı",
-        "viral_kan_mali": "Türkiye fiyatı Avrupa'nın 2 katı"
-    }
-
-
-def _hook():
-    return {
-        "secilen_sablon": "Ters_Kose",
-        "kapak_metni": "Fiyat Şoku",
-        "ilk_3_saniye_kanca": "Bu fiyat herkesi şaşırttı"
-    }
-
-
-def _critic(mode="DUO"):
-    response = {"score": 8, "approved": True, "feedback": ""}
-    if mode == "DUO":
-        response["dimensions"] = {
-            name: {"score": 8, "reason": "boyut yeterli."}
-            for name in ("hook", "curiosity_arc", "dialogue_reciprocity", "rhythm", "payoff")
-        }
-    return response
-
-
-def _metadata():
-    return {
-        "reels_baslik": "Fiyat Şoku",
-        "reels_aciklama": "Bu fiyat herkesi şaşırttı",
-        "reels_hashtag": ["#otomobil"]
-    }

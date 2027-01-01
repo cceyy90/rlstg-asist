@@ -25,7 +25,7 @@ import pytest
 from telegram import vds_bot
 from telegram.final_artifact import FinalArtifactError, sha256_of
 
-from _kurgu import CHAT_ID, _AUTOIs
+from _kurgu_auto import CHAT_ID, _AUTOIs
 
 
 def _kanit_yaz(sahne, ad=None, state="unprotected"):

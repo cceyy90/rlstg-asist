@@ -7,7 +7,7 @@ os.environ.setdefault("GEMINI_API_KEY", "test-only")
 
 from core import agentic
 from core import candidate_selection as selection
-from _kurgu import Router, script_for  # noqa: E402
+from _kurgu_router import Router, script_for  # noqa: E402
 
 
 def run_selection(router, writer_calls):
