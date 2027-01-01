@@ -24,29 +24,19 @@ from unittest.mock import patch
 
 import pytest
 
-from core.production_scheduler import ProductionScheduler
 from core.session_manifest import RevisionConflict, SessionError
 from telegram import controlled_pipeline_worker as worker
 from telegram import vds_bot
-from telegram.delivery_ledger import DeliveryLedger, TaskPayloadStore
-from test_manual_cover_preview import (
+from _kurgu import _run_parent_cover_task, _strip_gate_marker  # noqa: E402
+from _kurgu import (
     _Stack,
     _deliver_and_approve_visual,
     _kapak_session,
     _norm,
     _pick_patches,
-    _record_preview,
     _titles,
     _worker_no_context,
 )
-
-
-def _strip_gate_marker(store, sid):
-    def mutate(current):
-        current["metadata"].pop("cover_preview_gate_version", None)
-
-    manifest = store.read(sid)
-    return store._write_update(sid, manifest["revision"], mutate)
 
 
 def _legacy_e_session(tmp_path, *, final_video=False):
@@ -194,47 +184,6 @@ def test_manifest_record_persistent_failure_raises_without_resend(tmp_path, monk
 
 
 # --- B-02/B-03: parent tamamlama koşulu (gerçek scheduler + ledger) ---------
-
-def _run_parent_cover_task(tmp_path, monkeypatch, *, action, photo, text, recorded):
-    queue_root = tmp_path / "queue"
-    scheduler = ProductionScheduler(
-        root=queue_root, max_concurrent=1, auto_reserved_slots=0,
-        lease_seconds=180, max_attempts=3,
-    )
-    payloads = TaskPayloadStore(queue_root)
-    store, flow, sid = _kapak_session(tmp_path)
-    if recorded:
-        _record_preview(flow, sid)
-    task_id = f"tgman_{action}"
-    payloads.put(task_id, {
-        "type": "text", "text": "x", "chat_id": 42, "update_id": "1",
-        "tone": "dengeli", "mode": "MANUEL", "stage": "C", "action": action,
-        "session_id": sid, "note": "",
-    })
-    scheduler.enqueue(task_id=task_id, session_id=sid, chat_id=42, mode="MANUEL", stage="C")
-    task = scheduler.claim_next("parent-worker")
-    ledger = DeliveryLedger(queue_root, task_id)
-    sent_messages = []
-
-    def fake_child(_job, lease_context=None):
-        if photo:
-            ledger.initialize_assets({"controlled_cover_preview": "pending"})
-            ledger.begin("controlled_cover_preview", 0, 1, lease_valid=lambda: True)
-            ledger.finish("controlled_cover_preview", 0, "delivered", message_id=99)
-        if text:
-            ledger.initialize_assets({"controlled_stage_C": "pending"})
-            ledger.begin("controlled_stage_C", 0, 1, lease_valid=lambda: True)
-            ledger.finish("controlled_stage_C", 0, "delivered", message_id=100)
-        return 0
-
-    monkeypatch.setattr(vds_bot, "_manual_job_calistir", fake_child)
-    monkeypatch.setattr(vds_bot, "TASK_QUEUE_ROOT", str(queue_root))
-    monkeypatch.setattr(vds_bot, "_controlled_store", lambda: store)
-    monkeypatch.setattr(vds_bot, "send",
-                        lambda chat, text_value, **kw: sent_messages.append((chat, text_value, kw)))
-    monkeypatch.setattr(vds_bot, "delete_message", lambda *_a: None)
-    vds_bot._scheduled_task_run(task, scheduler, payloads, "parent-worker")
-    return scheduler.get(task_id), sent_messages, payloads, task_id
 
 
 def test_parent_photo_delivered_but_unrecorded_does_not_complete(tmp_path, monkeypatch):

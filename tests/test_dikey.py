@@ -31,7 +31,9 @@ def _uret(yol, boyut, sure=3, rate=15, ses=False):
              "-i", f"testsrc2=duration={sure}:size={boyut}:rate={rate}"]
     if ses:
         komut += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={sure}", "-c:a", "aac", "-shortest"]
-    komut += ["-pix_fmt", "yuv420p", str(yol)]
+    # B-5: Yalniz test GIRDISI uretilir; ultrafast sinanmayan uretim render'ina
+    # dokunmaz (girdi, kaynagin kendisinden karsilastirilan karelerle olculur).
+    komut += ["-preset", "ultrafast", "-pix_fmt", "yuv420p", str(yol)]
     r = subprocess.run(komut, capture_output=True, timeout=120)
     assert r.returncode == 0, (r.stderr or b"")[-400:]
     assert Path(yol).exists() and Path(yol).stat().st_size > 1000, f"test videosu üretilemedi: {yol}"

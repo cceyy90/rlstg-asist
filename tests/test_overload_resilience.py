@@ -225,7 +225,7 @@ class AgenticDegradationTests(unittest.TestCase):
     @patch("core.agentic._reels_kelime_ayarlarini_hazirla", return_value=(10, 1, 999, 2.5, 5))
     @patch("core.agentic.duo_ses_uret", side_effect=_mock_duo_ses)
     def test_valid_wav_kept_even_if_duration_ratio_is_off(self, mock_tts, *_):
-        from test_pipeline_modes import _Router, _detective, _hook, _critic, _metadata
+        from _kurgu import _Router, _critic, _detective, _hook, _metadata
         router = _Router([_detective(), _hook(), dict(_SCRIPT), _critic(), _metadata()])
         logs = []
         *_rest, ses_ok, _info, _mod, ses_dosyasi, meta = agentic_icerik_uretimi(
