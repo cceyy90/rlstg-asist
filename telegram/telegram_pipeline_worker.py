@@ -1677,15 +1677,6 @@ def _deliver_text_asset(key, label, callback, delivery_status, delivery_errors, 
         log(f"⚠️ Telegram teslimat başarısız ({label}): {type(exc).__name__}: {str(exc)[:180]}")
 
 
-def _qa_text(qa_result):
-    if not qa_result:
-        return "QA sonucu bulunamadı."
-    try:
-        return json.dumps(qa_result, ensure_ascii=False, indent=2)
-    except Exception:
-        return str(qa_result)
-
-
 def _threads_message(threads):
     return str(threads or '').strip()
 
