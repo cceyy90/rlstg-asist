@@ -22,6 +22,7 @@ from core.prompts import kullanici_notu_temizle
 from core.production_metrics import diagnostic, editorial_trace, production_metrics, usage_snapshot
 from core.dikey import analiz_kopyasi_olustur
 from core.social_fallbacks import looks_like_artifact, text as _text
+from telegram.final_artifact import ArtifactConflictError
 
 _DELIVERY_CONTEXT = None
 
@@ -96,6 +97,19 @@ def _preserve_final_video(final_path, log):
         except Exception as exc:
             log(f"⚠️ Kurtarılabilir artefakt defteri yazılamadı: {type(exc).__name__}: {exc}")
         return manifest
+    except ArtifactConflictError as exc:
+        # P2-1: aynı görev için DOĞRULANMIŞ farklı bir artefakt var. Yeni içerik
+        # kaydedilmedi; depodaki sağlam kopya korunur ve döndürülür ki işaret ve
+        # teslimat defteri gerçekten korunan dosyayı göstersin. Üretim/teslimat
+        # durmaz (kontrollü sonuç).
+        log(f"⚠️ Final video kaydedilmedi: bu görev için doğrulanmış farklı bir kopya "
+            f"zaten var; MEVCUT kopya korundu, yeni icerik reddedildi "
+            f"(görev={task_id}): {_scrub(str(exc))[:200]}")
+        try:
+            return store.read(task_id)
+        except Exception as okuma_exc:
+            log(f"⚠️ Korunan artefakt kaydı okunamadı: {type(okuma_exc).__name__}")
+            return None
     except Exception as exc:
         # Kurtarma kaydı kurulamazsa üretim/teslimat yine de devam eder.
         log(f"⚠️ Final video kurtarılabilir depoya alınamadı: {type(exc).__name__}: {exc}")
@@ -129,6 +143,9 @@ def _write_final_artifact_marker(final_path, manifest, log):
         kaynak = Path(final_path)
         sha = str((manifest or {}).get("sha256") or "")
         boyut = int((manifest or {}).get("size_bytes") or 0)
+        # Ad, kayıttaki dosyayı gösterir: çakışma durumunda korunan dosya (A)
+        # yeni aday (B) değil; işaret ad↔hash tutarlı kalır (P2-1).
+        kaynak_adi = str((manifest or {}).get("source_name") or "") or kaynak.name
         if not sha:
             from telegram.final_artifact import sha256_of
             sha = sha256_of(kaynak)
@@ -138,7 +155,7 @@ def _write_final_artifact_marker(final_path, manifest, log):
             "schema_version": MARKER_SCHEMA_VERSION,
             "state": durum,
             "task_id": str(os.environ.get("DELIVERY_TASK_ID", "")).strip(),
-            "source_name": kaynak.name,
+            "source_name": kaynak_adi,
             "sha256": sha,
             "size_bytes": boyut,
             "created_at": time.time(),

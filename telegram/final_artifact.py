@@ -56,6 +56,15 @@ class FinalArtifactError(RuntimeError):
     """Artefakt kaydı güvenli biçimde kurulamadı/okunamadı."""
 
 
+class ArtifactConflictError(FinalArtifactError):
+    """Aynı görev için DOĞRULANMIŞ bir artefakt var; yeni içerik reddedildi.
+
+    ``preserve()`` bu hatayı yalnız mevcut kayıt **ve dosya** SHA-256 ile
+    doğrulandığında ve yeni kaynak FARKLI içerik taşıdığında yükseltir. Depodaki
+    doğrulanmış kopya hiçbir zaman doğrulanmamış yeni içerikle değiştirilmez.
+    """
+
+
 def retention_seconds(now: float | None = None) -> float:
     """Saklama süresi (saniye); ortam değişkeni yoksa 14 gün."""
     raw = str(os.environ.get(RETENTION_ENV, "") or "").strip()
@@ -151,9 +160,26 @@ class FinalArtifactStore:
                 "(task=%s).", task_id,
             )
         elif mevcut:
+            # Kayıt var ama kaynak FARKLI içerik taşıyor (aynı görev için yeni
+            # üretim/yarım deneme). Mevcut kopya manifest + DOSYA SHA-256 ile
+            # doğrulanıyorsa üzerine YAZILMAZ: doğrulanmış artefakt, doğrulanmamış
+            # yeni içerikle değiştirilmez (P2-1). Doğrulama yalnız bu dalda
+            # yapılır; normal/idempotent yolda ek hash maliyeti yoktur.
+            if self._hedef_dogrulanir(task_id, str(mevcut.get("sha256") or ""),
+                                      mevcut.get("size_bytes")):
+                korunan = str(mevcut.get("sha256") or "")
+                logging.getLogger(__name__).warning(
+                    "Verified artifact kept; new content rejected (task=%s, "
+                    "kept=%s…, rejected=%s…).", task_id, korunan[:12], kaynak_hash[:12],
+                )
+                raise ArtifactConflictError(
+                    "Bu görev için doğrulanmış bir artefakt zaten var; yeni içerik "
+                    f"reddedildi ve mevcut kopya korundu (görev={task_id}, "
+                    f"korunan={korunan[:12]}…, reddedilen={kaynak_hash[:12]}…)."
+                )
             logging.getLogger(__name__).warning(
-                "Recoverable artifact digest mismatch; replacing record (task=%s).",
-                task_id,
+                "Existing artifact is missing/corrupt; rebuilding from source "
+                "(task=%s).", task_id,
             )
 
         hedef_klasor = self.task_dir(task_id)
