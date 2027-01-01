@@ -139,9 +139,21 @@ class FinalArtifactStore:
         except Exception:
             mevcut = None
         if mevcut and mevcut.get("sha256") == kaynak_hash:
-            hedef = self.video_path(task_id)
-            if hedef.is_file() and not hedef.is_symlink():
+            # Kayıt VAR diye koruma KANITLANMIŞ sayılmaz: hedef dosyanın kendisi
+            # (varlık + boyut + SHA-256) doğrulanır. Hedef bozuk/eksikse kaynak
+            # hâlâ elimizdeyken aşağıda güvenle YENİDEN oluşturulur; kaynak da
+            # yoksa/kopyalanamıyorsa preserve başarısız olur (sessiz "tamam" yok).
+            if self._hedef_dogrulanir(task_id, kaynak_hash, mevcut.get("size_bytes")):
                 return mevcut
+            logging.getLogger(__name__).warning(
+                "Recoverable artifact target missing/corrupt; rebuilding from source "
+                "(task=%s).", task_id,
+            )
+        elif mevcut:
+            logging.getLogger(__name__).warning(
+                "Recoverable artifact digest mismatch; replacing record (task=%s).",
+                task_id,
+            )
 
         hedef_klasor = self.task_dir(task_id)
         hedef_klasor.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -231,19 +243,34 @@ class FinalArtifactStore:
             raise FinalArtifactError("Artifact manifest schema is invalid.")
         return manifest
 
+    def _hedef_dogrulanir(self, task_id: str, sha256_beklenen: str,
+                          boyut_beklenen: Any = None) -> bool:
+        """Hedef video gerçekten duruyor mu: varlık + boyut + SHA-256.
+
+        Doğrulama her çağrıda dosyayı yeniden okur; manifestin varlığı tek
+        başına kanıt sayılmaz (dosya silinmiş/bozulmuş olabilir).
+        """
+        if not sha256_beklenen:
+            return False
+        path = self.video_path(task_id)
+        if path.is_symlink() or not path.is_file():
+            return False
+        try:
+            if boyut_beklenen is not None and path.stat().st_size != int(boyut_beklenen):
+                return False
+            return sha256_of(path) == sha256_beklenen
+        except (OSError, TypeError, ValueError):
+            return False
+
     def verify(self, task_id: str) -> bool:
         """Dosya gerçekten manifestteki içerik mi? (sessizce True varsaymaz)"""
         try:
             manifest = self.read(task_id)
         except Exception:
             return False
-        path = self.video_path(task_id)
-        if path.is_symlink() or not path.is_file():
-            return False
-        try:
-            return sha256_of(path) == manifest.get("sha256")
-        except OSError:
-            return False
+        return self._hedef_dogrulanir(
+            task_id, str(manifest.get("sha256") or ""), manifest.get("size_bytes"),
+        )
 
     def mark_delivery(self, task_id: str, status: str, *, now: float | None = None) -> dict[str, Any]:
         if status not in _DELIVERY_STATUSES:

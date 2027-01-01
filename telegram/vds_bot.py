@@ -4,6 +4,7 @@ Cloudflare Worker + GitHub Actions yerine geçer. Mevcut Reels üretim
 pipeline'ını değiştirmeden girdiyi kalıcı AUTO kuyruğuna alır ve tek worker
 olarak alt süreçte çalıştırır. İşler sırayla yürür.
 """
+import errno
 import fcntl
 import hashlib
 import json
@@ -99,25 +100,50 @@ class _AgirRenderKilidi:
       ``release()`` / ``locked()``.
     """
 
+    # Aynı hata saniyede bir tekrarlanır (boş AUTO döngüsü) — log spam'i olmasın
+    # diye açıklama en fazla bu aralıkla yazılır.
+    UYARI_ARALIGI_SECONDS = 60.0
+
     def __init__(self, yol=None):
         self._ic = threading.Lock()
         self._yol = Path(yol) if yol is not None else AGIR_RENDER_KILIT_YOLU
         self._fd = None
+        self._son_uyari = None
+
+    def _uyar(self, metin):
+        su_an = time.monotonic()
+        if self._son_uyari is None or su_an - self._son_uyari >= self.UYARI_ARALIGI_SECONDS:
+            self._son_uyari = su_an
+            log(metin)
 
     def _flock_al(self):
-        """Süreçler arası kilidi alır; alınamazsa False (kısmi kilit yok)."""
+        """Süreçler arası kilidi alır; alınamazsa False (kısmi kilit yok).
+
+        FAIL-CLOSED: kilit dosyası açılamıyor ya da ``flock`` hata veriyorsa
+        kilit ALINMIŞ SAYILMAZ. Ağır render (AUTO pipeline / MANUEL Stage E)
+        kilit kanıtlanmadan başlatılmaz; çağıranlar mevcut güvenli bekleme ve
+        yeniden kuyruğa alma yolunu kullanır. Sessiz fail-open YOK.
+        """
         try:
+            # Kilit dizini yoksa oluşturulur (taze kurulum). Oluşturulamıyorsa
+            # aşağıdaki except devreye girer ve kilit ALINMAZ.
+            self._yol.parent.mkdir(parents=True, exist_ok=True)
             dosya = os.open(str(self._yol), os.O_RDWR | os.O_CREAT, 0o600)
         except OSError as exc:
-            # Kilit dosyası açılamıyorsa (ör. data/ yazılamıyor) yalnız süreç
-            # içi koruma kalır; üretim DURDURULMAZ, durum loglanır.
-            log(f"⚠️ Ağır render kilit dosyası açılamadı ({type(exc).__name__}); "
-                "koruma yalnız bu süreç içinde geçerli.")
-            return True
+            self._uyar(f"⚠️ Ağır render kilit dosyası açılamadı "
+                       f"({type(exc).__name__}); ağır render başlatılmayacak.")
+            return False
         try:
             fcntl.flock(dosya, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as exc:
+            # Kilit başka slot/süreçte olabilir: normal "meşgul" durumu. Dosya
+            # tanımlayıcısı kapatılır, kısmi kilit bırakılmaz.
             os.close(dosya)
+            if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK}:
+                # Beklenen "meşgul" kodları dışındaki hatalar görünür olmalı.
+                self._uyar(f"⚠️ Ağır render kilidi alınamadı "
+                           f"({type(exc).__name__}, errno={exc.errno}); "
+                           "ağır render başlatılmayacak.")
             return False
         self._fd = dosya
         return True
@@ -1033,15 +1059,20 @@ def _kurtarilan_is_klasoru_korunuyor(klasor, simdi=None):
     """İş klasörü kurtarılamamış bir final video nedeniyle korunuyor mu? (P1-4)
 
     * ``unprotected`` işareti: saklama süresi dolana kadar korunur.
-    * ``preserved`` işareti ama depodaki kayıt doğrulanamıyor: tek kopya
-      olabileceği için yine saklama süresi boyunca korunur.
-    * ``preserved`` ve depo doğrulanıyor: silinebilir (dosya depoda duruyor).
-    * İşaret yok: eski davranış (korunmaz).
+    * ``preserved`` işareti ama depodaki kopya doğrulanamıyor (dosya eksik/bozuk):
+      tek kopya olabileceği için yine saklama süresi boyunca korunur.
+    * ``preserved`` ve hedef dosya doğrulanıyor: silinebilir (dosya depoda duruyor).
+    * İşaret YOK (sert çökme ya da işaret yazılamaması): klasörde kurtarılabilecek
+      bir video varsa saklama süresi dolana kadar korunur — koruma kanıtlanmadığı
+      için tek kopya bu olabilir.
+    * İşaret yok ve video yok: eski davranış (korunmaz).
     """
+    simdi = time.time() if simdi is None else simdi
     isaret = _final_artefakt_isareti_oku(klasor)
     if not isaret:
-        return False
-    simdi = time.time() if simdi is None else simdi
+        if _is_klasorunde_final_video_adayi(klasor, logla=False) is None:
+            return False
+        return (simdi - _son_etkinlik(klasor)) < _final_artefakt_saklama_suresi()
     if (str(isaret.get("state") or "") == "preserved"
             and _final_artefakt_isareti_guvenilir(
                 isaret, str(isaret.get("task_id") or ""))):
@@ -1271,12 +1302,12 @@ def _final_artefakt_isareti_yaz(klasor, kayit):
         return False
 
 
-def _is_klasorunde_final_video_adayi(klasor, isaret=None):
+def _is_klasorunde_final_video_adayi(klasor, isaret=None, logla=True):
     """İş klasöründeki final video adayı (işaret varsa işaretli dosya).
 
     İşaret yoksa en büyük video dosyası seçilir: geçici klasörde analiz/sıkıştırma
     kopyaları da bulunur, bu yüzden seçim yalnız son çare yolunda kullanılır ve
-    seçilen dosya loglanır.
+    seçilen dosya loglanır. ``logla=False`` taranan temizlik yollarında sessizdir.
     """
     kok = Path(klasor)
     if isaret:
@@ -1296,13 +1327,20 @@ def _is_klasorunde_final_video_adayi(klasor, isaret=None):
     if not adaylar:
         return None
     adaylar.sort(key=lambda yol: (yol.stat().st_size, yol.name), reverse=True)
-    log(f"Final video işareti yok/bozuk; en büyük video adayı seçildi: "
-        f"{adaylar[0].name} ({adaylar[0].stat().st_size} bayt).")
+    if logla:
+        log(f"Final video işareti yok/bozuk; en büyük video adayı seçildi: "
+            f"{adaylar[0].name} ({adaylar[0].stat().st_size} bayt).")
     return adaylar[0]
 
 
 def _final_artefakt_isareti_guvenilir(isaret, task_id):
-    """İşaret "preserved" diyorsa ve depoda DOĞRULANABİLİR kayıt varsa True."""
+    """İşaret "preserved" diyorsa ve depodaki kopya GERÇEKTEN sağlamsa True.
+
+    Manifest kaydının varlığı kanıt değildir: hedef video dosyasının varlığı,
+    boyutu ve SHA-256'sı ``FinalArtifactStore.verify()`` ile yeniden doğrulanır.
+    Dosya eksik/bozuksa işaret güvenilmez sayılır; çağıran videoyu yeniden
+    kurtarmayı dener (kaynak hâlâ klasördeyken).
+    """
     if not isaret or str(isaret.get("state") or "") != "preserved":
         return False
     if str(isaret.get("task_id") or "") not in {"", str(task_id)}:
@@ -1314,9 +1352,11 @@ def _final_artefakt_isareti_guvenilir(isaret, task_id):
         manifest = depo.read(str(task_id))
     except Exception:
         return False
-    return bool(manifest.get("sha256")) and (
-        not isaret.get("sha256") or manifest.get("sha256") == isaret.get("sha256")
-    )
+    sha = str(manifest.get("sha256") or "")
+    if not sha or (isaret.get("sha256") and sha != isaret.get("sha256")):
+        return False
+    # Varlık + boyut + SHA-256 (dosya her çağrıda yeniden okunur).
+    return bool(depo.verify(str(task_id)))
 
 
 def _deftere_gore_video_teslim_durumu(task_id):
@@ -1358,8 +1398,10 @@ def _final_videoyu_karantinaya_al(kaynak, task_id, chat_id, teslim_durumu):
 
     Kurtarılabilir depo kurulamadığında (disk dolu, kök yazılamıyor) dosya yine
     de kaybolmaz: DATA_DIR içine ``kurtarilan_final_<görev>_<zaman>.mp4`` olarak
-    fsync'li kopyalanır, SHA-256/boyut doğrulanır ve yanına aynı adlı JSON
-    yazılır. Saklama süresi dolunca günlük temizlik bunları da siler.
+    fsync'li kopyalanır, SHA-256/boyut doğrulanır ve görev kimliğiyle en az bir
+    kalıcı ilişkilendirme (JSON sidecar **veya** teslimat defteri) yazılır.
+    İkisi de yazılamazsa hata yükseltilir: çağıran orijinal iş klasörünü korur.
+    Saklama süresi dolunca günlük temizlik kopyaları da siler.
     """
     import hashlib
 
@@ -1410,13 +1452,25 @@ def _final_videoyu_karantinaya_al(kaynak, task_id, chat_id, teslim_durumu):
         "created_at": time.time(),
         "retention_until": time.time() + _final_artefakt_saklama_suresi(),
     }
+    # Görev↔video ilişkilendirmesi ZORUNLU: sidecar (JSON) ve teslimat defteri
+    # bağımsız iki kalıcı kayıttır; en az biri yazılmalıdır. İkisi de yazılamazsa
+    # kopya "korundu" sayılmaz (çağıran orijinal klasörü silmez).
+    yan_kayit_yazildi = False
     try:
         from telegram.delivery_ledger import _atomic_json
         _atomic_json(hedef.with_suffix(hedef.suffix + ".json"), kayit)
+        yan_kayit_yazildi = True
     except Exception as exc:
         log(f"Kurtarılan final video kaydı yazılamadı ({task_id}): "
             f"{type(exc).__name__}: {exc}")
-    _kurtarilan_final_kaydet(task_id, kayit, "preserved", goreli_yol=hedef.name)
+    deftere_yazildi = _kurtarilan_final_kaydet(
+        task_id, kayit, "preserved", goreli_yol=hedef.name,
+    )
+    if not (yan_kayit_yazildi or deftere_yazildi):
+        raise OSError(
+            "Kurtarılan final video görevle ilişkilendirilemedi "
+            "(sidecar ve teslimat defteri yazılamadı); kopya tek başına koruma sayılmaz."
+        )
     return hedef, kayit
 
 

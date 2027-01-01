@@ -866,3 +866,135 @@ def test_gercek_kilit_ile_auto_ve_manuel_stage_e_cakismaz(tmp_path, monkeypatch)
     birak.set()
     assert manuel_basladi.wait(10)
     assert ic_ice == [True, True]
+
+
+# ==========================================================================
+# REVİZYON 3 (denetim bulgusu): kilit alınamazsa FAIL-CLOSED
+# ==========================================================================
+# Kök neden: ``_AgirRenderKilidi._flock_al()`` kilit DOSYASI açılamadığında
+# ``OSError`` yakalayıp **True** dönüyordu. Yani sistem kilidi alamadığı hâlde
+# "alındı" sayılıyor, ağır render (AUTO pipeline / MANUEL Stage E) kilitsiz
+# başlayabiliyordu. Ayrıca ``flock`` hataları da sessizce yutuluyordu.
+#
+# Düzeltme: kilit dosyası açılamıyor ya da ``flock`` hata veriyorsa kilit
+# ALINMIŞ SAYILMAZ; çağıranlar mevcut güvenli bekleme / yeniden kuyruğa alma
+# yolunu kullanır. Hata en fazla 60 s'de bir loglanır (boş döngü spam'i yok).
+# ==========================================================================
+
+
+def test_kilit_dosyasi_acilamazsa_kilit_alinmaz(tmp_path):
+    """Kilit dosyası açılamıyorsa kilit ALINMIŞ sayılmaz (fail-closed)."""
+    # Bir DİZİN kilit dosyası olarak verilir: os.open → IsADirectoryError.
+    engel = tmp_path / "kilit-yolu"
+    engel.mkdir()
+    kilit = vds_bot._AgirRenderKilidi(engel)
+
+    assert kilit.acquire(blocking=False) is False
+    assert kilit.locked() is False, "başarısız denemeden sonra süreç içi kilit kaldı"
+    assert kilit._fd is None, "yarım dosya tanımlayıcısı bırakıldı"
+
+    # Engel kalkınca (yol düzeltilince) kilit normal çalışır: nesne zehirlenmez.
+    kilit._yol = tmp_path / "agir_render.lock"
+    assert kilit.acquire(blocking=False) is True
+    kilit.release()
+    assert kilit.locked() is False
+
+
+def test_flock_alma_hatasinda_kilit_alinmaz(tmp_path, monkeypatch):
+    """``flock`` hata verirse kilit alınmış sayılmaz ve kısmi kilit kalmaz."""
+    kilit = vds_bot._AgirRenderKilidi(tmp_path / "agir_render.lock")
+
+    def patlat(*_a, **_k):
+        raise OSError(5, "flock başarısız")  # EIO: beklenen "meşgul" kodu değil
+
+    monkeypatch.setattr(vds_bot.fcntl, "flock", patlat)
+    assert kilit.acquire(blocking=False) is False
+    assert kilit.locked() is False
+    assert kilit._fd is None
+
+    monkeypatch.undo()
+    assert kilit.acquire(blocking=False) is True  # hata sonrası temiz durum
+    kilit.release()
+
+
+def test_flock_mesgul_hatasi_da_kilit_almaz(tmp_path, monkeypatch):
+    """``EAGAIN``/``EACCES`` (başka slot/süreç) de kilit ALINMAMIŞ demektir."""
+    kilit = vds_bot._AgirRenderKilidi(tmp_path / "agir_render.lock")
+
+    def mesgul(*_a, **_k):
+        raise OSError(vds_bot.errno.EAGAIN, "kilit meşgul")
+
+    monkeypatch.setattr(vds_bot.fcntl, "flock", mesgul)
+    assert kilit.acquire(blocking=False) is False
+    assert kilit.locked() is False
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_kilit_alinamadiginda_auto_render_baslamaz(tmp_path, monkeypatch):
+    """Kilit kanıtlanamıyorsa AUTO hiçbir görevi talep etmez/çalıştırmaz."""
+    # Kilit dosyası açılamıyor (yol bir DİZİN): ``_flock_al`` False döner.
+    engel = tmp_path / "kilit-yolu"
+    engel.mkdir()
+    kilit = vds_bot._AgirRenderKilidi(engel)
+    scheduler, _payloads = _slot_ortami(tmp_path, monkeypatch)
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_KILIDI", kilit)
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_PARALELLIK", False)
+    _enqueue(scheduler, "auto1", "AUTO")
+
+    calisan = []
+    monkeypatch.setattr(vds_bot, "_scheduled_task_run",
+                        lambda task, *_a, **_k: calisan.append(task["task_id"]))
+    monkeypatch.setattr(vds_bot, "SCHEDULER_WAKE", _StopWake(kalan=2))
+
+    thread = threading.Thread(target=vds_bot.isci, args=("AUTO",), daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+
+    assert calisan == [], "kilit alınamadığı hâlde AUTO render başladı"
+    assert scheduler.get("auto1")["state"] == "queued"
+    assert kilit.locked() is False
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_kilit_alinamadiginda_manuel_stage_e_baslamaz(tmp_path, monkeypatch):
+    """Kilit kanıtlanamıyorsa MANUEL Stage E talep edilmez/başlamaz."""
+    engel = tmp_path / "kilit-yolu"
+    engel.mkdir()
+    kilit = vds_bot._AgirRenderKilidi(engel)
+    scheduler = _scheduler(tmp_path)
+    payloads = TaskPayloadStore(tmp_path / "queue")
+    monkeypatch.setattr(vds_bot, "_scheduler_components", lambda: (scheduler, payloads, "w"))
+    monkeypatch.setattr(vds_bot, "SCHEDULER_WAKE", _StopWake(kalan=2))
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_KILIDI", kilit)
+    monkeypatch.setattr(vds_bot, "AGIR_RENDER_PARALELLIK", False)
+    monkeypatch.setattr(vds_bot, "_notify_exhausted_tasks", lambda: None)
+    _enqueue(scheduler, "manE-kilit", "MANUEL", stage="E")
+
+    calisan = []
+    monkeypatch.setattr(vds_bot, "_scheduled_task_run",
+                        lambda task, *_a, **_k: calisan.append(task["task_id"]))
+    thread = threading.Thread(target=vds_bot.isci, args=("MANUEL",), daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive()
+
+    assert calisan == [], "kilit alınamadığı hâlde MANUEL Stage E başladı"
+    kayit = scheduler.get("manE-kilit")
+    assert kayit["state"] == "queued"
+    assert kayit["attempts"] == 0, "görev talep edilmemeliydi (lease tüketilmemeli)"
+
+
+def test_kilit_acilamazsa_uyari_throttle_edilir(tmp_path, monkeypatch):
+    """Aynı açma hatası her denemede loglanmaz (boş döngü spam'i yok)."""
+    uyarilar = []
+    monkeypatch.setattr(vds_bot, "log", lambda metin: uyarilar.append(metin))
+    engel = tmp_path / "kilit-yolu"
+    engel.mkdir()
+    kilit = vds_bot._AgirRenderKilidi(engel)
+
+    for _ in range(5):
+        assert kilit.acquire(blocking=False) is False
+
+    assert len(uyarilar) == 1, f"uyarı throttle edilmedi: {len(uyarilar)} kayıt"
+    assert "başlatılmayacak" in uyarilar[0]
