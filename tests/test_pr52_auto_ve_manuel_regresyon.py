@@ -175,7 +175,7 @@ def _kontrollu_oturum(ortam, hedef="HIKAYE_BEKLIYOR"):
 
 # --- A) AUTO regresyonu ---------------------------------------------------
 
-def test_auto_normal_akista_tek_statvfs_ve_degismemis_worker_sozlesmesi(ortam):
+def test_auto_normal_akista_tek_statvfs_ve_degismemis_worker_sozlesmesi(ortam, monkeypatch):
     """PR #51 kapısı normal AUTO yolunda yalnızca 1 statvfs yapar; worker sözleşmesi aynıdır."""
     task_id = ortam.enqueue_auto()
 
@@ -184,7 +184,7 @@ def test_auto_normal_akista_tek_statvfs_ve_degismemis_worker_sozlesmesi(ortam):
         _ledger_teslim_et(ortam, env["DELIVERY_TASK_ID"])
         return 0
 
-    vds_bot._worker_calistir = basarili_worker
+    monkeypatch.setattr(vds_bot, "_worker_calistir", basarili_worker)
     ortam.calistir_sonraki()
 
     assert len(ortam.kayit["statvfs"]) == 1, "tek aygıtta iş başına tek statvfs beklenir"
@@ -227,7 +227,7 @@ def test_auto_teslim_edilmis_gorev_kapasite_dusse_de_yeniden_calistirilmaz(ortam
     assert ortam.kayit["mesajlar"] == []
 
 
-def test_auto_basarisiz_uretimde_tek_bildirim_ve_kuyruk_donusu_yok(ortam):
+def test_auto_basarisiz_uretimde_tek_bildirim_ve_kuyruk_donusu_yok(ortam, monkeypatch):
     task_id = ortam.enqueue_auto()
 
     def basarisiz_worker(env, **_kw):
@@ -237,7 +237,7 @@ def test_auto_basarisiz_uretimde_tek_bildirim_ve_kuyruk_donusu_yok(ortam):
         )
         return 1
 
-    vds_bot._worker_calistir = basarisiz_worker
+    monkeypatch.setattr(vds_bot, "_worker_calistir", basarisiz_worker)
     ortam.calistir_sonraki()
 
     durum = ortam.gorev_durumu(task_id)
@@ -288,7 +288,7 @@ def test_auto_ve_manel_izolasyonu_kapasite_kapisi_sonrasi_korunur(ortam, monkeyp
     ("C", "audio_qa_cover", "controlled_stage_C"),
     ("E", "render_delivery", "controlled_final_video"),
 ])
-def test_manel_asama_payload_ve_oturum_korunarak_calisir(ortam, stage, action, ledger_key):
+def test_manel_asama_payload_ve_oturum_korunarak_calisir(ortam, monkeypatch, stage, action, ledger_key):
     """Tüm ana MANUEL aşamaları PR #51 kapısından geçerken sözleşmesini korur."""
     sid = f"sess52_{stage}"
     task_id = vds_bot._enqueue_manual_task(
@@ -302,7 +302,7 @@ def test_manel_asama_payload_ve_oturum_korunarak_calisir(ortam, stage, action, l
         _ledger_teslim_et(ortam, ledger_id, asset=ledger_key)
         return 0
 
-    vds_bot._worker_calistir = basarili_worker
+    monkeypatch.setattr(vds_bot, "_worker_calistir", basarili_worker)
     ortam.calistir_sonraki()
 
     assert len(ortam.kayit["statvfs"]) == 1
@@ -380,7 +380,7 @@ def test_manel_cift_onay_callbacki_tek_gorev_ureti(ortam):
     assert len(payloadlar) == 1 and payloadlar[0]["action"] == "script_generate"
 
 
-def test_manel_kismi_teslimatta_eksik_parca_icin_worker_calisir(ortam):
+def test_manel_kismi_teslimatta_eksik_parca_icin_worker_calisir(ortam, monkeypatch):
     """E aşamasında video gidip açıklama kesin reddedilirse iş tamamlanmış sayılmaz."""
     sid = "sess52_partial"
     task_id = vds_bot._enqueue_manual_task(CHAT_ID, sid, "E", "render_delivery", update_id="52")
@@ -397,7 +397,7 @@ def test_manel_kismi_teslimatta_eksik_parca_icin_worker_calisir(ortam):
         # Eksik parça tamamlanmadan worker 0 döndürse bile parent görevi kapatmamalı.
         return 0
 
-    vds_bot._worker_calistir = worker
+    monkeypatch.setattr(vds_bot, "_worker_calistir", worker)
     ortam.calistir_sonraki()
     assert len(ortam.kayit["worker"]) == 1
     assert str(ortam.gorev_durumu(task_id).get("last_error") or "").startswith("manual_stage_E_exit")
