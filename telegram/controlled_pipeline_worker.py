@@ -468,8 +468,11 @@ def _send_threads_review(chat_id, result, session_id, store=None,
     approval_manifest = store.read(session_id)
     token = _approval_token(approval_manifest, "threads_state")
     rows = []
-    if result.get("qa_pass", True):
+    threads_quarantined = bool(result.get("threads_quarantined"))
+    if result.get("qa_pass", True) and not threads_quarantined:
         rows.append([_button("✅ Threads'i onayla", "threads_ok", session_id, token)])
+    if threads_quarantined:
+        rows.append([_button("⏭️ Threads'i karantinada bırak ve devam et", "threads_skip", session_id)])
     rows.append([_button("🤖 Notla yeniden üret", "threads_ai", session_id)])
     alternatives = result.get("alternatives") or []
     for index in range(min(len(alternatives), 5)):
@@ -601,6 +604,14 @@ def _send_cover_and_record(flow, chat_id, result, session_id, store=None):
 
     cover = result.get("cover") or {}
     preview = cover.get("visual_preview") or {}
+    if not preview and cover.get("qa_status") == "UNVERIFIED":
+        _tracked_send(
+            chat_id,
+            "⚠️ Kapak QA tarafından doğrulanamadı ve karantinaya alındı. Kapaksız video üretimine devam edebilirsin.",
+            {"inline_keyboard": [[_button("▶️ Kapağı atla ve videoyu üret", "cov_skip", session_id)]]},
+            "controlled_stage_C",
+        )
+        return {}
     expected = {
         "jpg_sha256": str(preview.get("jpg_sha256") or ""),
         "png_sha256": str(preview.get("png_sha256") or ""),
@@ -789,14 +800,18 @@ def _main():
 
     if stage == "C":
         if action == "threads_review":
-            # Delivery-only resend of the durable review package: no Threads,
-            # TTS, QA or render work is repeated here.
             result = flow.threads_review_package(session_id)
-            if not result.get("qa_pass", True):
+            if result.get("threads_quarantined"):
+                _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
+            elif not result.get("qa_pass", True):
                 _tracked_send(chat_id, "❌ Threads metni için güncel QA PASS bulunamadı. Onay kapalı; notla yeniden üretebilirsin.",
                               {"inline_keyboard": [[_button("🤖 Threads'i notla yeniden üret", "threads_ai", session_id)]]}, stage_key)
             else:
                 _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
+            return
+        if action == "threads_skip":
+            result = flow.skip_quarantined_threads(session_id, router, log)
+            _send_cover_and_record(flow, chat_id, result, session_id, store=store)
             return
         if action in {"threads_ai", "threads_pick"}:
             if action == "threads_ai":
