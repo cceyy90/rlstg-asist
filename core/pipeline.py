@@ -2382,6 +2382,9 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
     """
     qa_state = {}
     qa_rounds = 0
+    # Final QA's transient-provider recovery has one extra-call budget for
+    # the entire production run, not one budget per regeneration round.
+    qa_retry_used = False
     # Önceki turda reddedilen varlık, yalnız ilgili açık QA PASS ile temizlenir.
     sosyal_retler = {"caption": set(), "threads": set()}
     son_sosyal_yenileme = set()
@@ -2508,12 +2511,14 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
         # AUTO-only recovery: retry Final QA once for transient provider errors.
         # The success path remains one call; no script/TTS/render stage is repeated.
         qa_retry_attempted = (
-            isinstance(qa_state, dict)
+            not qa_retry_used
+            and isinstance(qa_state, dict)
             and qa_state.get("qa_unavailable") is True
             and qa_state.get("qa_error_type") in {"api_error", "empty_response"}
         )
         if qa_retry_attempted:
-            log("♻️ Final QA geçici erişim/boş yanıt hatası verdi; yalnız QA bir kez yeniden deneniyor.")
+            qa_retry_used = True
+            log("♻️ Final QA geçici erişim/boş yanıt hatası verdi; üretim başına tanımlı tek QA kurtarma hakkı kullanılıyor.")
             qa_state, _ = _qa_calistir(
                 router, video_state, fact_state, editorial_state, reels_state,
                 caption_state, threads_state, sure_saniye, log, duo_plan, duo_script,
@@ -2524,7 +2529,7 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             qa_state = _object_state_or_empty(qa_state)
         qa_state = dict(qa_state)
         qa_state.setdefault("social_asset_provenance", social_provenance)
-        if qa_retry_attempted:
+        if qa_retry_used:
             qa_state["qa_retry_attempted"] = True
             qa_state["qa_retry_recovered"] = not bool(qa_state.get("qa_unavailable"))
         if fallback_valid:

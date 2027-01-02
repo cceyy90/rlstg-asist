@@ -53,6 +53,7 @@ def test_pr65_sender_identity_is_enforced_for_real_group_updates():
     assert vds_bot._telegram_user_matches_owner(1001, 42, "group", "1001") is True
     assert vds_bot._telegram_user_matches_owner(1002, 42, "group", "1001") is False
     assert vds_bot._telegram_user_matches_owner(None, 42, "group", "1001") is False
-    # Legacy internal payload compatibility; a real Telegram group update
-    # always supplies from.id and is checked against the stored owner.
-    assert vds_bot._telegram_user_matches_owner(None, 42, "group", "") is True
+    # Missing Telegram sender identity is never sufficient for authorization,
+    # including legacy sessions that do not have a recorded owner.
+    assert vds_bot._telegram_user_matches_owner(None, 42, "group", "") is False
+    assert vds_bot._telegram_user_matches_owner(None, 42, "private", "") is False

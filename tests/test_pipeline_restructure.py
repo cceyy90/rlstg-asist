@@ -45,6 +45,22 @@ class _FakeRouter:
         return self.value, "fake-model"
 
 
+class _SequenceRouter:
+    """Return a deterministic sequence of QA responses/errors for retry tests."""
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = 0
+
+    def metin_uret(self, content, prompt, schema, log, arama_kullan=False, **_):
+        index = min(self.calls, len(self.responses) - 1)
+        self.calls += 1
+        response = self.responses[index]
+        if isinstance(response, BaseException):
+            raise response
+        return response, "fake-model"
+
+
 def _make_wav(path):
     Path(path).write_bytes(b"RIFF-fake-wav")
     return str(path)
@@ -524,9 +540,9 @@ class FinalQaFailureTests(unittest.TestCase):
         self.assertEqual(1, router.calls)
         return state, model, logs
 
-    def _run_real_qa_loop(self, value=None, exc=None, expected_qa_calls=1):
+    def _run_real_qa_loop(self, value=None, exc=None, expected_qa_calls=1, router=None):
         wav = _make_wav(gecici_ses_yolu())
-        router = _FakeRouter(value, raise_exc=exc)
+        router = router or _FakeRouter(value, raise_exc=exc)
         logs = []
         try:
             with patch("core.pipeline.agentic_icerik_uretimi", return_value=_agentic_result(wav)) as agentic, \
@@ -574,6 +590,35 @@ class FinalQaFailureTests(unittest.TestCase):
         self.assertEqual("FAIL", result[10]["overall"])
         self.assertEqual("api_error", result[10]["qa_error_type"])
         self.assertTrue(any("QA PASS verilmedi" in line for line in logs))
+
+    def test_qa_retry_budget_is_one_extra_call_for_the_whole_production(self):
+        social_failure = _qa_pass()
+        social_failure.update({
+            "overall": "FAIL",
+            "regeneration_targets": ["THREADS_FAIL"],
+            "threads_check": "FAIL: Threads metni açılışı tekrar ediyor",
+        })
+        # First QA call fails transiently, its one retry reports a social
+        # failure, and the next QA round fails transiently again. The latter
+        # must not receive a second retry in the same production run.
+        router = _SequenceRouter([
+            RuntimeError("503 UNAVAILABLE"),
+            social_failure,
+            RuntimeError("503 UNAVAILABLE"),
+            RuntimeError("503 UNAVAILABLE"),
+        ])
+        result, _logs = self._run_real_qa_loop(
+            expected_qa_calls=3, router=router,
+        )
+        self.assertEqual(3, router.calls)
+        self.assertTrue(result[10]["qa_retry_attempted"])
+        self.assertFalse(result[10]["qa_retry_recovered"])
+        self.assertEqual("api_error", result[10]["qa_error_type"])
+        self.assertTrue(result[10]["qa_unavailable"])
+        self.assertEqual(
+            "QUARANTINE_ASSET",
+            result[10]["social_asset_status"]["threads"]["status"],
+        )
 
     def test_qa_empty_and_broken_responses_are_distinguished_and_never_pass(self):
         for value in (None, "", "   ", {}, "{}", "null"):
