@@ -178,3 +178,38 @@ def test_pr63_manual_social_and_title_actions_are_bound_to_their_stage():
     assert vds_bot._STAGE_ACTION_REVISION_STAGE["caption_manual"] == "caption"
     assert vds_bot._STAGE_ACTION_REVISION_STAGE["threads_manual"] == "threads"
     assert vds_bot._STAGE_ACTION_REVISION_STAGE["cover_title_manual"] == "cover"
+
+
+def test_pr63_quarantined_threads_review_offers_skip_not_approval(monkeypatch):
+    from telegram import controlled_pipeline_worker as worker
+
+    sent = {}
+    monkeypatch.setattr(
+        worker, "_tracked_send",
+        lambda chat_id, text, keyboard, delivery_key: sent.update(
+            {"text": text, "keyboard": keyboard},
+        ),
+    )
+    worker._send_threads_review(
+        42,
+        {
+            "qa_pass": False,
+            "threads_quarantined": True,
+            "caption_state": {"reels_aciklamasi": "Caption", "reels_hashtagleri": []},
+            "threads_state": {"threads_aciklamasi": ""},
+            "qa_state": {
+                "social_asset_status": {
+                    "threads": {"status": "QUARANTINE_ASSET"},
+                },
+            },
+        },
+        "session-63",
+        store=Mock(read=Mock(return_value={"artifacts": {"threads_state": {"sha256": "a" * 64}}})),
+    )
+    callbacks = [
+        button["callback_data"]
+        for row in sent["keyboard"]["inline_keyboard"]
+        for button in row
+    ]
+    assert any(value.startswith("ctl:threads_skip:") for value in callbacks)
+    assert not any(value.startswith("ctl:threads_ok:") for value in callbacks)
