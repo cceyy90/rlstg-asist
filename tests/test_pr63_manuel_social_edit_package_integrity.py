@@ -154,8 +154,14 @@ def test_pr63_cover_qa_recheck_preserves_empty_social_quarantine():
         "regeneration_targets": [],
         "qa_unavailable": False,
     }
+    previous_qa = {
+        "social_asset_status": {
+            "caption": {"status": "QUARANTINE_ASSET", "reason": "prior_caption_fail"},
+            "threads": {"status": "QUARANTINE_ASSET", "reason": "prior_threads_fail"},
+        },
+    }
     qa = ControlledPipeline._carry_empty_social_quarantine(
-        qa, {}, {"reels_aciklamasi": "", "reels_hashtagleri": []},
+        qa, previous_qa, {"reels_aciklamasi": "", "reels_hashtagleri": []},
         {"threads_aciklamasi": ""},
     )
     assert qa["social_asset_status"]["caption"]["status"] == "QUARANTINE_ASSET"
