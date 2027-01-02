@@ -9,6 +9,7 @@ os.environ.setdefault("TELEGRAM_CHAT_ID", "42")
 os.environ.setdefault("GEMINI_API_KEY", "test-only-not-a-real-key")
 
 from core.controlled_pipeline import ControlledPipeline  # noqa: E402
+from core import pipeline as pipeline_core  # noqa: E402
 
 
 def _qa(**overrides):
@@ -79,3 +80,44 @@ def test_pr62_manuel_qa_bilinmeyen_hedef_fail_closed_kalir():
         caption_check="FAIL: caption format",
     )
     assert ControlledPipeline._qa_state_passed(state) is False
+
+def test_pr62_manuel_qa_kapak_only_fail_dogrulanmamis_kapakla_devam_eder():
+    state = _qa(
+        overall="PASS",
+        regeneration_targets=["COVER_FAIL"],
+        cover_check="FAIL: cover title is unsuitable",
+        cover_asset_status={"status": "UNVERIFIED"},
+    )
+    assert ControlledPipeline._qa_state_passed(state) is True
+
+
+def test_pr62_manuel_qa_sosyal_fail_karantina_kaniti_olmadan_kabul_edilmez():
+    state = _qa(
+        overall="FAIL",
+        regeneration_targets=["THREADS_FAIL"],
+        threads_check="FAIL: Threads format",
+    )
+    assert ControlledPipeline._qa_state_passed(state) is False
+
+
+def test_pr62_manuel_qa_reddedilen_sosyal_metni_karantinaya_alir():
+    state = {
+        "overall": "FAIL",
+        "regeneration_targets": ["CAPTION_FAIL", "THREADS_FAIL"],
+        "caption_check": "FAIL: caption length is invalid",
+        "hashtag_check": "FAIL: hashtag format is invalid",
+        "threads_check": "FAIL: Threads repeats the caption",
+    }
+    pending = {"caption": set(), "threads": set()}
+    pipeline_core._qa_sosyal_retleri_guncelle(
+        pending, state, state["regeneration_targets"],
+    )
+    state, caption, threads = pipeline_core._qa_sosyal_karantinayi_uygula(
+        state, pending,
+        {"reels_aciklamasi": "rejected caption", "reels_hashtagleri": ["#bad"]},
+        {"threads_aciklamasi": "rejected Threads"},
+    )
+    assert caption == {"reels_aciklamasi": "", "reels_hashtagleri": []}
+    assert threads == {"threads_aciklamasi": ""}
+    assert state["social_asset_status"]["caption"]["status"] == "QUARANTINE_ASSET"
+    assert state["social_asset_status"]["threads"]["status"] == "QUARANTINE_ASSET"
