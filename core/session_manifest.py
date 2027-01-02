@@ -415,7 +415,7 @@ class SessionManifestStore:
         """Persist one stage's feedback and invalidate only that stage's approval."""
         stage = str(stage or "").strip().lower()
         approval_key = {"story": "story", "script": "text", "cover": "cover",
-                        "threads": "threads"}.get(stage)
+                        "threads": "threads", "caption": "threads"}.get(stage)
         if approval_key is None:
             raise ValueError("Unknown controlled stage feedback key.")
         value = str(note or "").strip()
@@ -441,7 +441,7 @@ class SessionManifestStore:
                              stage: str) -> dict[str, Any]:
         """Clear one stale user note without touching approvals or artifacts."""
         stage = str(stage or "").strip().lower()
-        if stage not in {"story", "script", "cover", "threads"}:
+        if stage not in {"story", "script", "cover", "threads", "caption"}:
             raise ValueError("Unknown controlled stage feedback key.")
 
         def mutate(manifest):
@@ -458,7 +458,7 @@ class SessionManifestStore:
 
     # Stages that can request a replacement package of their own (and can
     # therefore have a revision request in flight).
-    CONTROLLED_STAGES = frozenset({"story", "script", "cover", "threads"})
+    CONTROLLED_STAGES = frozenset({"story", "script", "cover", "threads", "caption"})
 
     @staticmethod
     def _drop_pending_revisions(manifest: dict[str, Any], stages: set[str],
