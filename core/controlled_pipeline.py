@@ -1997,7 +1997,9 @@ class ControlledPipeline:
             "model_threads": model_threads,
         }
 
-    def reevaluate_threads(self, session_id: str, router, note: str, log=None) -> dict[str, Any]:
+    def reevaluate_threads(
+        self, session_id: str, router, note: str, log=None, *, task_id: str = "",
+    ) -> dict[str, Any]:
         """Regenerate only Threads from user feedback and re-run QA on it.
 
         The preserved TTS artifact (and any not-yet-rendered state) is
@@ -2034,7 +2036,56 @@ class ControlledPipeline:
             raise SessionError("Threads modeli geçerli bir metin üretmedi; önceki metin korundu.")
         return self._apply_threads_candidate(
             session_id, router, new_threads, model_threads, note, log,
-            clear_threads_feedback=True,
+            clear_threads_feedback=True, task_id=task_id, revision_stage="threads",
+        )
+
+    def set_manual_caption(
+        self, session_id: str, router, text: str, log=None, *, task_id: str = "",
+    ) -> dict[str, Any]:
+        """Use the user's exact caption draft; QA it without touching TTS/render."""
+        log = self._log(log)
+        note = str(text or "").strip()
+        if not note:
+            raise ValueError("Manuel caption boş olamaz.")
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "THREADS_BEKLIYOR":
+            raise InvalidTransition("Manuel caption yalnız sosyal çıktı inceleme aşamasında düzenlenebilir.")
+        manifest = self.store.update_stage_feedback(
+            session_id, manifest["revision"], "caption", note,
+        )
+        hashtags = re.findall(r"(?<!\\w)#[\\w]+", note, flags=re.UNICODE)
+        caption_text = re.sub(r"(?<!\\w)#[\\w]+", "", note).strip()
+        candidate = {
+            "reels_aciklamasi": caption_text,
+            "reels_hashtagleri": hashtags,
+        }
+        context = self._load_json(session_id, "production_context")
+        return self._apply_threads_candidate(
+            session_id, router, None, context.get("model_threads") or "manual",
+            "", log, candidate_caption=candidate, clear_caption_feedback=True,
+            task_id=task_id, revision_stage="caption",
+        )
+
+    def set_manual_threads(
+        self, session_id: str, router, text: str, log=None, *, task_id: str = "",
+    ) -> dict[str, Any]:
+        """Use the user's exact Threads draft; QA it without touching TTS/render."""
+        log = self._log(log)
+        note = str(text or "").strip()
+        if not note:
+            raise ValueError("Manuel Threads metni boş olamaz.")
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "THREADS_BEKLIYOR":
+            raise InvalidTransition("Manuel Threads yalnız sosyal çıktı inceleme aşamasında düzenlenebilir.")
+        manifest = self.store.update_stage_feedback(
+            session_id, manifest["revision"], "threads", note,
+        )
+        candidate = pipeline_core._threads_state_normalize(note)
+        return self._apply_threads_candidate(
+            session_id, router, candidate, "manual", note, log,
+            clear_threads_feedback=True, task_id=task_id, revision_stage="threads",
         )
 
     def select_threads_alternative(self, session_id: str, router, index: int, log=None) -> dict[str, Any]:
