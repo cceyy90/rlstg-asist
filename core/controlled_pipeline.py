@@ -174,9 +174,11 @@ class ControlledPipeline:
         social_status = qa_state.get("social_asset_status")
         if overall == "FAIL" and not normalized and not social_status:
             return False
+        if social_status is None:
+            social_status = {}
+        elif not isinstance(social_status, dict):
+            return False
         if normalized or social_status:
-            if not isinstance(social_status, dict):
-                return False
             for target, asset in (
                 ("CAPTION_FAIL", "caption"),
                 ("THREADS_FAIL", "threads"),
