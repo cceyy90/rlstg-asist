@@ -524,7 +524,7 @@ class FinalQaFailureTests(unittest.TestCase):
         self.assertEqual(1, router.calls)
         return state, model, logs
 
-    def _run_real_qa_loop(self, value=None, exc=None):
+    def _run_real_qa_loop(self, value=None, exc=None, expected_qa_calls=1):
         wav = _make_wav(gecici_ses_yolu())
         router = _FakeRouter(value, raise_exc=exc)
         logs = []
@@ -535,7 +535,7 @@ class FinalQaFailureTests(unittest.TestCase):
                     router, {}, {}, {}, {}, {}, {}, {}, {}, 30, "dengeli", "Autonoe", logs.append,
                 )
             self.assertEqual(1, agentic.call_count)
-            self.assertEqual(1, router.calls, "QA kullanılamadığında sınırsız/ek QA yenilemesi yapılmamalı")
+            self.assertEqual(expected_qa_calls, router.calls, "QA çağrı sayısı hata türüne göre sınırlı olmalı")
             return result, logs
         finally:
             if os.path.exists(wav):
@@ -566,7 +566,9 @@ class FinalQaFailureTests(unittest.TestCase):
         self.assertEqual("api_error", state["qa_error_type"])
         self.assertEqual("qa-unavailable", model)
 
-        result, logs = self._run_real_qa_loop(exc=RuntimeError("503 UNAVAILABLE"))
+        result, logs = self._run_real_qa_loop(
+            exc=RuntimeError("503 UNAVAILABLE"), expected_qa_calls=2,
+        )
         self.assertTrue(result[4], "geçerli TTS dosyası mevcut")
         self.assertFalse(result[14])
         self.assertEqual("FAIL", result[10]["overall"])

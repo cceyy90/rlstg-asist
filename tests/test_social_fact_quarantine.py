@@ -178,7 +178,7 @@ def test_ambiguous_social_check_is_quarantined_not_silently_passed(tmp_path):
 def test_qa_unavailable_after_social_only_regen_preserves_core_and_other_asset(tmp_path):
     qa = _failure("fact_check", "caption içinde doğrulanmamış fiyat var")
     unavailable = {"overall": "FAIL", "qa_unavailable": True, "qa_error_type": "api_error", "regeneration_targets": []}
-    result, calls, _ = _run_loop(tmp_path, [qa, unavailable])
+    result, calls, _ = _run_loop(tmp_path, [qa, unavailable, unavailable])
     assert result[14] and result[10]["core_qa_from_previous_round"]
     assert result[10]["qa_unavailable"] and result[10]["overall"] == "FAIL"
     assert set(_quarantines(result)) == {"caption"}
@@ -390,7 +390,7 @@ def test_unrelated_or_unscoped_fact_pass_cannot_clear_caption(tmp_path, reason):
 
 def test_first_qa_unavailable_still_blocks_core(tmp_path):
     unavailable = {"overall": "FAIL", "qa_unavailable": True, "qa_error_type": "api_error", "regeneration_targets": []}
-    result, _, _ = _run_loop(tmp_path, [unavailable])
+    result, _, _ = _run_loop(tmp_path, [unavailable, unavailable])
     assert not result[14] and result[10]["qa_unavailable"]
     assert not result[10].get("core_qa_from_previous_round")
 

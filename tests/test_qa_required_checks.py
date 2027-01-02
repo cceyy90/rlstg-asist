@@ -84,7 +84,7 @@ def _calistir(qa, mode="DUO"):
     return state, model, logs
 
 
-def _run_loop(tmp_path, qa, mode="DUO"):
+def _run_loop(tmp_path, qa, mode="DUO", qa_results=None, qa_call_count_out=None):
     """Gerçek `_qa_calistir` ile çalışan sahte üretim döngüsü (PR-A deseni)."""
     wav = tmp_path / "voice.wav"
     wav.write_bytes(b"RIFF-fake-wav")
@@ -104,7 +104,13 @@ def _run_loop(tmp_path, qa, mode="DUO"):
             return dict(qa), "fake"
 
     logs = []
-    with patch.object(pipeline, "agentic_icerik_uretimi", side_effect=agentic), \
+    qa_patch = (
+        patch.object(pipeline, "_qa_calistir", side_effect=qa_results)
+        if qa_results is not None
+        else patch.object(pipeline, "_qa_calistir", wraps=pipeline._qa_calistir)
+    )
+    with qa_patch as qa_mock, \
+         patch.object(pipeline, "agentic_icerik_uretimi", side_effect=agentic), \
          patch.object(pipeline, "_critic_kayitli_onay_gecerli_mi", return_value=True), \
          patch.object(pipeline, "_caption_calistir", return_value=(
              {"reels_aciklamasi": "Yenilenmiş caption", "reels_hashtagleri": ["oto"]}, "m-caption")), \
@@ -113,11 +119,70 @@ def _run_loop(tmp_path, qa, mode="DUO"):
         result = pipeline._qa_regeneration_loop(
             FakeRouter(), {}, {}, {}, {}, {}, {}, {}, {}, 30, "dengeli", "Autonoe", logs.append,
         )
+    if qa_call_count_out is not None:
+        qa_call_count_out.append(qa_mock.call_count)
     return result, calls, logs
 
 
 def _quarantines(result):
     return result[10].get("social_asset_status", {})
+
+
+def _qa_unavailable(error_type):
+    return ({
+        "overall": "FAIL",
+        "regeneration_targets": [],
+        "qa_unavailable": True,
+        "qa_status": "unverified",
+        "qa_error_type": error_type,
+        "reason": "test transient QA failure",
+    }, f"qa-{error_type}")
+
+
+@pytest.mark.parametrize("error_type", ["api_error", "empty_response"])
+def test_auto_qa_transient_failure_retries_only_qa_once_and_recovers(tmp_path, error_type):
+    qa_calls = []
+    result, agentic_calls, _logs = _run_loop(
+        tmp_path, _full_qa("DUO"),
+        qa_results=[_qa_unavailable(error_type), (_full_qa("DUO"), "fake-model")],
+        qa_call_count_out=qa_calls,
+    )
+    assert qa_calls == [2], "yalnız QA bir kez yeniden çağrılmalı"
+    assert len(agentic_calls) == 1, "senaryo/TTS üretimi tekrarlanmamalı"
+    assert result[14] is True
+    assert result[10]["overall"] == "PASS"
+    assert result[10]["qa_retry_attempted"] is True
+    assert result[10]["qa_retry_recovered"] is True
+
+
+def test_auto_qa_transient_failure_still_blocks_after_single_failed_retry(tmp_path):
+    qa_calls = []
+    result, agentic_calls, _logs = _run_loop(
+        tmp_path, _full_qa("DUO"),
+        qa_results=[_qa_unavailable("api_error"), _qa_unavailable("empty_response")],
+        qa_call_count_out=qa_calls,
+    )
+    assert qa_calls == [2]
+    assert len(agentic_calls) == 1
+    assert result[14] is False, "ikinci doğrulanamayan QA PASS sayılmamalı"
+    assert result[10]["qa_unavailable"] is True
+    assert result[10]["qa_retry_attempted"] is True
+    assert result[10]["qa_retry_recovered"] is False
+
+
+@pytest.mark.parametrize("error_type", ["missing_check", "schema_error"])
+def test_auto_qa_non_transient_validation_failure_is_not_retried(tmp_path, error_type):
+    qa_calls = []
+    result, agentic_calls, _logs = _run_loop(
+        tmp_path, _full_qa("DUO"),
+        qa_results=[_qa_unavailable(error_type)],
+        qa_call_count_out=qa_calls,
+    )
+    assert qa_calls == [1], "şema/zorunlu kontrol hatası tekrar çağrı üretmemeli"
+    assert len(agentic_calls) == 1
+    assert result[14] is False
+    assert result[10]["qa_unavailable"] is True
+    assert "qa_retry_attempted" not in result[10]
 
 
 # --- 1) Temel sınıflandırma ---------------------------------------------------
@@ -147,7 +212,11 @@ def test_tum_zorunlu_kontroller_pass_ise_qa_pass(tmp_path):
     assert "qa_unavailable" not in state
     assert model == "fake-model"
 
-    result, calls, _ = _run_loop(tmp_path, _full_qa("DUO"))
+    qa_calls = []
+    result, calls, _ = _run_loop(
+        tmp_path, _full_qa("DUO"), qa_call_count_out=qa_calls,
+    )
+    assert qa_calls == [1], "normal PASS yolunda ek QA çağrısı olmamalı"
     assert result[14] is True
     assert result[10]["overall"] == "PASS"
     assert not _quarantines(result)
