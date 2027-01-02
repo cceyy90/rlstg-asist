@@ -1296,6 +1296,8 @@ class ControlledPipeline:
             metadata = dict(current.get("metadata") or {})
             pending = metadata.get("pending_revisions") or {}
             pending_cover = pending.get("cover") if isinstance(pending, dict) else None
+            if pending_cover is not None and not isinstance(pending_cover, dict):
+                raise RevisionConflict("Kapak revision marker is malformed.")
             if isinstance(pending_cover, dict) and pending_cover and str(
                 pending_cover.get("task_id") or "",
             ) != str(stage_owner or ""):

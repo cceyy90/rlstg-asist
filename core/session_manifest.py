@@ -1075,6 +1075,8 @@ class SessionManifestStore:
                 pending = (manifest.get("metadata") or {}).get("pending_revisions") or {}
                 for stage in clean_stages:
                     entry = pending.get(stage) if isinstance(pending, dict) else None
+                    if entry is not None and not isinstance(entry, dict):
+                        raise RevisionConflict(f"{stage} revision marker is malformed.")
                     if isinstance(entry, dict) and entry and str(entry.get("task_id") or "") != clean_owner:
                         raise RevisionConflict(
                             f"{stage} revision ownership changed before atomic package commit.",
