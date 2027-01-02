@@ -18,6 +18,7 @@ from typing import Any
 from core import pipeline as pipeline_core
 from core.agentic import (
     agentic_icerik_uretimi, _duo_ritim_kontrolu,
+    _kelime_sayisi, _reels_kelime_ayarlarini_hazirla,
     _scripti_tts_icin_hazirla, _senaryo_metni,
 )
 from core.session_manifest import (
@@ -1143,6 +1144,19 @@ class ControlledPipeline:
                                  "reason": "Kullanıcı tam seslendirme metnini manuel olarak sağladı."}
         checkpoint["manual_user_supplied"] = True
         checkpoint["manual_script_hash"] = hashlib.sha256(parsed["text"].encode("utf-8")).hexdigest()
+        target, minimum, maximum, _ratio, _rounding = _reels_kelime_ayarlarini_hazirla(
+            float(metadata.get("sure_saniye") or 30),
+        )
+        manual_word_count = _kelime_sayisi(parsed["text"])
+        checkpoint["manual_word_count_warning"] = (
+            {
+                "word_count": manual_word_count,
+                "target": target,
+                "minimum": minimum,
+                "maximum": maximum,
+            }
+            if not minimum <= manual_word_count <= maximum else None
+        )
         reels_state = self._load_json(session_id, "reels_state")
         reels_state["seslendirme_metni"] = parsed["text"]
         duo_plan = dict(old_plan)
@@ -1166,6 +1180,8 @@ class ControlledPipeline:
         return {"manifest": manifest, "text": parsed["text"],
                 "text_hash": manifest["artifacts"]["text"]["sha256"],
                 "reels_state": reels_state, "duo_plan": duo_plan, "duo_script": duo_script,
+                "checkpoint": checkpoint,
+                "manual_word_count_warning": checkpoint["manual_word_count_warning"],
                 "manual": True}
 
     def approve_script(self, session_id: str, expected_revision: int, text_hash: str) -> dict[str, Any]:

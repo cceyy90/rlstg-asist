@@ -161,6 +161,12 @@ class NotTemizlemeTests(unittest.TestCase):
         self.assertIn("Mission S", kullanici_notu_icerik(NOT))
         self.assertIn(KULLANICI_NOTU_BASLIGI, kullanici_notu_icerik(NOT))
 
+    def test_not_konu_kimligini_korur_ama_sayisal_gercekleri_fact_locka_baglar(self):
+        rules = kullanici_notu_kurallari(NOT)
+        self.assertIn("BİREBİR", rules)
+        self.assertIn("Fact Lock", rules)
+        self.assertIn("OBSERVED veya", rules)
+
 
 class ForensicNotTests(unittest.TestCase):
     def test_forensic_promptu_notu_kurallarla_bir_kez_tasir(self):

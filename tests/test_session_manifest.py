@@ -958,6 +958,9 @@ def test_controlled_manual_script_replaces_text_and_preserves_story_approval(tmp
     assert result["duo_script"]["segments"][0]["speaker"] == "female"
     assert result["duo_script"]["segments"][1]["speaker"] == "male"
     assert result["duo_script"]["segments"][0]["tts_tag"] == "meraklı"
+    warning = result["manual_word_count_warning"]
+    assert warning["word_count"] < warning["minimum"]
+    assert warning["target"] > 0
     assert saved["approvals"]["story"]["approved"] is True
     assert "text" not in saved["approvals"]
     assert saved["status"] == "METIN_ONAYI_BEKLIYOR"

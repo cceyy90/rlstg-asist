@@ -340,6 +340,16 @@ def _script_text(result):
             if style:
                 lines.append(f"TTS_STYLE: {style}")
     question = str(duo.get("yorum_tetikleyici_soru") or "").strip()
+    warning = result.get("manual_word_count_warning")
+    if warning is None:
+        warning = (result.get("checkpoint") or {}).get("manual_word_count_warning")
+    if isinstance(warning, dict):
+        lines.extend([
+            "",
+            "⚠️ MANUEL METİN UZUNLUK BİLGİSİ",
+            f"Metin {warning.get('word_count')} kelime; hedef aralığı {warning.get('minimum')}-{warning.get('maximum')} kelime (hedef {warning.get('target')}).",
+            "Bu bilgilendirme onayı engellemez. TTS sonrası ölçülen ses/video süre uyumu yine zorunlu teknik kontroldür.",
+        ])
     if question:
         question_speaker = str(duo.get("yorum_tetikleyici_soru_speaker") or "").lower()
         if question_speaker not in {"female", "male"}:
@@ -821,6 +831,7 @@ def _main():
                 "reels_state": flow._load_json(session_id, "reels_state"),
                 "duo_plan": flow._load_json(session_id, "duo_plan"),
                 "duo_script": flow._load_json(session_id, "duo_script"),
+                "checkpoint": flow._load_json(session_id, "script_checkpoint"),
             }
         else:
             result = flow.run_script(session_id, router, log)
