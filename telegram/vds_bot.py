@@ -2985,7 +2985,7 @@ _STAGE_ACTION_REVISION_STAGE = {
     "story_ai": "story", "story_manual": "story",
     "threads_ai": "threads", "threads_manual": "threads",
     "caption_manual": "caption", "cover_ai": "cover",
-    "cov_title_manual": "cover",
+    "cov_title_manual": "cover", "cover_title_manual": "cover",
 }
 
 # Approval/selection buttons that must not overtake a queued correction of
