@@ -2017,7 +2017,7 @@ class ControlledPipeline:
             session_id, manifest["revision"], staged_paths,
             input_hash=manifest.get("input_hash"),
             approvals=["threads", "cover", "cover_visual"],
-            stages=[revision_stage] if task_id else [],
+            stages=[revision_stage],
             stage_owner=task_id,
         )
         if clear_threads_feedback:
