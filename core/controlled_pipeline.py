@@ -133,6 +133,42 @@ class ControlledPipeline:
         )
 
     @staticmethod
+    def _carry_empty_social_quarantine(
+        qa_state: dict[str, Any], previous_qa: Any,
+        caption_state: Any, threads_state: Any,
+    ) -> dict[str, Any]:
+        """Carry only prior quarantine for assets that remain empty.
+
+        Cover/title-only QA rechecks the full package. An intentionally
+        skipped social asset stays quarantined across that recheck; a
+        non-empty asset never inherits an old quarantine decision.
+        """
+        previous = (
+            previous_qa.get("social_asset_status")
+            if isinstance(previous_qa, dict) else None
+        )
+        if not isinstance(previous, dict):
+            return qa_state
+        current = dict(qa_state.get("social_asset_status") or {})
+        for asset, state in (
+            ("caption", caption_state), ("threads", threads_state),
+        ):
+            text = (
+                (state or {}).get("reels_aciklamasi" if asset == "caption" else "threads_aciklamasi")
+                if isinstance(state, dict) else ""
+            )
+            record = previous.get(asset)
+            if (
+                not str(text or "").strip()
+                and isinstance(record, dict)
+                and record.get("status") == "QUARANTINE_ASSET"
+            ):
+                current[asset] = dict(record)
+        if current:
+            qa_state["social_asset_status"] = current
+        return qa_state
+
+    @staticmethod
     def _normalize_qa_unavailable(qa_state: dict[str, Any]) -> bool:
         """Missing means legacy-compatible available; only literal False is explicit availability."""
         return not (
@@ -1723,9 +1759,13 @@ class ControlledPipeline:
             else ["QA_INVALID_REGENERATION_TARGETS"]
         )
         qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
+        qa_state = self._carry_empty_social_quarantine(
+            qa_state, self._load_json(session_id, "qa_state"),
+            caption_state, threads_state,
+        )
+        reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(reels_state, qa_state)
         qa_pass = self._qa_state_passed(qa_state)
         if qa_pass:
-            reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(reels_state, qa_state)
             if pipeline_core._kapak_qa_adayi(reels_state) is None:
                 qa_pass = False
                 failing_checks = list(failing_checks or []) + ["cover_selection_unverified"]
@@ -2408,9 +2448,12 @@ class ControlledPipeline:
             else ["QA_INVALID_REGENERATION_TARGETS"]
         )
         qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
+        qa_state = self._carry_empty_social_quarantine(
+            qa_state, previous_qa, caption_state, threads_state,
+        )
+        candidate, qa_state = pipeline_core._kapak_qa_durumunu_uygula(candidate, qa_state)
         qa_pass = self._qa_state_passed(qa_state)
         if qa_pass:
-            candidate, qa_state = pipeline_core._kapak_qa_durumunu_uygula(candidate, qa_state)
             if pipeline_core._kapak_qa_adayi(candidate) != picked_title:
                 qa_pass = False
         if not qa_pass:
@@ -2544,6 +2587,10 @@ class ControlledPipeline:
             else ["QA_INVALID_REGENERATION_TARGETS"]
         )
         qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
+        qa_state = self._carry_empty_social_quarantine(
+            qa_state, previous_qa, caption_state, threads_state,
+        )
+        candidate, qa_state = pipeline_core._kapak_qa_durumunu_uygula(candidate, qa_state)
         if not self._qa_state_passed(qa_state):
             return {
                 "manifest": self.store.read(session_id), "qa_pass": False,
@@ -2551,7 +2598,6 @@ class ControlledPipeline:
                 "failing_checks": failing_checks,
                 "error": "Manuel kapak başlığı QA kontrolünden geçmedi; önceki kapak korundu.",
             }
-        candidate, qa_state = pipeline_core._kapak_qa_durumunu_uygula(candidate, qa_state)
         if pipeline_core._kapak_qa_adayi(candidate) != picked_title:
             return {
                 "manifest": self.store.read(session_id), "qa_pass": False,
