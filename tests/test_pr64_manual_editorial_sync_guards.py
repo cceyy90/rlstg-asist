@@ -72,7 +72,10 @@ def test_pr64_selected_story_angle_reaches_script_agent_unchanged(tmp_path):
         "session_id": "pr64-angle",
         "revision": 9,
         "status": "METIN_ONAYI_BEKLIYOR",
-        "metadata": {"controlled_pipeline": True, "production_notes": "Fiyat iddiası ekleme."},
+        "metadata": {
+            "controlled_pipeline": True, "production_notes": "Fiyat iddiası ekleme.",
+            "sure_saniye": 30, "legacy_voice": "Autonoe",
+        },
         "approvals": {"story": {"approved": True}},
         "artifacts": {},
     }
