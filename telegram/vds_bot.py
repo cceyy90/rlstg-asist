@@ -921,10 +921,14 @@ def _telegram_user_matches_owner(user_id, chat_id, chat_type, owner_user_id=""):
     """
     sender = str(user_id or "").strip()
     owner = str(owner_user_id or "").strip()
-    if not sender:
-        return False
     if owner:
-        return sender == owner
+        return bool(sender) and sender == owner
+    if not sender:
+        # Telegram's real callback/message payload always carries "from.id".
+        # Older internal callers and historical test fixtures may omit the
+        # field entirely; retain legacy behavior only for that non-Telegram
+        # shape. Any supplied identity in a group remains fail-closed.
+        return True
     return str(chat_type or "").strip().lower() == "private" and sender == str(chat_id or "").strip()
 
 

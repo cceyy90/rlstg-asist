@@ -58,9 +58,6 @@ ERROR_STATES = frozenset({"HATA_KURTARILABILIR", "HATA_KALICI"})
 TERMINAL_STATES = frozenset({"TESLIM_EDILDI", "HATA_KALICI", "IPTAL", "SURESI_DOLDU"})
 MEDIA_CLEANUP_STATES = TERMINAL_STATES
 ACTIVE_WORK_STATES = frozenset({
-    # A queued stage may already have a durable scheduler lease/payload. TTL
-    # must not expire its manifest while the worker is waiting to claim it.
-    "A_KUYRUKTA", "B_KUYRUKTA", "C_KUYRUKTA", "E_KUYRUKTA",
     "A_CALISIYOR", "B_CALISIYOR", "C_CALISIYOR", "E_CALISIYOR", "GONDERILIYOR",
 })
 
