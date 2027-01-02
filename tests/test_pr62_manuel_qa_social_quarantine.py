@@ -45,6 +45,7 @@ def test_pr62_manuel_qa_eksik_sosyal_kontrolleri_karantina_kapsaminda_tutar():
             "threads": ["threads_check"],
         },
         overall="FAIL",
+        overall_model="PASS",
         social_asset_status={
             "caption": {"status": "QUARANTINE_ASSET"},
             "threads": {"status": "QUARANTINE_ASSET"},
@@ -106,6 +107,47 @@ def test_pr67_gerekcesiz_genel_fail_sadece_bos_sosyal_karantinayla_gecemez():
         regeneration_targets=[],
         social_asset_status={
             "threads": {"status": "QUARANTINE_ASSET", "reason": "empty_social_output"},
+        },
+    )
+    assert ControlledPipeline._qa_state_passed(state) is False
+
+
+def test_pr69_empty_threads_quarantine_after_pre_quarantine_pass_is_nonblocking():
+    state, _caption, threads = ControlledPipeline._quarantine_social_qa_outputs(
+        _qa(overall="PASS"),
+        {"reels_aciklamasi": "Geçerli caption", "reels_hashtagleri": []},
+        {"threads_aciklamasi": ""},
+    )
+    assert threads == {"threads_aciklamasi": ""}
+    assert state["overall_model"] == "PASS"
+    assert state["overall"] == "FAIL"
+    assert state["social_asset_status"]["threads"]["checks"] == ["threads_check"]
+    assert ControlledPipeline._qa_state_passed(state) is True
+
+
+def test_pr69_missing_social_check_cannot_hide_pre_quarantine_general_fail():
+    state = _qa(
+        overall="FAIL",
+        overall_model="FAIL",
+        regeneration_targets=[],
+        missing_required_checks={"threads": ["threads_check"]},
+        social_asset_status={
+            "threads": {"status": "QUARANTINE_ASSET", "checks": ["threads_check"]},
+        },
+    )
+    assert ControlledPipeline._qa_state_passed(state) is False
+
+
+def test_pr69_empty_social_quarantine_cannot_hide_pre_quarantine_core_fail():
+    state = _qa(
+        overall="FAIL",
+        overall_model="FAIL",
+        regeneration_targets=[],
+        social_asset_status={
+            "threads": {
+                "status": "QUARANTINE_ASSET",
+                "checks": ["threads_check"],
+            },
         },
     )
     assert ControlledPipeline._qa_state_passed(state) is False

@@ -234,11 +234,30 @@ class ControlledPipeline:
                 or record.get("status") != "QUARANTINE_ASSET"
             ):
                 return False
-        # A quarantine marker proves only that an asset was withheld; it does
-        # not explain an overall FAIL. Require an explicit social target or
-        # missing social check before a FAIL can be treated as nonblocking.
-        if overall == "FAIL" and not normalized and not any(missing.values()):
-            return False
+        # The quarantine helper changes overall=PASS to overall=FAIL after
+        # preserving the pre-quarantine decision in overall_model. An empty
+        # social asset is therefore safe to quarantine only when the actual
+        # pre-quarantine QA decision was PASS and the quarantine carries
+        # explicit check evidence. A model/core FAIL without a target remains
+        # blocking; a quarantine marker alone is never sufficient.
+        if overall == "FAIL" and not normalized:
+            model_overall = str(qa_state.get("overall_model") or "").strip().upper()
+            explicit_quarantine = any(
+                isinstance(record, dict)
+                and record.get("status") == "QUARANTINE_ASSET"
+                and (
+                    (isinstance(record.get("checks"), list) and bool(record["checks"]))
+                    or (isinstance(record.get("rejections"), list) and bool(record["rejections"]))
+                )
+                for record in social_status.values()
+            )
+            # Missing social checks can explain a quarantine only when the
+            # pre-quarantine QA decision was PASS. A separate/general FAIL
+            # cannot be hidden by also carrying a missing social field.
+            if model_overall != "PASS":
+                return False
+            if not any(missing.values()) and not explicit_quarantine:
+                return False
         for asset in set(missing) | {
             asset for target, asset in (
                 ("CAPTION_FAIL", "caption"), ("THREADS_FAIL", "threads"),
@@ -1945,6 +1964,42 @@ class ControlledPipeline:
             "alternatives": self._threads_alternatives(threads_state),
         }
 
+    @staticmethod
+    def _untouched_social_quarantine_assets(
+        qa_state: Any, previous_caption: Any, previous_threads: Any,
+        edited_assets: set[str],
+    ) -> list[str]:
+        """Return non-empty prior social assets newly rejected by this edit.
+
+        A targeted edit may replace only the asset the user changed. If QA
+        rejects the untouched sibling asset, the whole candidate package must
+        remain uncommitted so its previously reviewed text is not erased.
+        Already-empty/quarantined assets do not count as lost prior content.
+        """
+        if not isinstance(qa_state, dict):
+            return []
+        statuses = qa_state.get("social_asset_status")
+        if not isinstance(statuses, dict):
+            return []
+        previous_caption = previous_caption if isinstance(previous_caption, dict) else {}
+        previous_threads = previous_threads if isinstance(previous_threads, dict) else {}
+        caption_text = str(previous_caption.get("reels_aciklamasi") or "").strip()
+        caption_tags = previous_caption.get("reels_hashtagleri") or []
+        previous = {
+            "caption": bool(
+                caption_text
+                or (isinstance(caption_tags, list) and any(str(tag).strip() for tag in caption_tags))
+            ),
+            "threads": bool(str(previous_threads.get("threads_aciklamasi") or "").strip()),
+        }
+        return [
+            asset for asset in ("caption", "threads")
+            if asset not in edited_assets
+            and previous[asset]
+            and isinstance(statuses.get(asset), dict)
+            and statuses[asset].get("status") == "QUARANTINE_ASSET"
+        ]
+
     def _apply_threads_candidate(
         self, session_id: str, router, candidate_threads: Any, model_threads: Any,
         qa_note: str, log, *, candidate_caption: Any = None,
@@ -1982,7 +2037,8 @@ class ControlledPipeline:
         reels_state = self._load_json(session_id, "reels_state")
         duo_plan = self._load_json(session_id, "duo_plan")
         duo_script = self._load_json(session_id, "duo_script")
-        caption_state = self._load_json(session_id, "caption_state")
+        previous_caption = self._load_json(session_id, "caption_state")
+        caption_state = previous_caption
         previous_threads = self._load_json(session_id, "threads_state")
         context = self._load_json(session_id, "production_context")
         if candidate_caption is not None:
@@ -2065,10 +2121,19 @@ class ControlledPipeline:
             and social_status["threads"].get("status") == "QUARANTINE_ASSET"
         ):
             rejected_candidate_assets.append("threads")
+        edited_assets = set()
+        if candidate_caption is not None:
+            edited_assets.add("caption")
+        if manual_threads_candidate:
+            edited_assets.add("threads")
+        untouched_rejected_assets = self._untouched_social_quarantine_assets(
+            qa_state, previous_caption, previous_threads,
+            edited_assets,
+        )
         # A social-only quarantine may let the initial MANUEL production
-        # continue, but a rejected replacement must never overwrite a
-        # previously reviewed artifact with an empty quarantine placeholder.
-        if rejected_candidate_assets or not qa_pass:
+        # continue, but a rejected replacement must never overwrite either
+        # the candidate's previous value or an untouched sibling asset.
+        if rejected_candidate_assets or untouched_rejected_assets or not qa_pass:
             return {
                 "manifest": self.store.read(session_id), "qa_pass": False,
                 "qa_state": qa_state, "caption_state": self._load_json(session_id, "caption_state"),
@@ -2076,7 +2141,7 @@ class ControlledPipeline:
                 "alternatives": self._threads_alternatives(previous_threads),
                 "supported_targets": list(supported_targets) if type(supported_targets) is list else [],
                 "failing_checks": failing_checks,
-                "rejected_assets": rejected_candidate_assets,
+                "rejected_assets": sorted(set(rejected_candidate_assets + untouched_rejected_assets)),
             }
         context = dict(context) if isinstance(context, dict) else {}
         context["model_threads"] = model_threads
