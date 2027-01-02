@@ -158,12 +158,16 @@ class ControlledPipeline:
                 if isinstance(state, dict) else ""
             )
             record = previous.get(asset)
-            if (
-                not str(text or "").strip()
-                and isinstance(record, dict)
-                and record.get("status") == "QUARANTINE_ASSET"
-            ):
-                current[asset] = dict(record)
+            if not str(text or "").strip():
+                current[asset] = (
+                    dict(record) if isinstance(record, dict)
+                    and record.get("status") == "QUARANTINE_ASSET"
+                    else {
+                        "status": "QUARANTINE_ASSET",
+                        "reason": "empty_social_output",
+                        "checks": [],
+                    }
+                )
         if current:
             qa_state["social_asset_status"] = current
         return qa_state
