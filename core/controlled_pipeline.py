@@ -1296,13 +1296,19 @@ class ControlledPipeline:
             approvals.pop("cover_visual", None)
             metadata = dict(current.get("metadata") or {})
             pending = metadata.get("pending_revisions") or {}
-            pending_cover = pending.get("cover") if isinstance(pending, dict) else None
-            if pending_cover is not None and not isinstance(pending_cover, dict):
-                raise RevisionConflict("Kapak revision marker is malformed.")
-            if isinstance(pending_cover, dict) and pending_cover and str(
-                pending_cover.get("task_id") or "",
-            ) != str(stage_owner or ""):
-                raise RevisionConflict("Kapak revision ownership changed before package commit.")
+            if not isinstance(pending, dict):
+                raise RevisionConflict("Pending revision map is malformed.")
+            for stage_name in ("cover", "caption", "threads"):
+                pending_entry = pending.get(stage_name)
+                if pending_entry is not None and not isinstance(pending_entry, dict):
+                    raise RevisionConflict(f"{stage_name} revision marker is malformed.")
+                if isinstance(pending_entry, dict) and pending_entry:
+                    if stage_name != "cover" or str(
+                        pending_entry.get("task_id") or "",
+                    ) != str(stage_owner or ""):
+                        raise RevisionConflict(
+                            f"{stage_name} revision ownership changed before cover package commit.",
+                        )
             metadata.pop("cover_preview_delivery", None)
             metadata["cover_preview_gate_version"] = self._COVER_PREVIEW_GATE_VERSION
             if feedback_note:
@@ -2020,7 +2026,7 @@ class ControlledPipeline:
             session_id, manifest["revision"], staged_paths,
             input_hash=manifest.get("input_hash"),
             approvals=["threads", "cover", "cover_visual"],
-            stages=[revision_stage],
+            stages=["caption", "threads"],
             stage_owner=task_id,
         )
         if clear_threads_feedback:
@@ -2170,6 +2176,7 @@ class ControlledPipeline:
             raise InvalidTransition("Threads yalnız onay bekleme durumunda onaylanabilir.")
         # C-2 (PR #55): a queued Threads correction blocks the old approval.
         self._require_no_pending_revision(manifest, "threads")
+        self._require_no_pending_revision(manifest, "caption")
         record = (manifest.get("artifacts") or {}).get("threads_state")
         current_hash = record.get("sha256") if isinstance(record, dict) else None
         if not current_hash or str(threads_hash or "") != current_hash:
@@ -2341,7 +2348,8 @@ class ControlledPipeline:
         self._require_controlled(manifest)
         # C-2 (PR #55): a queued cover correction blocks the final approval
         # (and therefore render) of the superseded cover package.
-        self._require_no_pending_revision(manifest, "cover")
+        for stage_name in ("cover", "caption", "threads"):
+            self._require_no_pending_revision(manifest, stage_name)
         if cover_hash is not None:
             record = (manifest.get("artifacts") or {}).get("cover")
             current_hash = record.get("sha256") if isinstance(record, dict) else None
@@ -2649,6 +2657,7 @@ class ControlledPipeline:
         if manifest.get("status") != "THREADS_BEKLIYOR":
             raise InvalidTransition("Threads atlama yalnız Threads inceleme aşamasında kullanılabilir.")
         self._require_no_pending_revision(manifest, "threads")
+        self._require_no_pending_revision(manifest, "caption")
         package = self._load_verified_qa_package(session_id, manifest)
         qa_state = package[1] if package is not None else None
         status = (qa_state or {}).get("social_asset_status") or {}
@@ -2669,6 +2678,8 @@ class ControlledPipeline:
         if manifest.get("status") != "KAPAK_BEKLIYOR":
             raise InvalidTransition("Kapak atlama yalnız kapak onay aşamasında kullanılabilir.")
         self._require_no_pending_revision(manifest, "cover")
+        self._require_no_pending_revision(manifest, "caption")
+        self._require_no_pending_revision(manifest, "threads")
         package = self._load_verified_qa_package(session_id, manifest)
         if package is None or not self._qa_state_passed(package[1]):
             raise SessionError("Güncel çekirdek QA paketi doğrulanamadı; kapak atlanamaz.")
@@ -2701,6 +2712,8 @@ class ControlledPipeline:
         log = self._log(log)
         manifest = self.store.read(session_id)
         self._require_controlled(manifest)
+        for stage_name in ("cover", "caption", "threads"):
+            self._require_no_pending_revision(manifest, stage_name)
         if manifest["status"] == "E_KUYRUKTA":
             manifest = self.store.transition(session_id, manifest["revision"], "E_CALISIYOR")
         elif manifest["status"] != "E_CALISIYOR":
