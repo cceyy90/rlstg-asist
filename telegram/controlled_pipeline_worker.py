@@ -701,6 +701,7 @@ def _send_cover_titles(chat_id, package, session_id, store=None,
         if len(pick.encode("utf-8")) > 64:
             continue
         rows.append([{"text": f"{index + 1}. başlığı seç", "callback_data": pick}])
+    rows.append([_button("✍️ Başlığı kendim yazacağım", "cov_title_manual", session_id)])
     rows.append([_button("🤖 Notla yeniden hazırla", "cover_ai", session_id)])
     _tracked_send(
         chat_id, _cover_titles_text(package),
