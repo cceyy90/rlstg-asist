@@ -1419,8 +1419,11 @@ def test_register_artifacts_atomic_commits_complete_package_and_clears_owned_rev
     first.write_text('{"caption":"ready"}', encoding="utf-8")
     second.write_text('{"threads":"ready"}', encoding="utf-8")
 
+    feedback = store.update_stage_feedback(
+        session["session_id"], session["revision"], "caption", "Yeni caption",
+    )
     requested = store.request_stage_revision(
-        session["session_id"], session["revision"], "caption",
+        session["session_id"], feedback["revision"], "caption",
         task_id="caption-task-1", kind="caption_manual",
     )
     committed = store.register_artifacts_atomic(
@@ -1428,6 +1431,7 @@ def test_register_artifacts_atomic_commits_complete_package_and_clears_owned_rev
         {"caption_state": first, "threads_state": second},
         input_hash=session["input_hash"],
         stages=["caption"], stage_owner="caption-task-1",
+        clear_feedback_stages=["caption"],
     )
 
     assert committed["revision"] == requested["revision"] + 1
@@ -1438,6 +1442,7 @@ def test_register_artifacts_atomic_commits_complete_package_and_clears_owned_rev
         second.read_bytes(),
     ).hexdigest()
     assert "caption" not in committed["metadata"].get("pending_revisions", {})
+    assert "caption" not in committed["metadata"].get("stage_feedback", {})
 
 
 def test_register_artifacts_atomic_rejects_stale_revision_without_partial_manifest_update(tmp_path):
