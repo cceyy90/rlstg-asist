@@ -2505,11 +2505,28 @@ def _qa_regeneration_loop(router, video_state, fact_state, editorial_state, reel
             caption_state, threads_state, sure_saniye, log, duo_plan, duo_script,
             ton, kullanici_notu=kullanici_notu, social_provenance=social_provenance,
         )
+        # AUTO-only recovery: retry Final QA once for transient provider errors.
+        # The success path remains one call; no script/TTS/render stage is repeated.
+        qa_retry_attempted = (
+            isinstance(qa_state, dict)
+            and qa_state.get("qa_unavailable") is True
+            and qa_state.get("qa_error_type") in {"api_error", "empty_response"}
+        )
+        if qa_retry_attempted:
+            log("♻️ Final QA geçici erişim/boş yanıt hatası verdi; yalnız QA bir kez yeniden deneniyor.")
+            qa_state, _ = _qa_calistir(
+                router, video_state, fact_state, editorial_state, reels_state,
+                caption_state, threads_state, sure_saniye, log, duo_plan, duo_script,
+                ton, kullanici_notu=kullanici_notu, social_provenance=social_provenance,
+            )
         qa_state = _otv_qa_zorla(qa_state, reels_state, caption_state, threads_state, fact_state, log)
         if not isinstance(qa_state, dict):
             qa_state = _object_state_or_empty(qa_state)
         qa_state = dict(qa_state)
         qa_state.setdefault("social_asset_provenance", social_provenance)
+        if qa_retry_attempted:
+            qa_state["qa_retry_attempted"] = True
+            qa_state["qa_retry_recovered"] = not bool(qa_state.get("qa_unavailable"))
         if fallback_valid:
             qa_state["narration_quality_status"] = "fallback_selected"
             qa_state["quality_warning"] = "Normal Critic kalite eşiği geçilmedi; bağımsız kurtarma ile güvenli fallback seçildi."
