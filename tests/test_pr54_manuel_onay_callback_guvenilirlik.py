@@ -50,6 +50,7 @@ from _kurgu_kapak import (  # noqa: E402
 )
 
 CHAT_ID = 42
+USER_ID = 1001
 
 
 # --- Ortam: gerçek kuyruk/manifest + sahte Telegram/model sınırları ---------
@@ -72,12 +73,13 @@ class Ortam:
         self.mesajlar.append({"chat": chat, "text": str(text), "ek": ek})
         return {"message_id": 9000 + len(self.mesajlar)}
 
-    def bas(self, data, *, message_id):
+    def bas(self, data, *, message_id, user_id=USER_ID):
         """Kullanıcı gerçek inline düğmeye basar."""
         vds_bot._controlled_callback({
             "id": f"cb-{uuid.uuid4().hex[:8]}",
             "data": data,
-            "message": {"message_id": message_id, "chat": {"id": CHAT_ID}},
+            "from": {"id": user_id},
+            "message": {"message_id": message_id, "chat": {"id": CHAT_ID, "type": "group"}},
         })
 
     def son_cevap(self):
@@ -140,7 +142,7 @@ def _metin_oturumu(store, root, *, variant="f3"):
     flow = ControlledPipeline(store)
     session = flow.create_session(
         CHAT_ID, source, sure_saniye=60, production_notes=f"İlk not {variant}",
-        content_tone="dengeli", reserve_bytes=0,
+        content_tone="dengeli", owner_user_id=USER_ID, reserve_bytes=0,
     )
     sid = session["session_id"]
     session = store.transition(sid, session["revision"], "A_CALISIYOR")
@@ -233,6 +235,8 @@ def _prompt_id(ortam, sid):
 def _notu_gonder(ortam, sid, *, metin, prompt_id, message_id=611):
     assert vds_bot._controlled_text_input(CHAT_ID, {
         "message_id": message_id, "text": metin,
+        "from": {"id": USER_ID},
+        "chat": {"id": CHAT_ID, "type": "group"},
         "reply_to_message": {"message_id": prompt_id, "from": {"is_bot": True}},
     }) is True
 
