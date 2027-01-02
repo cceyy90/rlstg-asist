@@ -50,6 +50,7 @@ from _kurgu_kapak import (  # noqa: E402
 )
 
 CHAT_ID = 42
+USER_ID = 1001
 
 
 # --- Ortam: gerçek kuyruk/manifest + sahte Telegram/model sınırları ---------
@@ -72,12 +73,13 @@ class Ortam:
         self.mesajlar.append({"chat": chat, "text": str(text), "ek": ek})
         return {"message_id": 9000 + len(self.mesajlar)}
 
-    def bas(self, data, *, message_id):
+    def bas(self, data, *, message_id, user_id=USER_ID):
         """Kullanıcı gerçek inline düğmeye basar."""
         vds_bot._controlled_callback({
             "id": f"cb-{uuid.uuid4().hex[:8]}",
             "data": data,
-            "message": {"message_id": message_id, "chat": {"id": CHAT_ID}},
+            "from": {"id": user_id},
+            "message": {"message_id": message_id, "chat": {"id": CHAT_ID, "type": "group"}},
         })
 
     def son_cevap(self):
@@ -140,7 +142,7 @@ def _metin_oturumu(store, root, *, variant="f3"):
     flow = ControlledPipeline(store)
     session = flow.create_session(
         CHAT_ID, source, sure_saniye=60, production_notes=f"İlk not {variant}",
-        content_tone="dengeli", reserve_bytes=0,
+        content_tone="dengeli", owner_user_id=USER_ID, reserve_bytes=0,
     )
     sid = session["session_id"]
     session = store.transition(sid, session["revision"], "A_CALISIYOR")
@@ -233,6 +235,8 @@ def _prompt_id(ortam, sid):
 def _notu_gonder(ortam, sid, *, metin, prompt_id, message_id=611):
     assert vds_bot._controlled_text_input(CHAT_ID, {
         "message_id": message_id, "text": metin,
+        "from": {"id": USER_ID},
+        "chat": {"id": CHAT_ID, "type": "group"},
         "reply_to_message": {"message_id": prompt_id, "from": {"is_bot": True}},
     }) is True
 
@@ -703,3 +707,111 @@ def test_c2_eski_gorev_kapanis_kontrolu_yeni_markeri_silemez(ortam, monkeypatch)
     assert refreshed["metadata"]["pending_revisions"]["script"]["task_id"] == "tg_man_yeni"
     assert ortam.store.read(sid)["metadata"]["pending_revisions"]["script"]["task_id"] == "tg_man_yeni"
 
+
+
+def test_pr65_callback_from_non_owner_cannot_approve_manual_session(ortam):
+    _flow, sid = _metin_oturumu(ortam.store, ortam.kok)
+    manifest = ortam.store.read(sid)
+    token = manifest["artifacts"]["script_checkpoint"]["sha256"][:16]
+
+    ortam.bas(
+        f"ctl:script_ok:{sid}:{token}", message_id=610, user_id=USER_ID + 1,
+    )
+
+    after = ortam.store.read(sid)
+    assert after["status"] == "METIN_ONAYI_BEKLIYOR"
+    assert "text" not in after["approvals"]
+    assert ortam.gorevler(sid) == []
+    assert "başlatan kullanıcı" in ortam.son_cevap().lower()
+
+
+def test_pr65_non_owner_text_reply_does_not_consume_manual_input(ortam):
+    _flow, sid = _metin_oturumu(ortam.store, ortam.kok)
+    manifest = ortam.store.read(sid)
+    waiting = ortam.store.set_interaction_state(
+        sid, manifest["revision"], "script_manual", prompt_message_id=777,
+    )
+
+    consumed = vds_bot._controlled_text_input(CHAT_ID, {
+        "message_id": 778,
+        "text": "Başka kullanıcının metni",
+        "from": {"id": USER_ID + 1},
+        "chat": {"id": CHAT_ID, "type": "group"},
+        "reply_to_message": {"message_id": 777, "from": {"is_bot": True}},
+    })
+
+    assert consumed is False
+    current = ortam.store.read(sid)
+    assert current["revision"] == waiting["revision"]
+    assert current["metadata"]["awaiting_input"] == "script_manual"
+    assert ortam.gorevler(sid) == []
+
+
+def test_pr65_stale_session_expiry_preserves_queued_manual_scheduler_task(ortam):
+    _flow, sid = _metin_oturumu(ortam.store, ortam.kok)
+    manifest = ortam.store.read(sid)
+    old = time.time() - 3 * 24 * 60 * 60
+    manifest["last_user_activity_at"] = old
+    from core.session_manifest import _atomic_json
+    _atomic_json(ortam.store._manifest_path(sid), manifest)
+    ortam.scheduler.enqueue(
+        task_id="pr65-queued-manual",
+        session_id=sid,
+        chat_id=CHAT_ID,
+        mode="MANUEL",
+        stage="B",
+    )
+
+    expired = vds_bot._expire_stale_controlled_sessions()
+
+    assert sid not in expired
+    assert ortam.store.read(sid)["status"] == "METIN_ONAYI_BEKLIYOR"
+
+
+def test_pr65_idle_manual_session_expires_via_safe_cleanup_caller(ortam):
+    _flow, sid = _metin_oturumu(ortam.store, ortam.kok)
+    manifest = ortam.store.read(sid)
+    old = time.time() - 3 * 24 * 60 * 60
+    manifest["last_user_activity_at"] = old
+    from core.session_manifest import _atomic_json
+    _atomic_json(ortam.store._manifest_path(sid), manifest)
+
+    expired = vds_bot._expire_stale_controlled_sessions()
+
+    assert sid in expired
+    assert ortam.store.read(sid)["status"] == "SURESI_DOLDU"
+
+
+def test_pr65_initial_mode_button_is_bound_to_original_message_sender(ortam, monkeypatch):
+    monkeypatch.setattr(vds_bot, "PENDING", {})
+    monkeypatch.setattr(
+        vds_bot, "parse_message",
+        lambda _message, _update_id: {
+            "type": "video", "note": "", "file_size": 10,
+            "filename": "input.mp4", "file_id": "file-1",
+        },
+    )
+    monkeypatch.setattr(vds_bot, "_pending_kaydet", lambda _uid, _record: True)
+    update_id = 912345
+    vds_bot.mesaj_isle({
+        "update_id": update_id,
+        "message": {
+            "chat": {"id": CHAT_ID, "type": "group"},
+            "from": {"id": USER_ID},
+            "text": "",
+        },
+    })
+
+    vds_bot.buton_isle({
+        "id": "foreign-selection",
+        "from": {"id": USER_ID + 1},
+        "data": f"manual:dengeli:{update_id}",
+        "message": {
+            "message_id": 1234,
+            "chat": {"id": CHAT_ID, "type": "group"},
+        },
+    })
+
+    assert str(update_id) in vds_bot.PENDING
+    assert ortam.scheduler.snapshot()["queued_manual"] == 0
+    assert "gönderen kullanıcı" in ortam.son_cevap().lower()

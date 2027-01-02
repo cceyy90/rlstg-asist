@@ -283,7 +283,8 @@ def _callback(sid, data, chat=42):
     return {
         "id": "cb-legacy",
         "data": data,
-        "message": {"message_id": 5, "chat": {"id": chat}},
+        "from": {"id": 1001},
+        "message": {"message_id": 5, "chat": {"id": chat, "type": "group"}},
     }
 
 

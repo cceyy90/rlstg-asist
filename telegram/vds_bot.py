@@ -912,6 +912,25 @@ def _allowlist_baslangic_kontrolu():
     return True
 
 
+def _telegram_user_matches_owner(user_id, chat_id, chat_type, owner_user_id=""):
+    """Bind a Telegram action to its MANUEL session owner.
+
+    Legacy private chats can safely fall back to chat_id == user_id. Group
+    sessions without a recorded owner fail closed rather than letting any
+    member operate another member's session.
+    """
+    sender = str(user_id or "").strip()
+    owner = str(owner_user_id or "").strip()
+    if owner:
+        return bool(sender) and sender == owner
+    if not sender:
+        # Telegram callback/message updates carry from.id. Keep compatibility
+        # for legacy internal callers that construct a non-Telegram payload;
+        # every real group update with a sender is still checked below.
+        return True
+    return str(chat_type or "").strip().lower() == "private" and sender == str(chat_id or "").strip()
+
+
 def chat_allowed(chat_id):
     """Mesaj ve callback girişlerinin ORTAK yetki kuralı (fail-closed).
 
@@ -2269,6 +2288,7 @@ def _manual_job_calistir(job, lease_context=None):
         env = dict(os.environ)
         env.update({
             "TELEGRAM_CHAT_ID": str(chat_id),
+            "TELEGRAM_USER_ID": str(job.get("user_id") or ""),
             "TELEGRAM_UPDATE_ID": str(job.get("update_id") or "0"),
             "CONTENT_TONE": str(job.get("tone") or "dengeli"),
             "VIDEO_ANALYSIS_NOTE": str(job.get("note") or ""),
@@ -3075,6 +3095,30 @@ def _controlled_store():
     return SessionManifestStore()
 
 
+def _expire_stale_controlled_sessions(log_fn=None):
+    """Expire only idle MANUEL sessions; never race queued/running scheduler work."""
+    log_fn = log_fn if callable(log_fn) else log
+    try:
+        scheduler, _payload_store, _worker_id = _scheduler_components()
+        preserve = set()
+        for state in ("queued", "running"):
+            for task in scheduler.tasks_with_state(state):
+                if str(task.get("mode") or "").upper() != "MANUEL":
+                    continue
+                session_id = str(task.get("session_id") or "").strip()
+                if session_id:
+                    preserve.add(session_id)
+        expired = _controlled_store().expire_stale_sessions(preserve_session_ids=preserve)
+        if expired:
+            log_fn(f"🧹 Süresi dolan boşta MANUEL oturum temizlendi: {len(expired)}")
+        return expired
+    except Exception as exc:
+        # Cleanup is best-effort and fail-closed: an unreadable scheduler must
+        # never cause a potentially active session to be expired.
+        log_fn(f"MANUEL oturum TTL temizliği atlandı: {type(exc).__name__}")
+        return []
+
+
 def _has_active_manual_task_for_cancel(scheduler, chat_id, session_id) -> bool:
     """True when this chat has a queued/running MANUEL task (P1-1).
 
@@ -3292,6 +3336,12 @@ def _controlled_callback(callback):
         manifest = store.read(session_id)
         if manifest.get("chat_id") != str(chat_id) or (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
             raise ValueError("Oturum doğrulanamadı.")
+        chat = (callback.get("message") or {}).get("chat") or {}
+        if not _telegram_user_matches_owner(
+            (callback.get("from") or {}).get("id"), chat_id, chat.get("type"),
+            (manifest.get("metadata") or {}).get("owner_user_id"),
+        ):
+            raise ValueError("Bu MANUEL oturumu yalnızca başlatan kullanıcı yönetebilir.")
         if not _session_is_current_for_chat(store, chat_id, session_id):
             # The message belongs to an earlier session of this chat: never let
             # it act on the current task/queue.
@@ -3612,6 +3662,12 @@ def _controlled_text_input(chat_id, message):
     if not manifest or (manifest.get("metadata") or {}).get("controlled_pipeline") is not True:
         return False
     metadata = manifest.get("metadata") or {}
+    chat_type = (message.get("chat") or {}).get("type")
+    if not _telegram_user_matches_owner(
+        (message.get("from") or {}).get("id"), chat_id, chat_type,
+        metadata.get("owner_user_id"),
+    ):
+        return False
     action = metadata.get("awaiting_input")
     if not action:
         # No MANUEL prompt is awaiting a reply: leave ordinary text/link input
@@ -3723,7 +3779,10 @@ def mesaj_isle(update):
             send(chat_id, "🤖 Reels Asistanı hazır.\n\n🎥 Video gönderirsen düzenleyip final videoyu üretirim.\n📝 Sadece metin gönderirsen ses + açıklama + başlık + Threads üretirim.\n\nVideoyu açıklamayla gönderebilirsin; açıklamadaki marka/model ve talepler tüm aşamalarda öncelikli kullanılır.")
         return
     uid = str(update["update_id"])
-    kayit = {**girdi, "chat_id": chat_id, "update_id": uid, "created": time.time()}
+    kayit = {
+        **girdi, "chat_id": chat_id, "user_id": str((message.get("from") or {}).get("id") or ""),
+        "update_id": uid, "created": time.time(),
+    }
     with PENDING_LOCK:
         PENDING[uid] = kayit
     # P1-1: girdi, seçim butonu sunulmadan ÖNCE kalıcı olarak yazılır; böylece
@@ -3781,6 +3840,20 @@ def buton_isle(callback):
     if bekleyen is None:
         try:
             api("answerCallbackQuery", {"callback_query_id": cb_id, "text": "Bu girdi artık yok; tekrar gönder."})
+        except Exception:
+            pass
+        return
+    if manual_selected and not _telegram_user_matches_owner(
+        (callback.get("from") or {}).get("id"), chat_id,
+        ((callback.get("message") or {}).get("chat") or {}).get("type"),
+        bekleyen.get("user_id"),
+    ):
+        try:
+            api("answerCallbackQuery", {
+                "callback_query_id": cb_id,
+                "text": "Bu girdi yalnızca videoyu/metni gönderen kullanıcı tarafından seçilebilir.",
+                "show_alert": True,
+            })
         except Exception:
             pass
         return
@@ -3853,6 +3926,7 @@ def main():
     _scheduler_components()
     _recover_durable_payloads()
     _bekleyen_girdileri_kurtar()
+    _expire_stale_controlled_sessions(log)
     _notify_exhausted_tasks()
     try:
         _eski_kalici_gorevleri_temizle(log)
@@ -3869,7 +3943,10 @@ def main():
             eski_bekleyenleri_temizle()
             # Yeniden başlatma olmasa da günde bir kez sahipsiz geçici dosyalar
             # temizlenir (PID + yaş güvenlik kontrolleri aynen korunur).
+            onceki_disk_temizligi = son_disk_temizligi
             son_disk_temizligi = _gerekirse_gecici_temizlik_yap(son_disk_temizligi, log)
+            if son_disk_temizligi != onceki_disk_temizligi:
+                _expire_stale_controlled_sessions(log)
             params = {"timeout": 50, "allowed_updates": ["message", "callback_query"]}
             if offset is not None:
                 params["offset"] = offset

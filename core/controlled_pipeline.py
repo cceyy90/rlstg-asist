@@ -315,6 +315,21 @@ class ControlledPipeline:
             raise SessionError(f"Artifact hash doğrulaması başarısız: {name}")
         return self._session_dir(manifest["session_id"]) / record["path"]
 
+    def _verified_render_audio_path(self, manifest: dict[str, Any]) -> Path:
+        """Verify the hash-bound WAV is non-empty without an extra decode pass.
+
+        WAV duration/voice-to-video ratio is already measured and gated when
+        TTS is created; render preflight only repeats the cheap artifact/hash
+        check and rejects an impossible empty file.
+        """
+        path = self._artifact_path(manifest, "tts_audio")
+        try:
+            if not path.is_file() or path.stat().st_size <= 0:
+                raise SessionError("Onaylı TTS ses dosyası boş veya eksik; render başlatılmadı.")
+        except OSError as exc:
+            raise SessionError("Onaylı TTS ses dosyasının boyutu doğrulanamadı.") from exc
+        return path
+
     def _load_json(self, session_id: str, name: str) -> Any:
         manifest = self.store.read(session_id)
         path = self._artifact_path(manifest, name)
@@ -746,6 +761,7 @@ class ControlledPipeline:
         production_notes: str = "",
         legacy_voice: str = "Autonoe",
         dikey_kompozisyon: bool = False,
+        owner_user_id: str | int = "",
         reserve_bytes: int,
     ) -> dict[str, Any]:
         if float(sure_saniye) <= 0:
@@ -762,6 +778,8 @@ class ControlledPipeline:
             "legacy_voice": str(legacy_voice or "Autonoe"),
             "dikey_kompozisyon": bool(dikey_kompozisyon),
         }
+        if str(owner_user_id or "").strip():
+            metadata["owner_user_id"] = str(owner_user_id).strip()
         return self.store.create_session(
             chat_id, source_path=source_path, metadata=metadata,
             reserve_bytes=reserve_bytes,
@@ -2829,7 +2847,7 @@ class ControlledPipeline:
             threads_state = self._load_json(session_id, "threads_state")
             qa_state = self._load_json(session_id, "qa_state")
             context = self._load_json(session_id, "production_context")
-            audio_path = self._artifact_path(manifest, "tts_audio")
+            audio_path = self._verified_render_audio_path(manifest)
             state = {
                 "content_tone": context.get("content_tone", "dengeli"),
                 "kullanici_notu": context.get("production_notes", ""),

@@ -301,7 +301,7 @@ def test_bot_cov_ok_success_stale_other_chat_and_legacy_cover_ok(tmp_path, monke
     monkeypatch.setattr(vds_bot, "edit", lambda _c, _m, text, **_k: edits.append(text))
     monkeypatch.setattr(vds_bot, "_enqueue_manual_task", lambda *a, **k: queued.append((a, k)))
     monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
-    base = {"id": "cb", "message": {"message_id": 5, "chat": {"id": 42}}}
+    base = {"id": "cb", "from": {"id": 1001}, "message": {"message_id": 5, "chat": {"id": 42, "type": "group"}}}
     # Eski token: önce core stub bile çağrılmadan bot reddeder.
     vds_bot._controlled_callback({**base, "data": f"ctl:cov_ok:{sid}:{'0' * 16}"})
     assert queued == [] and "eski" in responses[-1][1].get("text", "").lower()
@@ -317,7 +317,8 @@ def test_bot_cov_ok_success_stale_other_chat_and_legacy_cover_ok(tmp_path, monke
     responses.clear()
     vds_bot._controlled_callback({
         "id": "cb2", "data": f"ctl:cov_ok:{sid}:{digest[:16]}",
-        "message": {"message_id": 5, "chat": {"id": 43}},
+        "from": {"id": 1001},
+        "message": {"message_id": 5, "chat": {"id": 43, "type": "group"}},
     })
     assert queued == []
 
@@ -343,7 +344,7 @@ def test_bot_cov_pick_enqueues_with_full_cover_hash(tmp_path, monkeypatch):
     vds_bot._controlled_callback({
         "id": "pick",
         "data": f"ctl:cov_pick:{sid}:{digest[:16]}:3",
-        "message": {"message_id": 9, "chat": {"id": 42}},
+        "from": {"id": 1001}, "message": {"message_id": 9, "chat": {"id": 42, "type": "group"}},
     })
     assert queued[0][0][2:4] == ("C", "cover_pick")
     assert queued[0][1]["note"] == "3"
@@ -391,7 +392,7 @@ def test_bot_default_title_pick_finalizes_and_enqueues_render(tmp_path, monkeypa
     vds_bot._controlled_callback({
         "id": "pick0",
         "data": f"ctl:cov_pick:{sid}:{digest[:16]}:0",
-        "message": {"message_id": 11, "chat": {"id": 42}},
+        "from": {"id": 1001}, "message": {"message_id": 11, "chat": {"id": 42, "type": "group"}},
     })
     after = store.read(sid)
     assert after["status"] == "E_KUYRUKTA"
@@ -404,7 +405,8 @@ def test_bot_default_title_pick_finalizes_and_enqueues_render(tmp_path, monkeypa
     vds_bot._controlled_callback({
         "id": "pick0b",
         "data": f"ctl:cov_pick:{sid}:{digest[:16]}:0",
-        "message": {"message_id": 11, "chat": {"id": 42}},
+        "from": {"id": 1001},
+        "message": {"message_id": 11, "chat": {"id": 42, "type": "group"}},
     })
     assert queued == []
     assert store.read(sid)["status"] == "E_KUYRUKTA"
