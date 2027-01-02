@@ -149,7 +149,8 @@ class ControlledPipeline:
         )
         if not isinstance(previous, dict):
             return qa_state
-        current = dict(qa_state.get("social_asset_status") or {})
+        raw_current = qa_state.get("social_asset_status")
+        current = dict(raw_current) if isinstance(raw_current, dict) else {}
         for asset, state in (
             ("caption", caption_state), ("threads", threads_state),
         ):
