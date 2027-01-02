@@ -3840,7 +3840,7 @@ def buton_isle(callback):
         except Exception:
             pass
         return
-    if not _telegram_user_matches_owner(
+    if manual_selected and not _telegram_user_matches_owner(
         (callback.get("from") or {}).get("id"), chat_id,
         ((callback.get("message") or {}).get("chat") or {}).get("type"),
         bekleyen.get("user_id"),
