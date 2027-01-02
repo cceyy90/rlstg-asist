@@ -1294,6 +1294,12 @@ class ControlledPipeline:
             approvals.pop("cover", None)
             approvals.pop("cover_visual", None)
             metadata = dict(current.get("metadata") or {})
+            pending = metadata.get("pending_revisions") or {}
+            pending_cover = pending.get("cover") if isinstance(pending, dict) else None
+            if isinstance(pending_cover, dict) and pending_cover and str(
+                pending_cover.get("task_id") or "",
+            ) != str(stage_owner or ""):
+                raise RevisionConflict("Kapak revision ownership changed before package commit.")
             metadata.pop("cover_preview_delivery", None)
             metadata["cover_preview_gate_version"] = self._COVER_PREVIEW_GATE_VERSION
             if feedback_note:

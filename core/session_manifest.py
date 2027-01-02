@@ -1071,6 +1071,14 @@ class SessionManifestStore:
                 raise RevisionConflict("Artifact farklı input_hash ile üretildi.")
             for record in records.values():
                 record["input_hash"] = actual_input_hash
+            if clean_stages:
+                pending = (manifest.get("metadata") or {}).get("pending_revisions") or {}
+                for stage in clean_stages:
+                    entry = pending.get(stage) if isinstance(pending, dict) else None
+                    if isinstance(entry, dict) and entry and str(entry.get("task_id") or "") != clean_owner:
+                        raise RevisionConflict(
+                            f"{stage} revision ownership changed before atomic package commit.",
+                        )
             manifest.setdefault("artifacts", {}).update(records)
             approval_map = manifest.setdefault("approvals", {})
             for approval in clean_approvals:
