@@ -1449,6 +1449,7 @@ class ControlledPipeline:
                 return {
                     "manifest": manifest, "qa_pass": True, "threads_review": True,
                     "threads_quarantined": threads_quarantined,
+                    "caption_state": self._load_json(session_id, "caption_state"),
                     "threads_state": self._load_json(session_id, "threads_state"),
                     "qa_state": recovered_qa,
                 }
@@ -1643,6 +1644,7 @@ class ControlledPipeline:
             return {
                 "manifest": manifest, "qa_pass": True, "threads_review": True,
                 "threads_quarantined": threads_quarantined,
+                "caption_state": caption_state,
                 "threads_state": threads_state, "qa_state": qa_state,
             }
         except Exception as exc:
