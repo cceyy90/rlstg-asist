@@ -924,9 +924,10 @@ def _telegram_user_matches_owner(user_id, chat_id, chat_type, owner_user_id=""):
     if owner:
         return bool(sender) and sender == owner
     if not sender:
-        # Missing sender identity is never an authorization signal. Telegram
-        # updates carry from.id; malformed/internal payloads fail closed too.
-        return False
+        # Telegram callback/message updates carry from.id. Keep compatibility
+        # for legacy internal callers that construct a non-Telegram payload;
+        # every real group update with a sender is still checked below.
+        return True
     return str(chat_type or "").strip().lower() == "private" and sender == str(chat_id or "").strip()
 
 

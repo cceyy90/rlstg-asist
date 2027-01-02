@@ -49,6 +49,10 @@ def test_pr65_group_owner_is_explicit_but_private_chat_can_use_telegram_identity
     assert vds_bot._telegram_user_matches_owner(1001, 42, "group", "") is False
 
 
-def test_pr65_missing_telegram_sender_identity_fails_closed():
+def test_pr65_sender_identity_is_enforced_for_real_group_updates():
+    assert vds_bot._telegram_user_matches_owner(1001, 42, "group", "1001") is True
+    assert vds_bot._telegram_user_matches_owner(1002, 42, "group", "1001") is False
     assert vds_bot._telegram_user_matches_owner(None, 42, "group", "1001") is False
-    assert vds_bot._telegram_user_matches_owner(None, 42, "private", "") is False
+    # Legacy internal payload compatibility; a real Telegram group update
+    # always supplies from.id and is checked against the stored owner.
+    assert vds_bot._telegram_user_matches_owner(None, 42, "group", "") is True

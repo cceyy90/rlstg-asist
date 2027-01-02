@@ -310,7 +310,7 @@ def test_threads_ok_callback_approves_and_enqueues_cover_prepare(monkeypatch):
     digest = "d" * 64
     manifest = {
         "session_id": sid, "revision": 6, "chat_id": "42", "status": "THREADS_BEKLIYOR",
-        "metadata": {"controlled_pipeline": True},
+        "metadata": {"controlled_pipeline": True, "owner_user_id": "1001"},
         "artifacts": {"threads_state": {"sha256": digest}},
     }
     approved = []
