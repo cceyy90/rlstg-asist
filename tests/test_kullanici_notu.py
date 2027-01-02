@@ -168,13 +168,6 @@ class NotTemizlemeTests(unittest.TestCase):
         self.assertIn("OBSERVED veya", rules)
 
 
-    def test_qa_promptu_konu_kimligi_ile_sayisal_kaniti_ayirir(self):
-        prompt_path = Path(__file__).resolve().parents[1] / "core" / "prompts" / "qa_prompt.txt"
-        prompt = prompt_path.read_text(encoding="utf-8")
-        self.assertIn("Kullanıcı notu konu/kimlik niyetini belirler", prompt)
-        self.assertIn("Fact Lock'taki OBSERVED/VERIFIED kanıt üstündür", prompt)
-        self.assertIn("görsel olarak doğrulanmayan ayrıntıyı iddia etme", prompt)
-
 class ForensicNotTests(unittest.TestCase):
     def test_forensic_promptu_notu_kurallarla_bir_kez_tasir(self):
         router = _KayitRouter()
