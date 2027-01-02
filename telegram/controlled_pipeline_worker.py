@@ -966,19 +966,7 @@ def _main():
                     "❌ Manuel kapak başlığı QA kontrolünden geçmedi; önceki kapak korundu. Önceki görseli yeniden onaylayabilir veya yeni başlık gönderebilirsin.",
                     None, stage_key,
                 )
-                try:
-                    previous = flow.cover_review_package(session_id)
-                    _send_cover_and_record(
-                        flow, chat_id,
-                        {"cover": previous["cover"], "manifest": previous["manifest"]},
-                        session_id, store=store,
-                    )
-                except Exception:
-                    _tracked_send(
-                        chat_id, "Önceki kapak paketi yeniden gösterilemedi; kapağı notla yeniden hazırlatabilirsin.",
-                        {"inline_keyboard": [[_button("🤖 Kapak için yeni not gönder", "cover_ai", session_id)]]},
-                        stage_key,
-                    )
+                _send_cover_and_record(flow, chat_id, result, session_id, store=store)
             else:
                 _send_cover_and_record(flow, chat_id, result, session_id, store=store)
             return
