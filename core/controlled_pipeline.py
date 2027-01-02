@@ -1894,7 +1894,7 @@ class ControlledPipeline:
         caption_state, candidate_threads = pipeline_core._otv_sosyal_kilitle(
             reels_state, caption_state, candidate_threads, fact_state, log,
         )
-        if not str((candidate_threads or {}).get("threads_aciklamasi") or "").strip():
+        if manual_threads_candidate and not str((candidate_threads or {}).get("threads_aciklamasi") or "").strip():
             raise SessionError("Yeni Threads metni ÖTV kilidi sonrasında boş kaldı; önceki metin korundu.")
         social_provenance = {
             "caption": (
