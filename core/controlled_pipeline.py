@@ -1976,9 +1976,16 @@ class ControlledPipeline:
         statuses = qa_state.get("social_asset_status")
         if not isinstance(statuses, dict):
             return []
+        previous_caption = previous_caption if isinstance(previous_caption, dict) else {}
+        previous_threads = previous_threads if isinstance(previous_threads, dict) else {}
+        caption_text = str(previous_caption.get("reels_aciklamasi") or "").strip()
+        caption_tags = previous_caption.get("reels_hashtagleri") or []
         previous = {
-            "caption": str((previous_caption or {}).get("reels_aciklamasi") or "").strip(),
-            "threads": str((previous_threads or {}).get("threads_aciklamasi") or "").strip(),
+            "caption": bool(
+                caption_text
+                or (isinstance(caption_tags, list) and any(str(tag).strip() for tag in caption_tags))
+            ),
+            "threads": bool(str(previous_threads.get("threads_aciklamasi") or "").strip()),
         }
         return [
             asset for asset in ("caption", "threads")
