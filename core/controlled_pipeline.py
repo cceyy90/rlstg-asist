@@ -1528,21 +1528,19 @@ class ControlledPipeline:
             )
             qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
 
+            pending_social = {"caption": set(), "threads": set()}
+            pipeline_core._qa_sosyal_retleri_guncelle(
+                pending_social, qa_state, qa_state["regeneration_targets"],
+            )
+            qa_state, caption_state, threads_state = (
+                pipeline_core._qa_sosyal_karantinayi_uygula(
+                    qa_state, pending_social, caption_state, threads_state,
+                )
+            )
+            reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(
+                reels_state, qa_state,
+            )
             qa_pass = self._qa_state_passed(qa_state)
-            if qa_pass:
-                pending_social = {"caption": set(), "threads": set()}
-                pipeline_core._qa_sosyal_retleri_guncelle(
-                    pending_social, qa_state, qa_state["regeneration_targets"],
-                )
-                qa_state, caption_state, threads_state = (
-                    pipeline_core._qa_sosyal_karantinayi_uygula(
-                        qa_state, pending_social, caption_state, threads_state,
-                    )
-                )
-                reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(
-                    reels_state, qa_state,
-                )
-                qa_pass = self._qa_state_passed(qa_state)
 
             manifest = self._register_json(session_id, "reels_state", reels_state)
             manifest = self._register_json(session_id, "duo_plan", duo_plan)
