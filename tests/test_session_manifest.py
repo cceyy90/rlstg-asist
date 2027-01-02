@@ -1476,3 +1476,25 @@ def test_caption_feedback_stage_is_supported_and_clearable(tmp_path):
         session["session_id"], requested["revision"], "caption",
     )
     assert "caption" not in cleared["metadata"].get("stage_feedback", {})
+
+
+def test_register_artifacts_atomic_rejects_a_different_revision_owner(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(994)
+    session_dir = store._session_dir(session["session_id"])
+    artifact = session_dir / "caption-owner.json"
+    artifact.write_text('{"caption":"new"}', encoding="utf-8")
+    requested = store.request_stage_revision(
+        session["session_id"], session["revision"], "caption",
+        task_id="owner-one", kind="caption_manual",
+    )
+
+    with pytest.raises(RevisionConflict, match="ownership"):
+        store.register_artifacts_atomic(
+            session["session_id"], requested["revision"],
+            {"caption_state": artifact}, stages=["caption"],
+            stage_owner="owner-two",
+        )
+    current = store.read(session["session_id"])
+    assert "caption_state" not in current["artifacts"]
+    assert current["metadata"]["pending_revisions"]["caption"]["task_id"] == "owner-one"
