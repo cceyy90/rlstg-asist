@@ -58,6 +58,9 @@ ERROR_STATES = frozenset({"HATA_KURTARILABILIR", "HATA_KALICI"})
 TERMINAL_STATES = frozenset({"TESLIM_EDILDI", "HATA_KALICI", "IPTAL", "SURESI_DOLDU"})
 MEDIA_CLEANUP_STATES = TERMINAL_STATES
 ACTIVE_WORK_STATES = frozenset({
+    # A queued stage may already have a durable scheduler lease/payload. TTL
+    # must not expire its manifest while the worker is waiting to claim it.
+    "A_KUYRUKTA", "B_KUYRUKTA", "C_KUYRUKTA", "E_KUYRUKTA",
     "A_CALISIYOR", "B_CALISIYOR", "C_CALISIYOR", "E_CALISIYOR", "GONDERILIYOR",
 })
 
@@ -1156,8 +1159,11 @@ class SessionManifestStore:
                 continue
         return recovered
 
-    def expire_stale_sessions(self, now: float | None = None) -> list[str]:
+    def expire_stale_sessions(
+        self, now: float | None = None, *, preserve_session_ids: set[str] | None = None,
+    ) -> list[str]:
         now = time.time() if now is None else float(now)
+        preserve = {str(value) for value in (preserve_session_ids or set()) if str(value)}
         expired = []
         if not self.root.exists():
             return expired
@@ -1166,6 +1172,8 @@ class SessionManifestStore:
                 continue
             try:
                 session_id = _safe_session_id(session_dir.name)
+                if session_id in preserve:
+                    continue
                 manifest = self.read(session_id)
                 if _is_terminal(manifest.get("status", "")):
                     self.cleanup_media(session_id)  # terminal yazımı sonrası çökme kurtarması
