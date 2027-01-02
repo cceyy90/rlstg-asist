@@ -748,8 +748,16 @@ def _main():
 
     if not session_id and stage == "A":
         source = Path(os.environ["CONTROLLED_SOURCE_PATH"])
+        owner_user_id = str(os.environ.get("TELEGRAM_USER_ID") or "").strip()
+        if not owner_user_id:
+            raise RuntimeError("MANUEL oturum sahibi Telegram kullanıcı kimliği bulunamadı.")
         existing = store.active_session(chat_id)
         if existing and (existing.get("metadata") or {}).get("controlled_pipeline") is True:
+            existing_owner = str((existing.get("metadata") or {}).get("owner_user_id") or "").strip()
+            if existing_owner and existing_owner != owner_user_id:
+                raise RuntimeError("Bu MANUEL oturum başka bir kullanıcı tarafından başlatılmış.")
+            if not existing_owner and str(chat_id) != owner_user_id:
+                raise RuntimeError("Eski grup oturumunun sahibi kayıtlı değil; güvenlik için yeni oturum başlat.")
             session_id = existing["session_id"]
             status = existing.get("status")
             _verify_existing_source(existing, source)
@@ -767,7 +775,7 @@ def _main():
                 chat_id, source, mime_type="video/mp4", sure_saniye=duration,
                 content_tone=os.environ.get("CONTENT_TONE", "dengeli"),
                 production_notes=os.environ.get("VIDEO_ANALYSIS_NOTE", ""),
-                legacy_voice="Autonoe", reserve_bytes=0,
+                legacy_voice="Autonoe", owner_user_id=owner_user_id, reserve_bytes=0,
             )
             session_id = session["session_id"]
     if not session_id:
