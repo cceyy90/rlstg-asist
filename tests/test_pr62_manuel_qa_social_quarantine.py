@@ -121,3 +121,18 @@ def test_pr62_manuel_qa_reddedilen_sosyal_metni_karantinaya_alir():
     assert threads == {"threads_aciklamasi": ""}
     assert state["social_asset_status"]["caption"]["status"] == "QUARANTINE_ASSET"
     assert state["social_asset_status"]["threads"]["status"] == "QUARANTINE_ASSET"
+
+def test_pr62_manuel_qa_format_fail_hedefi_acik_karantinaya_alir():
+    state = _qa(
+        overall="PASS",
+        regeneration_targets=["CAPTION_FAIL"],
+        caption_check="FAIL: caption format is invalid",
+    )
+    state, caption, threads = ControlledPipeline._quarantine_social_qa_outputs(
+        state,
+        {"reels_aciklamasi": "rejected", "reels_hashtagleri": ["#bad"]},
+        {"threads_aciklamasi": "still valid"},
+    )
+    assert caption == {"reels_aciklamasi": "", "reels_hashtagleri": []}
+    assert threads == {"threads_aciklamasi": "still valid"}
+    assert state["social_asset_status"]["caption"]["status"] == "QUARANTINE_ASSET"
