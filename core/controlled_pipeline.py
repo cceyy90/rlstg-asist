@@ -1226,7 +1226,7 @@ class ControlledPipeline:
     def _commit_cover_package(
         self, session_id: str, expected_revision: int, *, records: dict[str, dict[str, Any]],
         threads_hash: str | None, previous_qa_hash: str | None, new_qa_hash: str | None,
-        new_qa_passed: bool, feedback_note: str = "",
+        new_qa_passed: bool, feedback_note: str = "", stage_owner: str = "",
     ) -> dict[str, Any]:
         """Commit a complete new cover package in a single manifest revision.
 
@@ -1261,6 +1261,8 @@ class ControlledPipeline:
                 feedback["cover"] = feedback_note
                 metadata["stage_feedback"] = feedback
             current["metadata"] = metadata
+            if stage_owner:
+                self.store._drop_pending_revisions(current, {"cover"}, owner=stage_owner)
             current["last_user_activity_at"] = time.time()
 
         return self.store._write_update(session_id, expected_revision, mutate)
@@ -1644,7 +1646,9 @@ class ControlledPipeline:
             self._mark_recoverable(session_id, exc)
             raise
 
-    def reevaluate_cover(self, session_id: str, router, note: str, log=None) -> dict[str, Any]:
+    def reevaluate_cover(
+        self, session_id: str, router, note: str, log=None, *, task_id: str = "",
+    ) -> dict[str, Any]:
         """Regenerate only cover titles, then re-run QA against the unchanged audio."""
         log = self._log(log)
         note = str(note or "").strip()
@@ -1763,7 +1767,7 @@ class ControlledPipeline:
             session_id, manifest["revision"], records=records,
             threads_hash=threads_hash, previous_qa_hash=previous_qa_hash,
             new_qa_hash=records["qa_state"]["sha256"], new_qa_passed=True,
-            feedback_note=note,
+            feedback_note=note, stage_owner=task_id,
         )
         return {
             "manifest": updated, "qa_pass": True, "cover": cover,
@@ -2451,6 +2455,128 @@ class ControlledPipeline:
             "reels_state": candidate, "qa_state": qa_state,
             "title_approved": False, "title_changed": True,
             "selected_index": index,
+        }
+
+    def set_manual_cover_title(
+        self, session_id: str, router, text: str, log=None, *, task_id: str = "",
+    ) -> dict[str, Any]:
+        """QA an exact user-entered cover title and prepare its fresh preview."""
+        log = self._log(log)
+        note = str(text or "").strip()
+        if not note:
+            raise ValueError("Manuel kapak başlığı boş olamaz.")
+        parts = re.split(r"\\s*\\|\\s*|\\r?\\n", note, maxsplit=1)
+        upper = str(parts[0] or "").strip()
+        lower = str(parts[1] or "").strip() if len(parts) > 1 else ""
+        if not upper:
+            raise ValueError("Manuel kapak üst başlığı boş olamaz.")
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "KAPAK_BEKLIYOR":
+            raise InvalidTransition("Manuel başlık yalnız kapak onay aşamasında düzenlenebilir.")
+        self._require_no_pending_revision(manifest, "cover")
+        cover = self._verify_cover_binding(manifest)
+        self._require_cover_preview_approved(manifest, cover)
+        threads_hash_before = (
+            (manifest.get("artifacts") or {}).get("threads_state") or {}
+        ).get("sha256")
+        previous_qa_hash = (
+            (manifest.get("artifacts") or {}).get("qa_state") or {}
+        ).get("sha256")
+        manifest = self.store.update_stage_feedback(
+            session_id, manifest["revision"], "cover", note,
+        )
+        metadata = manifest.get("metadata") or {}
+        video_state = self._load_json(session_id, "video_state")
+        fact_state = self._load_json(session_id, "fact_state")
+        editorial_state = self._load_json(session_id, "editorial_state")
+        reels_state = self._load_json(session_id, "reels_state")
+        duo_plan = self._load_json(session_id, "duo_plan")
+        duo_script = self._load_json(session_id, "duo_script")
+        caption_state = self._load_json(session_id, "caption_state")
+        threads_state = self._load_json(session_id, "threads_state")
+        context = self._load_json(session_id, "production_context")
+        audio_path = self._artifact_path(manifest, "tts_audio")
+        previous_qa = self._load_json(session_id, "qa_state")
+        social_provenance = previous_qa.get("social_asset_provenance") or context.get(
+            "social_asset_provenance", {},
+        ) or {}
+        picked_title = {"ust": upper, "alt": lower, "vurgu": ""}
+        candidate = dict(reels_state) if isinstance(reels_state, dict) else {}
+        candidate["kapak_basliklari"] = [{**picked_title, "secilen": True}]
+        candidate["secilen_kapak"] = dict(picked_title)
+        candidate["kapak_secim"] = {
+            "kaynak": "manual_user", "status": "PENDING", "secilen_index": 0,
+        }
+        families = candidate.get("hook_families")
+        if isinstance(families, list) and families and isinstance(families[0], dict):
+            candidate["hook_families"] = [
+                {**families[0], "kapak_ana": upper, "kapak_alt": lower},
+                *families[1:],
+            ]
+        qa_notes = "\\n\\n".join(filter(None, [
+            str(metadata.get("production_notes") or ""),
+            "KULLANICININ MANUEL KAPAK BAŞLIĞI:\\n" + note,
+        ]))
+        qa_state, _qa_model = pipeline_core._qa_calistir(
+            router, video_state, fact_state, editorial_state, candidate,
+            caption_state, threads_state, float(metadata["sure_saniye"]), log,
+            duo_plan, duo_script, metadata.get("content_tone") or "dengeli",
+            kullanici_notu=qa_notes, social_provenance=social_provenance,
+        )
+        qa_state = pipeline_core._otv_qa_zorla(
+            qa_state, candidate, caption_state, threads_state, fact_state, log,
+        )
+        expected_mode = pipeline_core._beklenen_gercek_mod(duo_plan, duo_script)
+        qa_state = pipeline_core._solo_duo_qa_korumasini_uygula(qa_state, expected_mode, log)
+        overall, supported_targets, failing_checks = pipeline_core._qa_sonucunu_coz(
+            qa_state, candidate, float(metadata["sure_saniye"]), log,
+            str(audio_path), expected_mode=expected_mode,
+        )
+        qa_state = dict(pipeline_core._object_state_or_empty(qa_state))
+        qa_state.setdefault("social_asset_provenance", social_provenance)
+        qa_state["overall"] = overall
+        qa_state["regeneration_targets"] = (
+            supported_targets if type(supported_targets) is list
+            else ["QA_INVALID_REGENERATION_TARGETS"]
+        )
+        qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
+        if not self._qa_state_passed(qa_state):
+            return {
+                "manifest": self.store.read(session_id), "qa_pass": False,
+                "qa_state": qa_state, "cover": cover,
+                "failing_checks": failing_checks,
+                "error": "Manuel kapak başlığı QA kontrolünden geçmedi; önceki kapak korundu.",
+            }
+        candidate, qa_state = pipeline_core._kapak_qa_durumunu_uygula(candidate, qa_state)
+        if pipeline_core._kapak_qa_adayi(candidate) != picked_title:
+            return {
+                "manifest": self.store.read(session_id), "qa_pass": False,
+                "qa_state": qa_state, "cover": cover,
+                "error": "Manuel kapak başlığı doğrulanamadı; önceki kapak korundu.",
+                "failing_checks": list(failing_checks or []) + ["cover_selection_unverified"],
+            }
+        try:
+            new_cover, records = self._build_and_stage_cover_package(
+                session_id, router, manifest, log, candidate, qa_state, context,
+                feedback_note=note,
+            )
+        except SessionError as exc:
+            return {
+                "manifest": self.store.read(session_id), "qa_pass": False,
+                "qa_state": qa_state, "cover": cover, "error": str(exc),
+                "failing_checks": list(failing_checks or []) + ["cover_generation_failed"],
+            }
+        updated = self._commit_cover_package(
+            session_id, manifest["revision"], records=records,
+            threads_hash=threads_hash_before, previous_qa_hash=previous_qa_hash,
+            new_qa_hash=records["qa_state"]["sha256"], new_qa_passed=True,
+            feedback_note=note, stage_owner=task_id,
+        )
+        return {
+            "manifest": updated, "qa_pass": True, "cover": new_cover,
+            "reels_state": candidate, "qa_state": qa_state,
+            "title_approved": False, "title_changed": True, "manual_title": True,
         }
 
     def skip_quarantined_threads(self, session_id: str, router, log=None) -> dict[str, Any]:
