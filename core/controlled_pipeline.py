@@ -171,10 +171,10 @@ class ControlledPipeline:
             return False
         if any(asset not in {"caption", "threads"} for asset in missing):
             return False
-        if overall == "FAIL" and not normalized:
+        social_status = qa_state.get("social_asset_status")
+        if overall == "FAIL" and not normalized and not social_status:
             return False
-        if normalized:
-            social_status = qa_state.get("social_asset_status")
+        if normalized or social_status:
             if not isinstance(social_status, dict):
                 return False
             for target, asset in (
