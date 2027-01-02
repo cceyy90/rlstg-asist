@@ -48,7 +48,7 @@ def _kapak_session(tmp_path, *, preview=True, variant="a", stop_at_kapak=True):
     flow = ControlledPipeline(store)
     session = flow.create_session(
         42, source, sure_saniye=60, production_notes=f"İlk not {variant}",
-        content_tone="dengeli", reserve_bytes=0,
+        content_tone="dengeli", owner_user_id=1001, reserve_bytes=0,
     )
     sid = session["session_id"]
     session = store.transition(sid, session["revision"], "A_CALISIYOR")
