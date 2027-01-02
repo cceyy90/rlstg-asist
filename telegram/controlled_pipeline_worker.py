@@ -842,9 +842,35 @@ def _main():
             result = flow.skip_quarantined_threads(session_id, router, log)
             _send_cover_and_record(flow, chat_id, result, session_id, store=store)
             return
+        if action in {"caption_manual", "threads_manual"}:
+            task_id = os.environ.get("CONTROLLED_TASK_ID", "").strip()
+            if action == "caption_manual":
+                result = flow.set_manual_caption(
+                    session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log,
+                    task_id=task_id,
+                )
+            else:
+                result = flow.set_manual_threads(
+                    session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log,
+                    task_id=task_id,
+                )
+            if result.get("qa_pass", False):
+                _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
+            else:
+                _tracked_send(
+                    chat_id,
+                    "❌ Manuel sosyal metin QA kontrolünden geçmedi; önceki onaylı paket korundu. Metni yeniden düzenleyebilirsin.",
+                    None, stage_key,
+                )
+                previous = flow.threads_review_package(session_id)
+                _send_threads_review(chat_id, previous, session_id, store=store, delivery_key=stage_key)
+            return
         if action in {"threads_ai", "threads_pick"}:
             if action == "threads_ai":
-                result = flow.reevaluate_threads(session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log)
+                result = flow.reevaluate_threads(
+                    session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log,
+                    task_id=os.environ.get("CONTROLLED_TASK_ID", "").strip(),
+                )
             else:
                 result = flow.select_threads_alternative(
                     session_id, router, int(os.environ.get("CONTROLLED_NOTE", "")), log,

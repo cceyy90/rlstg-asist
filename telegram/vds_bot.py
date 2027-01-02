@@ -2983,7 +2983,8 @@ def _enqueue_manual_task(chat_id, session_id, stage, action, *, note="", source_
 _STAGE_ACTION_REVISION_STAGE = {
     "script_ai": "script", "script_manual": "script",
     "story_ai": "story", "story_manual": "story",
-    "threads_ai": "threads", "cover_ai": "cover",
+    "threads_ai": "threads", "threads_manual": "threads",
+    "caption_manual": "caption", "cover_ai": "cover",
 }
 
 # Approval/selection buttons that must not overtake a queued correction of
@@ -2996,6 +2997,8 @@ _REVISION_GATED_CALLBACKS = {
     "threads_ok": ("threads", "Threads"),
     "thr_pick": ("threads", "Threads"),
     "threads_skip": ("threads", "Threads"),
+    "caption_manual": ("caption", "Caption"),
+    "threads_manual": ("threads", "Threads"),
     "cov_ok": ("cover", "Kapak"),
     "cov_skip": ("cover", "Kapak"),
     "cov_pick": ("cover", "Kapak"),
@@ -3174,6 +3177,8 @@ _CALLBACK_STATUSES = {
     "script_manual": {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"},
     "threads_ok": {"THREADS_BEKLIYOR"},
     "threads_ai": {"THREADS_BEKLIYOR"},
+    "threads_manual": {"THREADS_BEKLIYOR"},
+    "caption_manual": {"THREADS_BEKLIYOR"},
     "threads_skip": {"THREADS_BEKLIYOR"},
     "thr_pick": {"THREADS_BEKLIYOR"},
     "cov_ok": {"KAPAK_BEKLIYOR"},
@@ -3193,7 +3198,7 @@ _CALLBACK_STATUSES = {
 # artifact token and keep their existing task identity.
 _CALLBACK_SELECTION_BOUND = frozenset({
     "story_ai", "story_manual", "script_ai", "script_manual",
-    "cover_ai", "threads_ai", "cov_titles", "cov_review",
+    "cover_ai", "threads_ai", "caption_manual", "threads_manual", "cov_titles", "cov_review",
 })
 
 _CALLBACK_SELECTION_ARTIFACTS = {
@@ -3201,6 +3206,7 @@ _CALLBACK_SELECTION_ARTIFACTS = {
     "script_ai": ("script_checkpoint", "text"),
     "script_manual": ("script_checkpoint", "text"),
     "threads_ai": ("threads_state",),
+    "caption_manual": ("caption_state",), "threads_manual": ("threads_state",),
     "cover_ai": ("cover",), "cov_titles": ("cover",), "cov_review": ("cover",),
 }
 
@@ -3319,11 +3325,12 @@ def _controlled_callback(callback):
                     "bu eski onay geçersiz. Yeni paket geldiğinde güncel düğmeyle onayla."
                 )
         selection_identity = _callback_selection_identity(manifest, action)
-        if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai", "threads_ai"}:
+        if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai", "threads_ai", "caption_manual", "threads_manual"}:
             waiting = {
                 "story_ai": "story_feedback", "story_manual": "story_manual",
                 "script_ai": "script_feedback", "script_manual": "script_manual",
                 "cover_ai": "cover_feedback", "threads_ai": "threads_feedback",
+                "caption_manual": "caption_manual", "threads_manual": "threads_manual",
             }[action]
             store.set_interaction_state(session_id, manifest["revision"], waiting)
             prompts = {
@@ -3333,6 +3340,8 @@ def _controlled_callback(callback):
                 "script_manual": "Tam seslendirme metnini bu mesaja yanıt vererek gönder. DUO için KADIN/ERKEK etiketlerini açıkça kullan.",
                 "cover_ai": "Kapak için istediğin değişiklikleri bu mesaja yanıt vererek not olarak gönder.",
                 "threads_ai": "Threads metninde neyi değiştireyim? Bu mesaja yanıt vererek notunu gönder. Seslendirme ve video yeniden üretilmeyecek.",
+                "caption_manual": "Kullanmak istediğin Reels caption metnini bu mesaja yanıt vererek gönder. Hashtagleri de aynı mesaja ekleyebilirsin.",
+                "threads_manual": "Kullanmak istediğin Threads metnini bu mesaja yanıt vererek gönder.",
             }
             prompt = send(chat_id, prompts[action])
             prompt_message_id = prompt.get("message_id") if isinstance(prompt, dict) else None
@@ -3593,6 +3602,8 @@ def _controlled_text_input(chat_id, message):
         "script_manual": ("B", "script_manual", {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}),
         "cover_feedback": ("C", "cover_ai", {"KAPAK_BEKLIYOR"}),
         "threads_feedback": ("C", "threads_ai", {"THREADS_BEKLIYOR"}),
+        "caption_manual": ("C", "caption_manual", {"THREADS_BEKLIYOR"}),
+        "threads_manual": ("C", "threads_manual", {"THREADS_BEKLIYOR"}),
     }.get(action)
     if stage_action is None:
         return False
