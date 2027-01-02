@@ -48,7 +48,6 @@ def test_pr63_manual_caption_is_normalized_and_keeps_hashtags_separate():
         "reels_hashtagleri": ["#Otomobil", "#Test"],
     }
     assert call.kwargs["task_id"] == "caption-task-63"
-    assert call.kwargs["revision_stage"] == "caption"
 
 
 def test_pr63_manual_threads_is_normalized_and_does_not_touch_tts():
@@ -67,7 +66,6 @@ def test_pr63_manual_threads_is_normalized_and_does_not_touch_tts():
     assert call.args[2]["threads_aciklamasi"] == "Threads için benim yazdığım metin"
     assert call.args[3] == "manual"
     assert call.kwargs["task_id"] == "threads-task-63"
-    assert call.kwargs["revision_stage"] == "threads"
 
 
 @pytest.mark.parametrize("method", ["set_manual_caption", "set_manual_threads"])

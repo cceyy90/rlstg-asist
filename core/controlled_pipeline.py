@@ -1898,7 +1898,7 @@ class ControlledPipeline:
         self, session_id: str, router, candidate_threads: Any, model_threads: Any,
         qa_note: str, log, *, candidate_caption: Any = None,
         clear_threads_feedback: bool = False, clear_caption_feedback: bool = False,
-        task_id: str = "", revision_stage: str = "threads",
+        task_id: str = "",
     ) -> dict[str, Any]:
         """QA a targeted social edit against the preserved audio package.
 
@@ -2095,7 +2095,7 @@ class ControlledPipeline:
             raise SessionError("Threads modeli geçerli bir metin üretmedi; önceki metin korundu.")
         return self._apply_threads_candidate(
             session_id, router, new_threads, model_threads, note, log,
-            clear_threads_feedback=True, task_id=task_id, revision_stage="threads",
+            clear_threads_feedback=True, task_id=task_id,
         )
 
     def set_manual_caption(
@@ -2123,7 +2123,7 @@ class ControlledPipeline:
         return self._apply_threads_candidate(
             session_id, router, None, context.get("model_threads") or "unknown",
             "", log, candidate_caption=candidate, clear_caption_feedback=True,
-            task_id=task_id, revision_stage="caption",
+            task_id=task_id,
         )
 
     def set_manual_threads(
