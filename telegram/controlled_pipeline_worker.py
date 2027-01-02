@@ -954,8 +954,38 @@ def _main():
             result = flow.prepare_cover_after_threads_approval(session_id, router, log)
             _send_cover_and_record(flow, chat_id, result, session_id, store=store)
             return
+        if action == "cover_title_manual":
+            result = flow.set_manual_cover_title(
+                session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log,
+                task_id=os.environ.get("CONTROLLED_TASK_ID", "").strip(),
+            )
+            if not result.get("qa_pass", False):
+                _tracked_send(
+                    chat_id,
+                    "❌ Manuel kapak başlığı QA kontrolünden geçmedi; önceki kapak korundu. Önceki görseli yeniden onaylayabilir veya yeni başlık gönderebilirsin.",
+                    None, stage_key,
+                )
+                try:
+                    previous = flow.cover_review_package(session_id)
+                    _send_cover_and_record(
+                        flow, chat_id,
+                        {"cover": previous["cover"], "manifest": previous["manifest"]},
+                        session_id, store=store,
+                    )
+                except Exception:
+                    _tracked_send(
+                        chat_id, "Önceki kapak paketi yeniden gösterilemedi; kapağı notla yeniden hazırlatabilirsin.",
+                        {"inline_keyboard": [[_button("🤖 Kapak için yeni not gönder", "cover_ai", session_id)]]},
+                        stage_key,
+                    )
+            else:
+                _send_cover_and_record(flow, chat_id, result, session_id, store=store)
+            return
         if action == "cover_ai":
-            result = flow.reevaluate_cover(session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log)
+            result = flow.reevaluate_cover(
+                session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log,
+                task_id=os.environ.get("CONTROLLED_TASK_ID", "").strip(),
+            )
         elif action == "audio_qa_cover" and manifest.get("status") == "THREADS_BEKLIYOR":
             current = store.read(session_id)
             if flow._has_valid_threads_approval(current):

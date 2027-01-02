@@ -2985,6 +2985,7 @@ _STAGE_ACTION_REVISION_STAGE = {
     "story_ai": "story", "story_manual": "story",
     "threads_ai": "threads", "threads_manual": "threads",
     "caption_manual": "caption", "cover_ai": "cover",
+    "cov_title_manual": "cover",
 }
 
 # Approval/selection buttons that must not overtake a queued correction of
@@ -2999,6 +3000,7 @@ _REVISION_GATED_CALLBACKS = {
     "threads_skip": ("threads", "Threads"),
     "caption_manual": ("caption", "Caption"),
     "threads_manual": ("threads", "Threads"),
+    "cov_title_manual": ("cover", "Kapak"),
     "cov_ok": ("cover", "Kapak"),
     "cov_skip": ("cover", "Kapak"),
     "cov_pick": ("cover", "Kapak"),
@@ -3186,6 +3188,7 @@ _CALLBACK_STATUSES = {
     "cov_titles": {"KAPAK_BEKLIYOR"},
     "cov_review": {"KAPAK_BEKLIYOR"},
     "cover_ai": {"KAPAK_BEKLIYOR"},
+    "cov_title_manual": {"KAPAK_BEKLIYOR"},
     "cov_skip": {"KAPAK_BEKLIYOR"},
     "resolve_delivered": {"TESLIM_BELIRSIZ"},
     "resolve_not_delivered": {"TESLIM_BELIRSIZ"},
@@ -3198,7 +3201,7 @@ _CALLBACK_STATUSES = {
 # artifact token and keep their existing task identity.
 _CALLBACK_SELECTION_BOUND = frozenset({
     "story_ai", "story_manual", "script_ai", "script_manual",
-    "cover_ai", "threads_ai", "caption_manual", "threads_manual", "cov_titles", "cov_review",
+    "cover_ai", "cov_title_manual", "threads_ai", "caption_manual", "threads_manual", "cov_titles", "cov_review",
 })
 
 _CALLBACK_SELECTION_ARTIFACTS = {
@@ -3207,7 +3210,8 @@ _CALLBACK_SELECTION_ARTIFACTS = {
     "script_manual": ("script_checkpoint", "text"),
     "threads_ai": ("threads_state",),
     "caption_manual": ("caption_state",), "threads_manual": ("threads_state",),
-    "cover_ai": ("cover",), "cov_titles": ("cover",), "cov_review": ("cover",),
+    "cover_ai": ("cover",), "cov_title_manual": ("cover",),
+    "cov_titles": ("cover",), "cov_review": ("cover",),
 }
 
 
@@ -3325,11 +3329,12 @@ def _controlled_callback(callback):
                     "bu eski onay geçersiz. Yeni paket geldiğinde güncel düğmeyle onayla."
                 )
         selection_identity = _callback_selection_identity(manifest, action)
-        if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai", "threads_ai", "caption_manual", "threads_manual"}:
+        if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai", "cov_title_manual", "threads_ai", "caption_manual", "threads_manual"}:
             waiting = {
                 "story_ai": "story_feedback", "story_manual": "story_manual",
                 "script_ai": "script_feedback", "script_manual": "script_manual",
                 "cover_ai": "cover_feedback", "threads_ai": "threads_feedback",
+                "cov_title_manual": "cover_title_manual",
                 "caption_manual": "caption_manual", "threads_manual": "threads_manual",
             }[action]
             store.set_interaction_state(session_id, manifest["revision"], waiting)
@@ -3339,6 +3344,7 @@ def _controlled_callback(callback):
                 "script_ai": "Senaryoda neyi değiştireyim? Bu mesaja yanıt ver. Örn. fiyatı düzelt, daha vurucu yap, teknik bilgileri ve DUO doğallığını koru.",
                 "script_manual": "Tam seslendirme metnini bu mesaja yanıt vererek gönder. DUO için KADIN/ERKEK etiketlerini açıkça kullan.",
                 "cover_ai": "Kapak için istediğin değişiklikleri bu mesaja yanıt vererek not olarak gönder.",
+                "cov_title_manual": "Kullanmak istediğin kapak başlığını gönder. Üst ve alt başlık için iki satır veya 'Üst | Alt' biçimini kullanabilirsin.",
                 "threads_ai": "Threads metninde neyi değiştireyim? Bu mesaja yanıt vererek notunu gönder. Seslendirme ve video yeniden üretilmeyecek.",
                 "caption_manual": "Kullanmak istediğin Reels caption metnini bu mesaja yanıt vererek gönder. Hashtagleri de aynı mesaja ekleyebilirsin.",
                 "threads_manual": "Kullanmak istediğin Threads metnini bu mesaja yanıt vererek gönder.",
@@ -3601,6 +3607,7 @@ def _controlled_text_input(chat_id, message):
         "script_feedback": ("B", "script_ai", {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}),
         "script_manual": ("B", "script_manual", {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}),
         "cover_feedback": ("C", "cover_ai", {"KAPAK_BEKLIYOR"}),
+        "cover_title_manual": ("C", "cover_title_manual", {"KAPAK_BEKLIYOR"}),
         "threads_feedback": ("C", "threads_ai", {"THREADS_BEKLIYOR"}),
         "caption_manual": ("C", "caption_manual", {"THREADS_BEKLIYOR"}),
         "threads_manual": ("C", "threads_manual", {"THREADS_BEKLIYOR"}),
