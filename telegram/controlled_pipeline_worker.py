@@ -495,7 +495,7 @@ def _send_threads_review(chat_id, result, session_id, store=None,
     rows = []
     threads_quarantined = bool(result.get("threads_quarantined"))
     if result.get("qa_pass", True) and not threads_quarantined:
-        rows.append([_button("✅ Threads'i onayla", "threads_ok", session_id, token)])
+        rows.append([_button("✅ Caption + Threads'i onayla", "threads_ok", session_id, token)])
     if threads_quarantined:
         rows.append([_button("⏭️ Threads'i karantinada bırak ve devam et", "threads_skip", session_id)])
     rows.append([
