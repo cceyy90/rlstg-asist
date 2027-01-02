@@ -215,6 +215,39 @@ def test_delivery_uncertain_retains_artifacts_and_blocks_second_session(tmp_path
         store.create_session(42)
 
 
+def test_expiry_never_marks_queued_work_states_stale(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions", ttl_seconds=1)
+    session = store.create_session(42)
+    sid = session["session_id"]
+    session = store.transition(sid, session["revision"], "A_CALISIYOR")
+    session = store.transition(sid, session["revision"], "HIKAYE_BEKLIYOR")
+    session = store.transition(sid, session["revision"], "B_KUYRUKTA")
+    manifest = store.read(sid)
+    manifest["last_user_activity_at"] = time.time() - 100
+    from core.session_manifest import _atomic_json
+    _atomic_json(store._manifest_path(sid), manifest)
+
+    assert store.expire_stale_sessions(now=time.time()) == []
+    assert store.read(sid)["status"] == "B_KUYRUKTA"
+
+
+def test_expiry_preserves_scheduler_owned_session_ids(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions", ttl_seconds=1)
+    session = store.create_session(42)
+    sid = session["session_id"]
+    session = store.transition(sid, session["revision"], "A_CALISIYOR")
+    session = store.transition(sid, session["revision"], "HIKAYE_BEKLIYOR")
+    manifest = store.read(sid)
+    manifest["last_user_activity_at"] = time.time() - 100
+    from core.session_manifest import _atomic_json
+    _atomic_json(store._manifest_path(sid), manifest)
+
+    assert store.expire_stale_sessions(
+        now=time.time(), preserve_session_ids={sid},
+    ) == []
+    assert store.read(sid)["status"] == "HIKAYE_BEKLIYOR"
+
+
 def test_expiry_marks_session_and_cleans_media_but_keeps_manifest(tmp_path):
     store = SessionManifestStore(tmp_path / "sessions", ttl_seconds=100)
     session = store.create_session(42)

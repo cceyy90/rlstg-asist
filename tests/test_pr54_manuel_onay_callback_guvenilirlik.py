@@ -707,3 +707,76 @@ def test_c2_eski_gorev_kapanis_kontrolu_yeni_markeri_silemez(ortam, monkeypatch)
     assert refreshed["metadata"]["pending_revisions"]["script"]["task_id"] == "tg_man_yeni"
     assert ortam.store.read(sid)["metadata"]["pending_revisions"]["script"]["task_id"] == "tg_man_yeni"
 
+
+
+def test_pr65_callback_from_non_owner_cannot_approve_manual_session(ortam):
+    _flow, sid = _metin_oturumu(ortam.store, ortam.kok)
+    manifest = ortam.store.read(sid)
+    token = manifest["artifacts"]["script_checkpoint"]["sha256"][:16]
+
+    ortam.bas(
+        f"ctl:script_ok:{sid}:{token}", message_id=610, user_id=USER_ID + 1,
+    )
+
+    after = ortam.store.read(sid)
+    assert after["status"] == "METIN_ONAYI_BEKLIYOR"
+    assert "text" not in after["approvals"]
+    assert ortam.gorevler(sid) == []
+    assert "başlatan kullanıcı" in ortam.son_cevap().lower()
+
+
+def test_pr65_non_owner_text_reply_does_not_consume_manual_input(ortam):
+    _flow, sid = _metin_oturumu(ortam.store, ortam.kok)
+    manifest = ortam.store.read(sid)
+    waiting = ortam.store.set_interaction_state(
+        sid, manifest["revision"], "script_manual", prompt_message_id=777,
+    )
+
+    consumed = vds_bot._controlled_text_input(CHAT_ID, {
+        "message_id": 778,
+        "text": "Başka kullanıcının metni",
+        "from": {"id": USER_ID + 1},
+        "chat": {"id": CHAT_ID, "type": "group"},
+        "reply_to_message": {"message_id": 777, "from": {"is_bot": True}},
+    })
+
+    assert consumed is False
+    current = ortam.store.read(sid)
+    assert current["revision"] == waiting["revision"]
+    assert current["metadata"]["awaiting_input"] == "script_manual"
+    assert ortam.gorevler(sid) == []
+
+
+def test_pr65_stale_session_expiry_preserves_queued_manual_scheduler_task(ortam):
+    _flow, sid = _metin_oturumu(ortam.store, ortam.kok)
+    manifest = ortam.store.read(sid)
+    old = time.time() - 3 * 24 * 60 * 60
+    manifest["last_user_activity_at"] = old
+    from core.session_manifest import _atomic_json
+    _atomic_json(ortam.store._manifest_path(sid), manifest)
+    ortam.scheduler.enqueue(
+        task_id="pr65-queued-manual",
+        session_id=sid,
+        chat_id=CHAT_ID,
+        mode="MANUEL",
+        stage="B",
+    )
+
+    expired = vds_bot._expire_stale_controlled_sessions()
+
+    assert sid not in expired
+    assert ortam.store.read(sid)["status"] == "METIN_ONAYI_BEKLIYOR"
+
+
+def test_pr65_idle_manual_session_expires_via_safe_cleanup_caller(ortam):
+    _flow, sid = _metin_oturumu(ortam.store, ortam.kok)
+    manifest = ortam.store.read(sid)
+    old = time.time() - 3 * 24 * 60 * 60
+    manifest["last_user_activity_at"] = old
+    from core.session_manifest import _atomic_json
+    _atomic_json(ortam.store._manifest_path(sid), manifest)
+
+    expired = vds_bot._expire_stale_controlled_sessions()
+
+    assert sid in expired
+    assert ortam.store.read(sid)["status"] == "SURESI_DOLDU"
