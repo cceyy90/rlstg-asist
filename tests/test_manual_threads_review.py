@@ -27,7 +27,7 @@ def _threads_session(tmp_path, *, threads_text=OLD_THREADS, alternatives=None):
     flow = ControlledPipeline(store)
     session = flow.create_session(
         42, source, sure_saniye=60, production_notes="İlk video notu",
-        content_tone="dengeli", reserve_bytes=0,
+        content_tone="dengeli", owner_user_id=1001, reserve_bytes=0,
     )
     sid = session["session_id"]
     session = store.transition(sid, session["revision"], "A_CALISIYOR")
@@ -287,7 +287,7 @@ def test_old_threads_token_rejected_in_bot_callback_after_regeneration(tmp_path,
     vds_bot._controlled_callback({
         "id": "stale-threads",
         "data": f"ctl:threads_ok:{sid}:{old_digest[:16]}",
-        "message": {"message_id": 88, "chat": {"id": 42}},
+        "from": {"id": 1001}, "message": {"message_id": 88, "chat": {"id": 42, "type": "group"}},
     })
     assert responses and "eski" in responses[-1][1].get("text", "").lower()
 
@@ -340,7 +340,7 @@ def test_threads_ok_callback_approves_and_enqueues_cover_prepare(monkeypatch):
     callback = {
         "id": "threads-ok",
         "data": f"ctl:threads_ok:{sid}:{digest[:16]}",
-        "message": {"message_id": 71, "chat": {"id": 42}},
+        "from": {"id": 1001}, "message": {"message_id": 71, "chat": {"id": 42, "type": "group"}},
     }
     vds_bot._controlled_callback(callback)
     assert approved == [(sid, 6, digest)]
@@ -348,7 +348,7 @@ def test_threads_ok_callback_approves_and_enqueues_cover_prepare(monkeypatch):
     assert edits and "Threads onaylandı" in edits[0]
     # Yanlış sohbetten gelen aynı session callback'i uygulanmaz (senaryo 2).
     approved.clear()
-    vds_bot._controlled_callback({**callback, "message": {"message_id": 71, "chat": {"id": 43}}})
+    vds_bot._controlled_callback({**callback, "message": {"message_id": 71, "chat": {"id": 43, "type": "group"}}})
     assert approved == []
 
 
@@ -499,6 +499,7 @@ def test_threads_feedback_reply_routes_to_threads_ai_and_unrelated_text_falls_th
     # Prompt'a yanıt olmayan metin/link AUTO alımına düşer, tüketilmez.
     assert vds_bot._controlled_text_input(42, {"text": "https://example.com/yeni-video"}) is False
     assert vds_bot._controlled_text_input(42, {
+        "from": {"id": 1001}, "chat": {"id": 42, "type": "group"},
         "text": "yanlış mesaja yanıt",
         "reply_to_message": {"message_id": 911, "from": {"is_bot": True}},
     }) is False
@@ -506,6 +507,7 @@ def test_threads_feedback_reply_routes_to_threads_ai_and_unrelated_text_falls_th
     # Kurulmuş bot prompt'una birebir yanıt Threads işi olarak kuyruklanır.
     assert vds_bot._controlled_text_input(42, {
         "message_id": 912, "text": "Daha kısa yaz.",
+        "from": {"id": 1001}, "chat": {"id": 42, "type": "group"},
         "reply_to_message": {"message_id": 910, "from": {"is_bot": True}},
     }) is True
     assert queued[0][0][2:4] == ("C", "threads_ai")

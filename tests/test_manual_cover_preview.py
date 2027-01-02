@@ -317,6 +317,7 @@ def test_bot_cov_ok_success_stale_other_chat_and_legacy_cover_ok(tmp_path, monke
     responses.clear()
     vds_bot._controlled_callback({
         "id": "cb2", "data": f"ctl:cov_ok:{sid}:{digest[:16]}",
+        "from": {"id": 1001},
         "message": {"message_id": 5, "chat": {"id": 43, "type": "group"}},
     })
     assert queued == []
@@ -404,7 +405,8 @@ def test_bot_default_title_pick_finalizes_and_enqueues_render(tmp_path, monkeypa
     vds_bot._controlled_callback({
         "id": "pick0b",
         "data": f"ctl:cov_pick:{sid}:{digest[:16]}:0",
-        "message": {"message_id": 11, "chat": {"id": 42}},
+        "from": {"id": 1001},
+        "message": {"message_id": 11, "chat": {"id": 42, "type": "group"}},
     })
     assert queued == []
     assert store.read(sid)["status"] == "E_KUYRUKTA"
