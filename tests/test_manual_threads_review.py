@@ -232,10 +232,13 @@ def test_threads_qa_failure_keeps_previous_text_and_qa_unchanged(tmp_path):
     assert result["threads_state"]["threads_aciklamasi"] == ""
     assert qa_calls["args"][6]["threads_aciklamasi"] == NEW_THREADS
     after = store.read(sid)
-    # Reddedilen aday kaydedilmedi: gösterilen/onaylanabilir metin ve QA
-    # hâlâ önceki, birbiriyle eşleşen pakettir.
-    assert {name: after["artifacts"][name]["sha256"] for name in preserved} == preserved
-    assert flow._load_json(sid, "threads_state")["threads_aciklamasi"] == OLD_THREADS
+    # Reddedilen metnin kendisi kaydedilmez; onun yerine boş karantina
+    # kaydı ve eşleşen QA checkpoint'i yayımlanır. TTS/Caption değişmez.
+    assert after["artifacts"]["threads_state"]["sha256"] != preserved["threads_state"]
+    assert after["artifacts"]["qa_state"]["sha256"] != preserved["qa_state"]
+    assert after["artifacts"]["tts_audio"]["sha256"] == preserved["tts_audio"]
+    assert after["artifacts"]["caption_state"]["sha256"] == preserved["caption_state"]
+    assert flow._load_json(sid, "threads_state")["threads_aciklamasi"] == ""
     assert "threads" not in after["approvals"]
 
 
