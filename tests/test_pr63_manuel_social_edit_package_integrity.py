@@ -149,3 +149,28 @@ def test_pr63_social_preview_contains_caption_and_threads():
     assert "Reels açıklaması" in preview
     assert "#Otomobil #Test" in preview
     assert "Threads metni" in preview
+
+def test_pr63_cover_qa_recheck_preserves_empty_social_quarantine():
+    qa = {
+        "overall": "FAIL",
+        "regeneration_targets": [],
+        "qa_unavailable": False,
+    }
+    qa = ControlledPipeline._carry_empty_social_quarantine(
+        qa, {}, {"reels_aciklamasi": "", "reels_hashtagleri": []},
+        {"threads_aciklamasi": ""},
+    )
+    assert qa["social_asset_status"]["caption"]["status"] == "QUARANTINE_ASSET"
+    assert qa["social_asset_status"]["threads"]["status"] == "QUARANTINE_ASSET"
+    assert ControlledPipeline._qa_state_passed(qa) is True
+
+
+def test_pr63_manual_social_and_title_actions_are_bound_to_their_stage():
+    from telegram import vds_bot
+
+    assert vds_bot._CALLBACK_STATUSES["caption_manual"] == {"THREADS_BEKLIYOR"}
+    assert vds_bot._CALLBACK_STATUSES["threads_manual"] == {"THREADS_BEKLIYOR"}
+    assert vds_bot._CALLBACK_STATUSES["cov_title_manual"] == {"KAPAK_BEKLIYOR"}
+    assert vds_bot._STAGE_ACTION_REVISION_STAGE["caption_manual"] == "caption"
+    assert vds_bot._STAGE_ACTION_REVISION_STAGE["threads_manual"] == "threads"
+    assert vds_bot._STAGE_ACTION_REVISION_STAGE["cover_title_manual"] == "cover"
