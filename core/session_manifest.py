@@ -1072,7 +1072,10 @@ class SessionManifestStore:
             for record in records.values():
                 record["input_hash"] = actual_input_hash
             if clean_stages:
-                pending = (manifest.get("metadata") or {}).get("pending_revisions") or {}
+                pending_raw = (manifest.get("metadata") or {}).get("pending_revisions")
+                if pending_raw is not None and not isinstance(pending_raw, dict):
+                    raise RevisionConflict("Pending revision map is malformed.")
+                pending = pending_raw or {}
                 for stage in clean_stages:
                     entry = pending.get(stage) if isinstance(pending, dict) else None
                     if entry is not None and not isinstance(entry, dict):
