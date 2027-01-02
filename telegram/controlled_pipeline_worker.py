@@ -450,6 +450,32 @@ def _existing_render_package(flow, session_id, manifest, log):
     return None
 
 
+def _manual_social_qa_rejection_message(result):
+    """Explain a rejected MANUEL social candidate without exposing raw payloads."""
+    failing = result.get("failing_checks")
+    details = []
+    if isinstance(failing, dict):
+        for check, value in failing.items():
+            if isinstance(value, str) and value.strip():
+                details.append(f"{str(check).strip()}: {value.strip()}")
+    if not details:
+        qa_state = result.get("qa_state") or {}
+        if isinstance(qa_state, dict):
+            for check in ("caption_check", "hashtag_check", "threads_check"):
+                value = qa_state.get(check)
+                if isinstance(value, str) and value.strip().upper().startswith(("FAIL", "BAŞARISIZ", "❌")):
+                    details.append(f"{check}: {value.strip()}")
+    reason = " ".join(details)
+    reason = " ".join(reason.split())[:240]
+    if not reason:
+        reason = "QA kontrolü adını verdi ancak ayrıntılı red gerekçesi döndürmedi."
+    return (
+        "❌ Yeni sosyal metin QA kontrolünden geçmedi. "
+        f"Gerekçe: {reason} "
+        "Önceki onaylı metin ve QA paketi korundu; yeni aday kaydedilmedi."
+    )
+
+
 def _threads_text(result):
     caption_state = result.get("caption_state") or {}
     threads_state = result.get("threads_state") or {}
@@ -885,7 +911,7 @@ def _main():
             else:
                 _tracked_send(
                     chat_id,
-                    "❌ Manuel sosyal metin QA kontrolünden geçmedi; önceki onaylı paket korundu. Metni yeniden düzenleyebilirsin.",
+                    _manual_social_qa_rejection_message(result),
                     None, stage_key,
                 )
                 previous = flow.threads_review_package(session_id)
