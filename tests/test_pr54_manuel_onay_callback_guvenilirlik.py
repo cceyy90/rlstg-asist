@@ -780,3 +780,38 @@ def test_pr65_idle_manual_session_expires_via_safe_cleanup_caller(ortam):
 
     assert sid in expired
     assert ortam.store.read(sid)["status"] == "SURESI_DOLDU"
+
+
+def test_pr65_initial_mode_button_is_bound_to_original_message_sender(ortam, monkeypatch):
+    monkeypatch.setattr(vds_bot, "PENDING", {})
+    monkeypatch.setattr(
+        vds_bot, "parse_message",
+        lambda _message, _update_id: {
+            "type": "video", "note": "", "file_size": 10,
+            "filename": "input.mp4", "file_id": "file-1",
+        },
+    )
+    monkeypatch.setattr(vds_bot, "_pending_kaydet", lambda _uid, _record: True)
+    update_id = 912345
+    vds_bot.mesaj_isle({
+        "update_id": update_id,
+        "message": {
+            "chat": {"id": CHAT_ID, "type": "group"},
+            "from": {"id": USER_ID},
+            "text": "",
+        },
+    })
+
+    vds_bot.buton_isle({
+        "id": "foreign-selection",
+        "from": {"id": USER_ID + 1},
+        "data": f"manual:dengeli:{update_id}",
+        "message": {
+            "message_id": 1234,
+            "chat": {"id": CHAT_ID, "type": "group"},
+        },
+    })
+
+    assert str(update_id) in vds_bot.PENDING
+    assert ortam.scheduler.snapshot()["queued_manual"] == 0
+    assert "gönderen kullanıcı" in ortam.son_cevap().lower()
