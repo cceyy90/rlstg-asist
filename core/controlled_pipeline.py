@@ -1820,6 +1820,7 @@ class ControlledPipeline:
         if manifest.get("status") != "THREADS_BEKLIYOR":
             raise InvalidTransition("Threads inceleme paketi yalnız Threads onay aşamasında açılır.")
         threads_state, qa_state, qa_pass = self._threads_review_artifacts(session_id, manifest)
+        caption_state = self._load_json(session_id, "caption_state")
         threads_quarantined = (
             isinstance(qa_state, dict)
             and isinstance(qa_state.get("social_asset_status"), dict)
@@ -1828,7 +1829,7 @@ class ControlledPipeline:
         return {
             "manifest": manifest, "qa_pass": qa_pass and not threads_quarantined,
             "threads_quarantined": threads_quarantined, "qa_state": qa_state,
-            "threads_state": threads_state,
+            "caption_state": caption_state, "threads_state": threads_state,
             "alternatives": self._threads_alternatives(threads_state),
         }
 
@@ -1944,7 +1945,8 @@ class ControlledPipeline:
         if not qa_pass:
             return {
                 "manifest": self.store.read(session_id), "qa_pass": False,
-                "qa_state": qa_state, "threads_state": previous_threads,
+                "qa_state": qa_state, "caption_state": self._load_json(session_id, "caption_state"),
+                "threads_state": previous_threads,
                 "alternatives": self._threads_alternatives(previous_threads),
                 "supported_targets": list(supported_targets) if type(supported_targets) is list else [],
                 "failing_checks": failing_checks,
