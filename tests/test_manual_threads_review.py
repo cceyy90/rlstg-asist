@@ -227,19 +227,16 @@ def test_threads_qa_failure_keeps_previous_text_and_qa_unchanged(tmp_path):
          patch("core.controlled_pipeline.pipeline_core._threads_calistir",
                return_value=({"threads_aciklamasi": NEW_THREADS}, "threads-model-2")):
         result = flow.reevaluate_threads(sid, object(), "Tamamen farklı bir açı dene.", lambda *_a: None)
-    assert result["qa_pass"] is True
-    assert result["threads_quarantined"] is True
-    assert result["threads_state"]["threads_aciklamasi"] == ""
+    assert result["qa_pass"] is False
+    assert result["rejected_assets"] == ["threads"]
+    assert result["threads_state"]["threads_aciklamasi"] == OLD_THREADS
     assert qa_calls["args"][6]["threads_aciklamasi"] == NEW_THREADS
     after = store.read(sid)
-    # Reddedilen metnin kendisi kaydedilmez; onun yerine boş karantina
-    # kaydı ve eşleşen QA checkpoint'i yayımlanır. TTS/Caption değişmez.
-    assert after["artifacts"]["threads_state"]["sha256"] != preserved["threads_state"]
-    assert after["artifacts"]["qa_state"]["sha256"] != preserved["qa_state"]
-    assert after["artifacts"]["tts_audio"]["sha256"] == preserved["tts_audio"]
-    assert after["artifacts"]["caption_state"]["sha256"] == preserved["caption_state"]
-    assert flow._load_json(sid, "threads_state")["threads_aciklamasi"] == ""
-    assert "threads" not in after["approvals"]
+    # Rejected replacement is never published: the old social/QA package
+    # and the TTS artifact remain byte-for-byte registered as before.
+    for name, digest in preserved.items():
+        assert after["artifacts"][name]["sha256"] == digest
+    assert flow._load_json(sid, "threads_state")["threads_aciklamasi"] == OLD_THREADS
 
 
 # --- Senaryo 2+7: onay doğru hash/QA'ya bağlı, eski callback reddediliyor ---

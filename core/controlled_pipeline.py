@@ -234,7 +234,10 @@ class ControlledPipeline:
                 or record.get("status") != "QUARANTINE_ASSET"
             ):
                 return False
-        if overall == "FAIL" and not normalized and not social_status:
+        # A quarantine marker proves only that an asset was withheld; it does
+        # not explain an overall FAIL. Require an explicit social target or
+        # missing social check before a FAIL can be treated as nonblocking.
+        if overall == "FAIL" and not normalized and not any(missing.values()):
             return False
         for asset in set(missing) | {
             asset for target, asset in (
@@ -2047,7 +2050,25 @@ class ControlledPipeline:
         )
         reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(reels_state, qa_state)
         qa_pass = self._qa_state_passed(qa_state)
-        if not qa_pass:
+        social_status = qa_state.get("social_asset_status")
+        social_status = social_status if isinstance(social_status, dict) else {}
+        rejected_candidate_assets = []
+        if (
+            candidate_caption is not None
+            and isinstance(social_status.get("caption"), dict)
+            and social_status["caption"].get("status") == "QUARANTINE_ASSET"
+        ):
+            rejected_candidate_assets.append("caption")
+        if (
+            manual_threads_candidate
+            and isinstance(social_status.get("threads"), dict)
+            and social_status["threads"].get("status") == "QUARANTINE_ASSET"
+        ):
+            rejected_candidate_assets.append("threads")
+        # A social-only quarantine may let the initial MANUEL production
+        # continue, but a rejected replacement must never overwrite a
+        # previously reviewed artifact with an empty quarantine placeholder.
+        if rejected_candidate_assets or not qa_pass:
             return {
                 "manifest": self.store.read(session_id), "qa_pass": False,
                 "qa_state": qa_state, "caption_state": self._load_json(session_id, "caption_state"),
@@ -2055,6 +2076,7 @@ class ControlledPipeline:
                 "alternatives": self._threads_alternatives(previous_threads),
                 "supported_targets": list(supported_targets) if type(supported_targets) is list else [],
                 "failing_checks": failing_checks,
+                "rejected_assets": rejected_candidate_assets,
             }
         context = dict(context) if isinstance(context, dict) else {}
         context["model_threads"] = model_threads

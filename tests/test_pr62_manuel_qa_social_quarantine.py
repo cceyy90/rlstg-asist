@@ -100,6 +100,17 @@ def test_pr62_manuel_qa_sosyal_fail_karantina_kaniti_olmadan_kabul_edilmez():
     assert ControlledPipeline._qa_state_passed(state) is False
 
 
+def test_pr67_gerekcesiz_genel_fail_sadece_bos_sosyal_karantinayla_gecemez():
+    state = _qa(
+        overall="FAIL",
+        regeneration_targets=[],
+        social_asset_status={
+            "threads": {"status": "QUARANTINE_ASSET", "reason": "empty_social_output"},
+        },
+    )
+    assert ControlledPipeline._qa_state_passed(state) is False
+
+
 def test_pr62_manuel_qa_reddedilen_sosyal_metni_karantinaya_alir():
     state = {
         "overall": "FAIL",

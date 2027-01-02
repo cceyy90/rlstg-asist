@@ -148,7 +148,7 @@ def test_pr63_social_preview_contains_caption_and_threads():
     assert "#Otomobil #Test" in preview
     assert "Threads metni" in preview
 
-def test_pr63_cover_qa_recheck_preserves_empty_social_quarantine():
+def test_pr67_cover_qa_recheck_blocks_general_fail_without_social_evidence():
     qa = {
         "overall": "FAIL",
         "regeneration_targets": [],
@@ -166,7 +166,22 @@ def test_pr63_cover_qa_recheck_preserves_empty_social_quarantine():
     )
     assert qa["social_asset_status"]["caption"]["status"] == "QUARANTINE_ASSET"
     assert qa["social_asset_status"]["threads"]["status"] == "QUARANTINE_ASSET"
-    assert ControlledPipeline._qa_state_passed(qa) is True
+    assert ControlledPipeline._qa_state_passed(qa) is False
+
+
+def test_pr67_manual_social_rejection_message_shows_specific_qa_reason():
+    from telegram.controlled_pipeline_worker import _manual_social_qa_rejection_message
+
+    message = _manual_social_qa_rejection_message({
+        "failing_checks": {
+            "caption_check": "FAIL: açıklama izin verilen karakter sınırını aşıyor",
+        },
+        "qa_state": {},
+    })
+    assert "caption_check" in message
+    assert "karakter sınırını aşıyor" in message
+    assert "önceki onaylı metin" in message.lower()
+    assert "yeni aday kaydedilmedi" in message.lower()
 
 
 def test_pr63_manual_social_and_title_actions_are_bound_to_their_stage():
