@@ -1408,3 +1408,71 @@ def test_operator_cannot_resolve_a_non_ambiguous_delivery(tmp_path):
         store.resolve_ambiguous_delivery(
             manifest["session_id"], manifest["revision"], delivered=True,
         )
+
+
+def test_register_artifacts_atomic_commits_complete_package_and_clears_owned_revision(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(991)
+    session_dir = store._session_dir(session["session_id"])
+    first = session_dir / "caption.json"
+    second = session_dir / "threads.json"
+    first.write_text('{"caption":"ready"}', encoding="utf-8")
+    second.write_text('{"threads":"ready"}', encoding="utf-8")
+
+    requested = store.request_stage_revision(
+        session["session_id"], session["revision"], "caption",
+        task_id="caption-task-1", kind="caption_manual",
+    )
+    committed = store.register_artifacts_atomic(
+        session["session_id"], requested["revision"],
+        {"caption_state": first, "threads_state": second},
+        input_hash=session["input_hash"],
+        stages=["caption"], stage_owner="caption-task-1",
+    )
+
+    assert committed["revision"] == requested["revision"] + 1
+    assert committed["artifacts"]["caption_state"]["sha256"] == hashlib.sha256(
+        first.read_bytes(),
+    ).hexdigest()
+    assert committed["artifacts"]["threads_state"]["sha256"] == hashlib.sha256(
+        second.read_bytes(),
+    ).hexdigest()
+    assert "caption" not in committed["metadata"].get("pending_revisions", {})
+
+
+def test_register_artifacts_atomic_rejects_stale_revision_without_partial_manifest_update(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(992)
+    session_dir = store._session_dir(session["session_id"])
+    first = session_dir / "one.json"
+    second = session_dir / "two.json"
+    first.write_text('{"one":1}', encoding="utf-8")
+    second.write_text('{"two":2}', encoding="utf-8")
+    advanced = store.touch_user_activity(session["session_id"], session["revision"])
+
+    with pytest.raises(RevisionConflict):
+        store.register_artifacts_atomic(
+            session["session_id"], session["revision"],
+            {"one": first, "two": second},
+        )
+    current = store.read(session["session_id"])
+    assert current["revision"] == advanced["revision"]
+    assert "one" not in current["artifacts"]
+    assert "two" not in current["artifacts"]
+
+
+def test_caption_feedback_stage_is_supported_and_clearable(tmp_path):
+    store = SessionManifestStore(tmp_path / "sessions")
+    session = store.create_session(993)
+    updated = store.update_stage_feedback(
+        session["session_id"], session["revision"], "caption", "Yeni açıklama",
+    )
+    assert updated["metadata"]["stage_feedback"]["caption"] == "Yeni açıklama"
+    requested = store.request_stage_revision(
+        session["session_id"], updated["revision"], "caption",
+        task_id="caption-task-2", kind="caption_manual",
+    )
+    cleared = store.clear_stage_feedback(
+        session["session_id"], requested["revision"], "caption",
+    )
+    assert "caption" not in cleared["metadata"].get("stage_feedback", {})
