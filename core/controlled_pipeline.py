@@ -2382,8 +2382,13 @@ class ControlledPipeline:
             raise SessionError("Güncel çekirdek QA paketi doğrulanamadı; kapak atlanamaz.")
         qa_cover = package[1].get("cover_asset_status") or {}
         cover = self._load_json(session_id, "cover")
+        artifacts = manifest.get("artifacts") or {}
+        qa_hash = (artifacts.get("qa_state") or {}).get("sha256")
+        reels_hash = (artifacts.get("reels_state") or {}).get("sha256")
         if (
             qa_cover.get("status") != "UNVERIFIED"
+            or (cover or {}).get("qa_state_hash") != qa_hash
+            or (cover or {}).get("reels_state_hash") != reels_hash
             or (cover or {}).get("visual_preview") is not None
             or (cover or {}).get("selected") is not None
         ):
@@ -2416,9 +2421,12 @@ class ControlledPipeline:
             if cover_skipped:
                 cover_record = self._load_json(session_id, "cover")
                 cover_status = qa_state.get("cover_asset_status") or {}
+                artifacts = manifest.get("artifacts") or {}
                 if (
                     not self._qa_state_passed(qa_state)
                     or cover_status.get("status") != "UNVERIFIED"
+                    or (cover_record or {}).get("qa_state_hash") != (artifacts.get("qa_state") or {}).get("sha256")
+                    or (cover_record or {}).get("reels_state_hash") != (artifacts.get("reels_state") or {}).get("sha256")
                     or (cover_record or {}).get("visual_preview") is not None
                     or (cover_record or {}).get("selected") is not None
                 ):
