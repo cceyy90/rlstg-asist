@@ -451,7 +451,7 @@ def test_buton_secim_mesaj_id_kalici_kuyruga_tasinir(monkeypatch):
     monkeypatch.setattr(vds_bot, "edit", lambda *_a, **_k: None)
 
     vds_bot.buton_isle({
-        "id": "callback-1",
+        "id": "callback-1", "from": {"id": 42},
         "data": "mode:dengeli:77",
         "message": {"chat": {"id": 42}, "message_id": 501},
     })
@@ -859,7 +859,7 @@ def test_controlled_callback_rejects_stale_script_approval(monkeypatch):
     monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
 
     vds_bot._controlled_callback({
-        "id": "stale-callback",
+        "id": "stale-callback", "from": {"id": 42},
         "data": f"ctl:script_ok:{sid}:{'a' * 16}",
         "message": {"message_id": 88, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}},
     })
@@ -1050,7 +1050,7 @@ def test_controlled_callback_resolves_ambiguous_delivery(monkeypatch):
     monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
 
     vds_bot._controlled_callback({
-        "id": "resolve-callback",
+        "id": "resolve-callback", "from": {"id": 42},
         "data": f"ctl:resolve_not_delivered:{sid}",
         "message": {"message_id": 99, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}},
     })
@@ -1192,7 +1192,7 @@ def test_script_approval_rejects_old_text_only_token_when_checkpoint_changes(mon
 
     # Eski düğme yalnızca düz metin hash'ini taşıyor; checkpoint hash'i farklı.
     vds_bot._controlled_callback({
-        "id": "old-script-approval",
+        "id": "old-script-approval", "from": {"id": 42},
         "data": f"ctl:script_ok:{sid}:{text_hash[:16]}",
         "message": {"message_id": 91, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}},
     })
@@ -1234,7 +1234,7 @@ def test_controlled_prompt_persists_exact_bot_message_id(monkeypatch):
     monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: {"message_id": 777})
 
     vds_bot._controlled_callback({
-        "id": "prompt-callback",
+        "id": "prompt-callback", "from": {"id": 42},
         "data": f"ctl:script_ai:{sid}",
         "message": {"message_id": 55, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}},
     })

@@ -82,9 +82,9 @@ class Ortam:
 
     def bas(self, data, *, message_id, chat=CHAT_ID):
         vds_bot._controlled_callback({
-            "id": f"cb-{uuid.uuid4().hex[:8]}",
+            "id": f"cb-{uuid.uuid4().hex[:8]}", "from": {"id": chat},
             "data": data,
-            "message": {"message_id": message_id, "chat": {"id": chat, "type": "private"}, "from": {"id": chat}},
+            "message": {"message_id": message_id, "chat": {"id": chat, "type": "private"}},
         })
 
     def son_cevap(self):

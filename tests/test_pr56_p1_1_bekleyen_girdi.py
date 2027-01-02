@@ -81,9 +81,9 @@ class Ortam:
 
     def sec(self, update_id, *, data=None, callback_id="cb-1", chat=CHAT_ID):
         vds_bot.buton_isle({
-            "id": callback_id,
+            "id": callback_id, "from": {"id": chat},
             "data": data or f"mode:dengeli:{update_id}",
-            "message": {"message_id": 700, "chat": {"id": chat}},
+            "message": {"message_id": 700, "chat": {"id": chat, "type": "private"}},
         })
 
     def yeniden_baslat(self):
