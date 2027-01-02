@@ -494,8 +494,14 @@ def _send_threads_review(chat_id, result, session_id, store=None,
     token = _approval_token(approval_manifest, "threads_state")
     rows = []
     threads_quarantined = bool(result.get("threads_quarantined"))
+    social_status = (result.get("qa_state") or {}).get("social_asset_status") or {}
+    caption_quarantined = (
+        isinstance(social_status, dict)
+        and (social_status.get("caption") or {}).get("status") == "QUARANTINE_ASSET"
+    )
     if result.get("qa_pass", True) and not threads_quarantined:
-        rows.append([_button("✅ Caption + Threads'i onayla", "threads_ok", session_id, token)])
+        label = "✅ Threads'i onayla (Caption karantinada)" if caption_quarantined else "✅ Caption + Threads'i onayla"
+        rows.append([_button(label, "threads_ok", session_id, token)])
     if threads_quarantined:
         rows.append([_button("⏭️ Threads'i karantinada bırak ve devam et", "threads_skip", session_id)])
     rows.append([
