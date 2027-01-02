@@ -84,7 +84,7 @@ class Ortam:
         vds_bot._controlled_callback({
             "id": f"cb-{uuid.uuid4().hex[:8]}",
             "data": data,
-            "message": {"message_id": message_id, "chat": {"id": chat}},
+            "message": {"message_id": message_id, "chat": {"id": chat, "type": "private"}, "from": {"id": chat}},
         })
 
     def son_cevap(self):
@@ -660,6 +660,7 @@ def test_n5_mutate_tum_durumu_derin_kopyalamaz_ve_sira_korunur(tmp_path, monkeyp
 def _dogrulanmis_yanit(manifest, chat, reply_message_id, from_bot=True):
     return {
         "text": "kullanıcı notu", "message_id": 424242,
+        "chat": {"id": chat, "type": "private"}, "from": {"id": chat},
         "reply_to_message": {
             "message_id": reply_message_id,
             "from": {"is_bot": from_bot},

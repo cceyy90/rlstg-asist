@@ -119,7 +119,7 @@ def test_eksik_yapilandirma_logu_token_icermez(monkeypatch, capsys):
 def test_yetkisiz_mesaj_girdi_olmaz(ortam, monkeypatch):
     monkeypatch.delenv("ALLOWED_CHAT_IDS", raising=False)
     vds_bot.mesaj_isle({"update_id": 900, "message": {
-        "chat": {"id": YETKISIZ}, "text": "merhaba",
+        "chat": {"id": YETKISIZ, "type": "private"}, "from": {"id": YETKISIZ}, "text": "merhaba",
     }})
 
     assert ortam.pending == {}
@@ -140,10 +140,10 @@ def test_yetkisiz_callback_gorev_uretmez(ortam, monkeypatch):
 def test_yetkili_sohbet_auto_ve_manuel_girisleri_calisir(ortam, monkeypatch):
     monkeypatch.setenv("ALLOWED_CHAT_IDS", str(IZINLI))
     vds_bot.mesaj_isle({"update_id": 901, "message": {
-        "chat": {"id": IZINLI}, "video": {"file_id": "F1", "file_size": 10}, "caption": "not",
+        "chat": {"id": IZINLI, "type": "private"}, "from": {"id": IZINLI}, "video": {"file_id": "F1", "file_size": 10}, "caption": "not",
     }})
     vds_bot.mesaj_isle({"update_id": 902, "message": {
-        "chat": {"id": IZINLI}, "text": "metin girdisi",
+        "chat": {"id": IZINLI, "type": "private"}, "from": {"id": IZINLI}, "text": "metin girdisi",
     }})
     assert set(ortam.pending) == {"901", "902"}
 
@@ -161,7 +161,7 @@ def test_yetkili_sohbet_auto_ve_manuel_girisleri_calisir(ortam, monkeypatch):
 def test_allowlist_disi_mesaj_kalici_kayda_yazilmaz(ortam, monkeypatch):
     monkeypatch.setenv("ALLOWED_CHAT_IDS", str(IZINLI))
     vds_bot.mesaj_isle({"update_id": 903, "message": {
-        "chat": {"id": YETKISIZ}, "text": "sızma denemesi",
+        "chat": {"id": YETKISIZ, "type": "private"}, "from": {"id": YETKISIZ}, "text": "sızma denemesi",
     }})
     depo = PendingInputStore(vds_bot.PENDING_INPUT_ROOT)
     assert depo.list() == []

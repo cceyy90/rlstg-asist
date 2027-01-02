@@ -204,7 +204,7 @@ def _buton_bas(ortam, session_id, *, message_id, monkeypatch):
     monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
     vds_bot._controlled_callback({
         "id": f"cb-{message_id}", "data": text,
-        "message": {"message_id": message_id, "chat": {"id": CHAT_ID}},
+        "message": {"message_id": message_id, "chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID}},
     })
 
 

@@ -339,7 +339,7 @@ def test_manel_kapasite_engeli_sonrasi_resume_ayni_asamayi_korur(ortam, monkeypa
     vds_bot._controlled_callback({
         "id": "cb-resume",
         "data": f"ctl:resume:{sid}",
-        "message": {"message_id": 88, "chat": {"id": CHAT_ID}},
+        "message": {"message_id": 88, "chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID}},
     })
     devam = ortam.calistir_sonraki()
     assert devam["stage"] == "B" and devam["session_id"] == sid
@@ -368,7 +368,7 @@ def test_manel_cift_onay_callbacki_tek_gorev_ureti(ortam):
     callback = {
         "id": "cb-story-ok",
         "data": f"ctl:story_ok:{sid}:{token}",
-        "message": {"message_id": 77, "chat": {"id": CHAT_ID}},
+        "message": {"message_id": 77, "chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID}},
     }
     vds_bot._controlled_callback(callback)
     vds_bot._controlled_callback({**callback, "id": "cb-story-ok-repeat"})
