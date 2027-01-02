@@ -2054,8 +2054,8 @@ class ControlledPipeline:
         manifest = self.store.update_stage_feedback(
             session_id, manifest["revision"], "caption", note,
         )
-        hashtags = re.findall(r"(?<!\\w)#[\\w]+", note, flags=re.UNICODE)
-        caption_text = re.sub(r"(?<!\\w)#[\\w]+", "", note).strip()
+        hashtags = re.findall(r"(?<!\w)#[\w]+", note, flags=re.UNICODE)
+        caption_text = re.sub(r"(?<!\w)#[\w]+", "", note).strip()
         candidate = {
             "reels_aciklamasi": caption_text,
             "reels_hashtagleri": hashtags,
