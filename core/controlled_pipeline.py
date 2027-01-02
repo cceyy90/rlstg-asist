@@ -240,7 +240,7 @@ class ControlledPipeline:
         # pre-quarantine QA decision was PASS and the quarantine carries
         # explicit check evidence. A model/core FAIL without a target remains
         # blocking; a quarantine marker alone is never sufficient.
-        if overall == "FAIL" and not normalized and not any(missing.values()):
+        if overall == "FAIL" and not normalized:
             model_overall = str(qa_state.get("overall_model") or "").strip().upper()
             explicit_quarantine = any(
                 isinstance(record, dict)
@@ -251,7 +251,12 @@ class ControlledPipeline:
                 )
                 for record in social_status.values()
             )
-            if model_overall != "PASS" or not explicit_quarantine:
+            # Missing social checks can explain a quarantine only when the
+            # pre-quarantine QA decision was PASS. A separate/general FAIL
+            # cannot be hidden by also carrying a missing social field.
+            if model_overall != "PASS":
+                return False
+            if not any(missing.values()) and not explicit_quarantine:
                 return False
         for asset in set(missing) | {
             asset for target, asset in (
