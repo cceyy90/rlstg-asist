@@ -560,6 +560,16 @@ class SessionManifestStore:
                 approval_map.pop(name, None)
             if clean_stages:
                 self._drop_pending_revisions(manifest, clean_stages, owner=clean_owner)
+            if clean_feedback:
+                metadata = dict(manifest.get("metadata") or {})
+                feedback = dict(metadata.get("stage_feedback") or {})
+                for stage in clean_feedback:
+                    feedback.pop(stage, None)
+                if feedback:
+                    metadata["stage_feedback"] = feedback
+                else:
+                    metadata.pop("stage_feedback", None)
+                manifest["metadata"] = metadata
             manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
 
@@ -1020,6 +1030,7 @@ class SessionManifestStore:
         artifact_paths: dict[str, str | Path], input_hash: str | None = None,
         *, approvals: list[str] | None = None,
         stages: list[str] | None = None, stage_owner: str = "",
+        clear_feedback_stages: list[str] | None = None,
     ) -> dict[str, Any]:
         """Register a complete derived-artifact package in one manifest commit.
 
@@ -1063,6 +1074,7 @@ class SessionManifestStore:
 
         clean_approvals = {str(x).strip() for x in (approvals or []) if str(x).strip()}
         clean_stages = {str(x).strip().lower() for x in (stages or []) if str(x).strip()}
+        clean_feedback = {str(x).strip().lower() for x in (clear_feedback_stages or []) if str(x).strip()}
         clean_owner = str(stage_owner or "").strip()
 
         def mutate(manifest):

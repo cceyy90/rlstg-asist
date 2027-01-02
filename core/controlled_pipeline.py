@@ -2048,15 +2048,13 @@ class ControlledPipeline:
             approvals=["threads", "cover", "cover_visual"],
             stages=["caption", "threads"],
             stage_owner=task_id,
+            clear_feedback_stages=[
+                stage for stage, clear in (
+                    ("threads", clear_threads_feedback),
+                    ("caption", clear_caption_feedback),
+                ) if clear
+            ],
         )
-        if clear_threads_feedback:
-            manifest = self.store.clear_stage_feedback(
-                session_id, manifest["revision"], "threads",
-            )
-        if clear_caption_feedback:
-            manifest = self.store.clear_stage_feedback(
-                session_id, manifest["revision"], "caption",
-            )
         threads_quarantined = (
             isinstance(qa_state.get("social_asset_status"), dict)
             and (qa_state["social_asset_status"].get("threads") or {}).get("status") == "QUARANTINE_ASSET"
