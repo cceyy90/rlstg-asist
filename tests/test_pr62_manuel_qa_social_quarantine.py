@@ -28,6 +28,11 @@ def test_pr62_manuel_qa_pass_core_pass_oldugunda_sosyal_hedefi_kabul_eder():
         caption_check="FAIL: caption format is outside the allowed length",
         threads_check="FAIL: Threads text repeats the opening",
         cover_check="FAIL: selected cover title is not suitable",
+        social_asset_status={
+            "caption": {"status": "QUARANTINE_ASSET"},
+            "threads": {"status": "QUARANTINE_ASSET"},
+        },
+        cover_asset_status={"status": "UNVERIFIED"},
     )
     assert ControlledPipeline._qa_state_passed(state) is True
 
@@ -37,6 +42,11 @@ def test_pr62_manuel_qa_eksik_sosyal_kontrolleri_karantina_kapsaminda_tutar():
         missing_required_checks={
             "caption": ["caption_check", "hashtag_check"],
             "threads": ["threads_check"],
+        },
+        overall="FAIL",
+        social_asset_status={
+            "caption": {"status": "QUARANTINE_ASSET"},
+            "threads": {"status": "QUARANTINE_ASSET"},
         },
     )
     assert ControlledPipeline._qa_state_passed(state) is True
