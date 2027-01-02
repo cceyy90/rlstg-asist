@@ -67,7 +67,7 @@ class Ortam:
         vds_bot.mesaj_isle({
             "update_id": update_id,
             "message": {
-                "chat": {"id": CHAT_ID},
+                "chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID},
                 "video": {"file_id": f"FILE-{update_id}", "file_size": 1_000_000},
                 "caption": note,
             },
@@ -76,14 +76,14 @@ class Ortam:
     def metin_gonder(self, update_id, *, text="Elektrikli araç pazarı"):
         vds_bot.mesaj_isle({
             "update_id": update_id,
-            "message": {"chat": {"id": CHAT_ID}, "text": text},
+            "message": {"chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID}, "text": text},
         })
 
     def sec(self, update_id, *, data=None, callback_id="cb-1", chat=CHAT_ID):
         vds_bot.buton_isle({
-            "id": callback_id,
+            "id": callback_id, "from": {"id": chat},
             "data": data or f"mode:dengeli:{update_id}",
-            "message": {"message_id": 700, "chat": {"id": chat}},
+            "message": {"message_id": 700, "chat": {"id": chat, "type": "private"}},
         })
 
     def yeniden_baslat(self):
@@ -328,7 +328,7 @@ def test_kalici_girdi_deposu_kurulamazsa_secim_butonu_gosterilmez(tmp_path, monk
     monkeypatch.setattr(vds_bot, "_PENDING_STORE", None)
 
     vds_bot.mesaj_isle({"update_id": 113, "message": {
-        "chat": {"id": CHAT_ID}, "text": "depo yokken metin",
+        "chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID}, "text": "depo yokken metin",
     }})
 
     # Ne buton ne de bellekte yarım kayıt kalır.
@@ -349,7 +349,7 @@ def test_kalici_kayit_disk_hatasi_verirse_buton_gosterilmez_ve_bellek_temizlenir
     monkeypatch.setattr(vds_bot, "_PENDING_STORE", depo, raising=False)
 
     vds_bot.mesaj_isle({"update_id": 114, "message": {
-        "chat": {"id": CHAT_ID},
+        "chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID},
         "video": {"file_id": "FILE-114", "file_size": 1000},
         "caption": "disk dolu senaryosu",
     }})
@@ -367,7 +367,7 @@ def test_put_hatasindan_sonra_kuyrukta_hicbir_gorev_olusmaz(tmp_path, monkeypatc
     monkeypatch.setattr(vds_bot, "_PENDING_STORE", depo, raising=False)
 
     vds_bot.mesaj_isle({"update_id": 115, "message": {
-        "chat": {"id": CHAT_ID}, "text": "kaydedilemeyen girdi",
+        "chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID}, "text": "kaydedilemeyen girdi",
     }})
     assert scheduler.tasks_with_state("queued") == []
     assert pending == {}
@@ -376,7 +376,7 @@ def test_put_hatasindan_sonra_kuyrukta_hicbir_gorev_olusmaz(tmp_path, monkeypatc
     # görev üretir.
     monkeypatch.setattr(vds_bot, "_PENDING_STORE", None, raising=False)
     vds_bot.mesaj_isle({"update_id": 116, "message": {
-        "chat": {"id": CHAT_ID}, "text": "kaydedilen girdi",
+        "chat": {"id": CHAT_ID, "type": "private"}, "from": {"id": CHAT_ID}, "text": "kaydedilen girdi",
     }})
     assert "İçerik türünü seç" in sent[-1]["text"]
     assert _depo().get("116")["text"] == "kaydedilen girdi"

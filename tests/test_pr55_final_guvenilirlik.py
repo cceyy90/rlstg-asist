@@ -82,9 +82,9 @@ class Ortam:
 
     def bas(self, data, *, message_id, chat=CHAT_ID):
         vds_bot._controlled_callback({
-            "id": f"cb-{uuid.uuid4().hex[:8]}",
+            "id": f"cb-{uuid.uuid4().hex[:8]}", "from": {"id": chat},
             "data": data,
-            "message": {"message_id": message_id, "chat": {"id": chat}},
+            "message": {"message_id": message_id, "chat": {"id": chat, "type": "private"}},
         })
 
     def son_cevap(self):
@@ -378,8 +378,8 @@ def test_p1_1_ilk_asama_gorevi_calisirken_iptal_kaynak_videoyu_silmez(ortam):
     try:
         # Gerçek seçim yolu: buton_isle MANUEL görevi tg_* ile kuyruğa alır.
         vds_bot.buton_isle({
-            "id": "cb-p1-1", "data": f"manual:dengeli:{uid}",
-            "message": {"message_id": 910, "chat": {"id": CHAT_ID}},
+            "id": "cb-p1-1", "from": {"id": CHAT_ID}, "data": f"manual:dengeli:{uid}",
+            "message": {"message_id": 910, "chat": {"id": CHAT_ID, "type": "private"}},
         })
     finally:
         vds_bot.PENDING.pop(uid, None)
@@ -434,8 +434,8 @@ def test_p1_1_ikinci_iptal_kapisi_a_kuyrukta_gorevi_ve_kaynagi_korur(ortam, clai
     try:
         # İlk Stage A görevi gerçek buton_isle yoluyla tg_<update_id> olarak eklenir.
         vds_bot.buton_isle({
-            "id": "cb-p1-1-a-kuyrukta", "data": f"manual:dengeli:{uid}",
-            "message": {"message_id": 911, "chat": {"id": CHAT_ID}},
+            "id": "cb-p1-1-a-kuyrukta", "from": {"id": CHAT_ID}, "data": f"manual:dengeli:{uid}",
+            "message": {"message_id": 911, "chat": {"id": CHAT_ID, "type": "private"}},
         })
     finally:
         vds_bot.PENDING.pop(uid, None)
@@ -660,6 +660,7 @@ def test_n5_mutate_tum_durumu_derin_kopyalamaz_ve_sira_korunur(tmp_path, monkeyp
 def _dogrulanmis_yanit(manifest, chat, reply_message_id, from_bot=True):
     return {
         "text": "kullanıcı notu", "message_id": 424242,
+        "chat": {"id": chat, "type": "private"}, "from": {"id": chat},
         "reply_to_message": {
             "message_id": reply_message_id,
             "from": {"is_bot": from_bot},

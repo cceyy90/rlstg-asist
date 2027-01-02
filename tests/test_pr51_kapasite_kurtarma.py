@@ -203,8 +203,8 @@ def _buton_bas(ortam, session_id, *, message_id, monkeypatch):
     text = f"ctl:resume:{session_id}"
     monkeypatch.setattr(vds_bot, "chat_allowed", lambda _chat: True)
     vds_bot._controlled_callback({
-        "id": f"cb-{message_id}", "data": text,
-        "message": {"message_id": message_id, "chat": {"id": CHAT_ID}},
+        "id": f"cb-{message_id}", "from": {"id": CHAT_ID}, "data": text,
+        "message": {"message_id": message_id, "chat": {"id": CHAT_ID, "type": "private"}},
     })
 
 

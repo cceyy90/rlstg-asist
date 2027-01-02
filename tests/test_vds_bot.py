@@ -451,7 +451,7 @@ def test_buton_secim_mesaj_id_kalici_kuyruga_tasinir(monkeypatch):
     monkeypatch.setattr(vds_bot, "edit", lambda *_a, **_k: None)
 
     vds_bot.buton_isle({
-        "id": "callback-1",
+        "id": "callback-1", "from": {"id": 42},
         "data": "mode:dengeli:77",
         "message": {"chat": {"id": 42}, "message_id": 501},
     })
@@ -516,8 +516,8 @@ def test_manual_secimi_ayni_durable_worker_uzerinden_a_asamasina_kuyruklanir(mon
     monkeypatch.setattr(vds_bot, "edit", lambda *_a, **_k: None)
 
     vds_bot.buton_isle({
-        "id": "manual-callback", "data": "manual:dengeli:91",
-        "message": {"chat": {"id": 42}, "message_id": 901},
+        "id": "manual-callback", "from": {"id": 42}, "data": "manual:dengeli:91",
+        "message": {"chat": {"id": 42, "type": "private"}, "message_id": 901},
     })
 
     assert saved[0][1]["mode"] == "MANUEL"
@@ -624,7 +624,7 @@ def test_controlled_text_reply_becomes_stage_note_not_a_new_auto_job(monkeypatch
     monkeypatch.setattr(vds_bot, "_enqueue_manual_task", lambda *a, **k: queued.append((a, k, manifest["metadata"].get("awaiting_input"))))
     monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
     consumed = vds_bot._controlled_text_input(42, {
-        "message_id": 123, "text": "Fiyatı güncelle, DUO doğallığını koru.",
+        "message_id": 123, "from": {"id": 42}, "chat": {"id": 42, "type": "private"}, "text": "Fiyatı güncelle, DUO doğallığını koru.",
         "reply_to_message": {"message_id": 900, "from": {"is_bot": True}},
     })
     assert consumed is True
@@ -717,7 +717,7 @@ def test_controlled_text_input_keeps_awaiting_state_when_enqueue_fails(monkeypat
                         lambda *_a, **_k: (_ for _ in ()).throw(OSError("queue unavailable")))
     monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: None)
     assert vds_bot._controlled_text_input(42, {
-        "message_id": 456, "text": "Daha kısa yaz.",
+        "message_id": 456, "from": {"id": 42}, "chat": {"id": 42, "type": "private"}, "text": "Daha kısa yaz.",
         "reply_to_message": {"message_id": 903, "from": {"is_bot": True}},
     }) is True
     assert manifest["metadata"].get("awaiting_input") == "script_feedback"
@@ -741,6 +741,7 @@ def test_controlled_text_input_rejects_stale_waiting_state(monkeypatch):
     monkeypatch.setattr(vds_bot, "_controlled_store", Store)
     monkeypatch.setattr(vds_bot, "send", lambda _chat, text, **_k: messages.append(text))
     assert vds_bot._controlled_text_input(42, {
+        "from": {"id": 42}, "chat": {"id": 42, "type": "private"},
         "text": "Yanlış aşama girdisi.",
         "reply_to_message": {"message_id": 904, "from": {"is_bot": True}},
     }) is True
@@ -823,7 +824,7 @@ def test_story_approval_enqueue_failure_rolls_manifest_back_to_approval_stage(mo
 
     vds_bot._controlled_callback({
         "id": "callback-1", "data": f"ctl:story_ok:{sid}:{'a' * 16}",
-        "message": {"message_id": 77, "chat": {"id": 42}},
+        "message": {"message_id": 77, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}},
     })
     assert manifest["status"] == "HIKAYE_BEKLIYOR"
 
@@ -858,9 +859,9 @@ def test_controlled_callback_rejects_stale_script_approval(monkeypatch):
     monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
 
     vds_bot._controlled_callback({
-        "id": "stale-callback",
+        "id": "stale-callback", "from": {"id": 42},
         "data": f"ctl:script_ok:{sid}:{'a' * 16}",
-        "message": {"message_id": 88, "chat": {"id": 42}},
+        "message": {"message_id": 88, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}},
     })
 
     assert responses
@@ -1049,9 +1050,9 @@ def test_controlled_callback_resolves_ambiguous_delivery(monkeypatch):
     monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
 
     vds_bot._controlled_callback({
-        "id": "resolve-callback",
+        "id": "resolve-callback", "from": {"id": 42},
         "data": f"ctl:resolve_not_delivered:{sid}",
-        "message": {"message_id": 99, "chat": {"id": 42}},
+        "message": {"message_id": 99, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}},
     })
 
     assert manifest["status"] == "HATA_KALICI"
@@ -1191,9 +1192,9 @@ def test_script_approval_rejects_old_text_only_token_when_checkpoint_changes(mon
 
     # Eski düğme yalnızca düz metin hash'ini taşıyor; checkpoint hash'i farklı.
     vds_bot._controlled_callback({
-        "id": "old-script-approval",
+        "id": "old-script-approval", "from": {"id": 42},
         "data": f"ctl:script_ok:{sid}:{text_hash[:16]}",
-        "message": {"message_id": 91, "chat": {"id": 42}},
+        "message": {"message_id": 91, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}},
     })
 
     assert responses
@@ -1233,9 +1234,9 @@ def test_controlled_prompt_persists_exact_bot_message_id(monkeypatch):
     monkeypatch.setattr(vds_bot, "send", lambda *_a, **_k: {"message_id": 777})
 
     vds_bot._controlled_callback({
-        "id": "prompt-callback",
+        "id": "prompt-callback", "from": {"id": 42},
         "data": f"ctl:script_ai:{sid}",
-        "message": {"message_id": 55, "chat": {"id": 42}},
+        "message": {"message_id": 55, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}},
     })
 
     assert manifest["metadata"]["awaiting_input"] == "script_feedback"

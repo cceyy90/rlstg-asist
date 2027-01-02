@@ -337,9 +337,9 @@ def test_manel_kapasite_engeli_sonrasi_resume_ayni_asamayi_korur(ortam, monkeypa
     _kapasite_olc(monkeypatch, ortam.kayit, yeterli=True)
     ortam.kayit["worker"].clear()
     vds_bot._controlled_callback({
-        "id": "cb-resume",
+        "id": "cb-resume", "from": {"id": CHAT_ID},
         "data": f"ctl:resume:{sid}",
-        "message": {"message_id": 88, "chat": {"id": CHAT_ID}},
+        "message": {"message_id": 88, "chat": {"id": CHAT_ID, "type": "private"}},
     })
     devam = ortam.calistir_sonraki()
     assert devam["stage"] == "B" and devam["session_id"] == sid
@@ -366,9 +366,9 @@ def test_manel_cift_onay_callbacki_tek_gorev_ureti(ortam):
     sid = _kontrollu_oturum(ortam, hedef="HIKAYE_BEKLIYOR")
     token = ortam.store.read(sid)["artifacts"]["story"]["sha256"][:16]
     callback = {
-        "id": "cb-story-ok",
+        "id": "cb-story-ok", "from": {"id": CHAT_ID},
         "data": f"ctl:story_ok:{sid}:{token}",
-        "message": {"message_id": 77, "chat": {"id": CHAT_ID}},
+        "message": {"message_id": 77, "chat": {"id": CHAT_ID, "type": "private"}},
     }
     vds_bot._controlled_callback(callback)
     vds_bot._controlled_callback({**callback, "id": "cb-story-ok-repeat"})

@@ -921,13 +921,12 @@ def _telegram_user_matches_owner(user_id, chat_id, chat_type, owner_user_id=""):
     """
     sender = str(user_id or "").strip()
     owner = str(owner_user_id or "").strip()
-    if owner:
-        return bool(sender) and sender == owner
+    # Every caller handles a real Telegram update. Missing sender identity
+    # cannot be authenticated, even for legacy sessions without an owner ID.
     if not sender:
-        # Telegram callback/message updates carry from.id. Keep compatibility
-        # for legacy internal callers that construct a non-Telegram payload;
-        # every real group update with a sender is still checked below.
-        return True
+        return False
+    if owner:
+        return sender == owner
     return str(chat_type or "").strip().lower() == "private" and sender == str(chat_id or "").strip()
 
 
