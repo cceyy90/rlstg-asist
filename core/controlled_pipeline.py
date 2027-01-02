@@ -1982,6 +1982,10 @@ class ControlledPipeline:
         package = self._load_verified_qa_package(session_id, manifest)
         if package is None or not self._qa_state_passed(package[1]):
             raise SessionError("Güncel Threads metni için PASS vermiş QA paketi doğrulanamadı.")
+        social_status = package[1].get("social_asset_status") or {}
+        threads_status = social_status.get("threads") if isinstance(social_status, dict) else None
+        if isinstance(threads_status, dict) and threads_status.get("status") == "QUARANTINE_ASSET":
+            raise SessionError("QA tarafından karantinaya alınan Threads metni onaylanamaz; karantinada bırak veya yeniden üret.")
         return self.store.approve_threads(session_id, expected_revision)
 
     def prepare_cover_after_threads_approval(
