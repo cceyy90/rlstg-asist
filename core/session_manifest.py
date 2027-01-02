@@ -558,7 +558,7 @@ class SessionManifestStore:
             approval_map = manifest.setdefault("approvals", {})
             for name in clean_approvals:
                 approval_map.pop(name, None)
-            if clean_stages and clean_owner:
+            if clean_stages:
                 self._drop_pending_revisions(manifest, clean_stages, owner=clean_owner)
             manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
