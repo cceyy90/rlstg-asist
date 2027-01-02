@@ -2025,7 +2025,8 @@ class ControlledPipeline:
         reels_state = self._load_json(session_id, "reels_state")
         duo_plan = self._load_json(session_id, "duo_plan")
         duo_script = self._load_json(session_id, "duo_script")
-        caption_state = self._load_json(session_id, "caption_state")
+        previous_caption = self._load_json(session_id, "caption_state")
+        caption_state = previous_caption
         previous_threads = self._load_json(session_id, "threads_state")
         context = self._load_json(session_id, "production_context")
         if candidate_caption is not None:
@@ -2114,7 +2115,7 @@ class ControlledPipeline:
         if manual_threads_candidate:
             edited_assets.add("threads")
         untouched_rejected_assets = self._untouched_social_quarantine_assets(
-            qa_state, self._load_json(session_id, "caption_state"), previous_threads,
+            qa_state, previous_caption, previous_threads,
             edited_assets,
         )
         # A social-only quarantine may let the initial MANUEL production
