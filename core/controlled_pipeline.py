@@ -2405,13 +2405,17 @@ class ControlledPipeline:
                 existing_video = self._artifact_path(manifest, "final_video")
             except SessionError:
                 existing_video = None
-            if existing_video is not None and not legacy_continuation and not cover_skipped:
+            if existing_video is not None and not legacy_continuation:
                 try:
                     previous_payload = self._load_json(session_id, "payload")
                 except SessionError:
                     previous_payload = None
-                if not self._render_used_approved_cover(manifest, previous_payload):
-                    log("♻️ Önceki final video güncel onaylı kapakla üretilmemiş; yeniden render ediliyor.")
+                reusable = (
+                    isinstance(previous_payload, dict)
+                    and previous_payload.get("cover_quarantined_skip") is True
+                ) if cover_skipped else self._render_used_approved_cover(manifest, previous_payload)
+                if not reusable:
+                    log("♻️ Önceki final video güncel kapak kararına bağlı değil; yeniden render ediliyor.")
                     manifest = self.store.invalidate_artifacts(
                         session_id, manifest["revision"], ["final_video", "payload"],
                     )
