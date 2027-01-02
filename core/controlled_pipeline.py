@@ -2572,9 +2572,6 @@ class ControlledPipeline:
         previous_qa_hash = (
             (manifest.get("artifacts") or {}).get("qa_state") or {}
         ).get("sha256")
-        manifest = self.store.update_stage_feedback(
-            session_id, manifest["revision"], "cover", note,
-        )
         metadata = manifest.get("metadata") or {}
         video_state = self._load_json(session_id, "video_state")
         fact_state = self._load_json(session_id, "fact_state")
