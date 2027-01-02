@@ -169,28 +169,43 @@ class ControlledPipeline:
         missing = qa_state.get("missing_required_checks") or {}
         if not isinstance(missing, dict):
             return False
-        if any(asset not in {"caption", "threads"} for asset in missing):
+        allowed_missing = {
+            "caption": {"caption_check", "hashtag_check"},
+            "threads": {"threads_check"},
+        }
+        if any(
+            asset not in allowed_missing
+            or not isinstance(checks, list)
+            or not set(checks) <= allowed_missing[asset]
+            for asset, checks in missing.items()
+        ):
             return False
         social_status = qa_state.get("social_asset_status")
-        if overall == "FAIL" and not normalized and not social_status:
-            return False
         if social_status is None:
             social_status = {}
         elif not isinstance(social_status, dict):
             return False
-        if normalized or social_status:
-            for target, asset in (
-                ("CAPTION_FAIL", "caption"),
-                ("THREADS_FAIL", "threads"),
+        for asset, record in social_status.items():
+            if (
+                asset not in {"caption", "threads"}
+                or not isinstance(record, dict)
+                or record.get("status") != "QUARANTINE_ASSET"
             ):
-                if target in normalized:
-                    record = social_status.get(asset)
-                    if not isinstance(record, dict) or record.get("status") != "QUARANTINE_ASSET":
-                        return False
-            if "COVER_FAIL" in normalized:
-                cover_status = qa_state.get("cover_asset_status")
-                if not isinstance(cover_status, dict) or cover_status.get("status") != "UNVERIFIED":
-                    return False
+                return False
+        if overall == "FAIL" and not normalized and not social_status:
+            return False
+        for asset in set(missing) | {
+            asset for target, asset in (
+                ("CAPTION_FAIL", "caption"), ("THREADS_FAIL", "threads"),
+            ) if target in normalized
+        }:
+            record = social_status.get(asset)
+            if not isinstance(record, dict) or record.get("status") != "QUARANTINE_ASSET":
+                return False
+        if "COVER_FAIL" in normalized:
+            cover_status = qa_state.get("cover_asset_status")
+            if not isinstance(cover_status, dict) or cover_status.get("status") != "UNVERIFIED":
+                return False
         return True
 
     def _load_verified_qa_package(self, session_id: str, manifest: dict[str, Any]):
