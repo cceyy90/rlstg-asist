@@ -1015,6 +1015,72 @@ class SessionManifestStore:
             }
         return self._write_update(session_id, expected_revision, mutate)
 
+    def register_artifacts_atomic(
+        self, session_id: str, expected_revision: int,
+        artifact_paths: dict[str, str | Path], input_hash: str | None = None,
+        *, approvals: list[str] | None = None,
+        stages: list[str] | None = None, stage_owner: str = "",
+    ) -> dict[str, Any]:
+        """Register a complete derived-artifact package in one manifest commit.
+
+        All files are validated and fsynced before the compare-and-swap write.
+        If any validation or revision check fails, the previous manifest
+        package remains authoritative; content-addressed staged files are
+        harmless orphans and can be cleaned by the normal session lifecycle.
+        """
+        if not isinstance(artifact_paths, dict) or not artifact_paths:
+            raise ValueError("Atomic artifact package must contain at least one artifact.")
+        session_dir = self._session_dir(session_id).resolve()
+        records: dict[str, dict[str, Any]] = {}
+        for raw_name, raw_path in artifact_paths.items():
+            name = str(raw_name or "").strip()
+            if not name or name in records:
+                raise ValueError("Atomic artifact names must be unique and non-empty.")
+            candidate = Path(raw_path)
+            if candidate.is_symlink():
+                raise SessionError("Symlink artifact kabul edilmez.")
+            path = candidate.resolve()
+            try:
+                relative = path.relative_to(session_dir)
+            except ValueError as exc:
+                raise SessionError("Artifact oturum klasörünün dışında olamaz.") from exc
+            if not path.is_file() or path.is_symlink():
+                raise SessionError("Artifact normal bir dosya olmalı.")
+            with path.open("rb") as artifact_stream:
+                os.fsync(artifact_stream.fileno())
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            records[name] = {
+                "path": relative.as_posix(),
+                "sha256": sha256_file(path),
+                "size_bytes": path.stat().st_size,
+                "input_hash": None,
+                "registered_at": time.time(),
+            }
+
+        clean_approvals = {str(x).strip() for x in (approvals or []) if str(x).strip()}
+        clean_stages = {str(x).strip().lower() for x in (stages or []) if str(x).strip()}
+        clean_owner = str(stage_owner or "").strip()
+
+        def mutate(manifest):
+            actual_input_hash = manifest.get("input_hash")
+            if input_hash is not None and input_hash != actual_input_hash:
+                raise RevisionConflict("Artifact farklı input_hash ile üretildi.")
+            for record in records.values():
+                record["input_hash"] = actual_input_hash
+            manifest.setdefault("artifacts", {}).update(records)
+            approval_map = manifest.setdefault("approvals", {})
+            for approval in clean_approvals:
+                approval_map.pop(approval, None)
+            if clean_stages and clean_owner:
+                self._drop_pending_revisions(manifest, clean_stages, owner=clean_owner)
+            manifest["last_user_activity_at"] = time.time()
+
+        return self._write_update(session_id, expected_revision, mutate)
+
     def verify_source(self, session_id: str) -> Path | None:
         """Return the source video only when its recorded SHA-256 still matches."""
         manifest = self.read(session_id)
