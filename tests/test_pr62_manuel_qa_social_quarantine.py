@@ -112,18 +112,15 @@ def test_pr67_gerekcesiz_genel_fail_sadece_bos_sosyal_karantinayla_gecemez():
 
 
 def test_pr69_empty_threads_quarantine_after_pre_quarantine_pass_is_nonblocking():
-    state = _qa(
-        overall="FAIL",
-        overall_model="PASS",
-        regeneration_targets=[],
-        social_asset_status={
-            "threads": {
-                "status": "QUARANTINE_ASSET",
-                "checks": ["threads_check"],
-                "rejections": [{"check": "threads_check", "type": "empty"}],
-            },
-        },
+    state, _caption, threads = ControlledPipeline._quarantine_social_qa_outputs(
+        _qa(overall="PASS"),
+        {"reels_aciklamasi": "Geçerli caption", "reels_hashtagleri": []},
+        {"threads_aciklamasi": ""},
     )
+    assert threads == {"threads_aciklamasi": ""}
+    assert state["overall_model"] == "PASS"
+    assert state["overall"] == "FAIL"
+    assert state["social_asset_status"]["threads"]["checks"] == ["threads_check"]
     assert ControlledPipeline._qa_state_passed(state) is True
 
 
