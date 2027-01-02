@@ -1713,6 +1713,12 @@ class ControlledPipeline:
         self._require_controlled(manifest)
         if manifest.get("status") != "KAPAK_BEKLIYOR":
             raise InvalidTransition("Kapak notu yalnız kapak onay aşamasında gönderilebilir.")
+        self._require_no_pending_revision(manifest, "caption")
+        self._require_no_pending_revision(manifest, "threads")
+        pending = (manifest.get("metadata") or {}).get("pending_revisions") or {}
+        pending_cover = pending.get("cover") if isinstance(pending, dict) else None
+        if pending_cover and str(pending_cover.get("task_id") or "") != str(task_id or ""):
+            raise SessionError("Kapak için başka bir düzeltme işi bekliyor.")
         # The feedback note and the approval invalidation are persisted only
         # inside the atomic package commit below; until then the previous
         # package (artifacts and approvals) stays fully intact.
@@ -2380,6 +2386,8 @@ class ControlledPipeline:
         self._require_controlled(manifest)
         if manifest.get("status") != "KAPAK_BEKLIYOR":
             raise InvalidTransition("Kapak başlığı yalnız kapak onay aşamasında seçilebilir.")
+        for stage_name in ("cover", "caption", "threads"):
+            self._require_no_pending_revision(manifest, stage_name)
         record = (manifest.get("artifacts") or {}).get("cover")
         current_hash = record.get("sha256") if isinstance(record, dict) else None
         if not current_hash or str(cover_hash or "") != current_hash:
@@ -2542,6 +2550,8 @@ class ControlledPipeline:
         pending_cover = pending_revisions.get("cover") if isinstance(pending_revisions, dict) else None
         if pending_cover and str(pending_cover.get("task_id") or "") != str(task_id or ""):
             raise SessionError("Kapak için başka bir düzeltme işi bekliyor; eski manuel başlık reddedildi.")
+        self._require_no_pending_revision(manifest, "caption")
+        self._require_no_pending_revision(manifest, "threads")
         cover = self._verify_cover_binding(manifest)
         self._require_cover_preview_approved(manifest, cover)
         threads_hash_before = (
