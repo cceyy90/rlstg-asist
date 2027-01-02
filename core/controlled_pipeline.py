@@ -132,23 +132,6 @@ class ControlledPipeline:
             session_id, manifest["revision"], name, path,
         )
 
-    def _register_json_package(
-        self, session_id: str, values: dict[str, Any], *,
-        approvals: list[str] | None = None,
-        stages: list[str] | None = None, stage_owner: str = "",
-    ) -> dict[str, Any]:
-        """Stage immutable JSON artifacts, then publish the whole package once."""
-        manifest = self.store.read(session_id)
-        paths = {
-            name: self._write_json(session_id, name, value)
-            for name, value in values.items()
-        }
-        return self.store.register_artifacts_atomic(
-            session_id, manifest["revision"], paths,
-            input_hash=manifest.get("input_hash"),
-            approvals=approvals, stages=stages, stage_owner=stage_owner,
-        )
-
     @staticmethod
     def _normalize_qa_unavailable(qa_state: dict[str, Any]) -> bool:
         """Missing means legacy-compatible available; only literal False is explicit availability."""
@@ -1841,16 +1824,12 @@ class ControlledPipeline:
         clear_threads_feedback: bool = False, clear_caption_feedback: bool = False,
         task_id: str = "", revision_stage: str = "threads",
     ) -> dict[str, Any]:
-        """QA one Threads candidate against the preserved audio package.
+        """QA a targeted social edit against the preserved audio package.
 
-        Mirrors the reevaluate_cover integrity rule: the candidate (and its
-        QA result) are registered only when QA passes. On QA failure the
-        previously reviewed Threads artifact and its QA package stay intact
-        in the manifest, so the text shown to the user, the text that can
-        be approved, and the QA result always describe the same content.
-        The Threads approval itself is invalidated by the caller before
-        this runs, so no stale approval can cover the new candidate.
-        TTS audio and any render artifact are never touched here.
+        The candidate caption/Threads text and its QA result are staged as
+        immutable files and become visible in one manifest compare-and-swap.
+        On QA failure the previously reviewed social package stays intact.
+        TTS audio and any render artifact are never regenerated here.
         """
         log = self._log(log)
         manifest = self.store.read(session_id)
@@ -2066,7 +2045,7 @@ class ControlledPipeline:
         }
         context = self._load_json(session_id, "production_context")
         return self._apply_threads_candidate(
-            session_id, router, None, context.get("model_threads") or "manual",
+            session_id, router, None, context.get("model_threads") or "unknown",
             "", log, candidate_caption=candidate, clear_caption_feedback=True,
             task_id=task_id, revision_stage="caption",
         )
