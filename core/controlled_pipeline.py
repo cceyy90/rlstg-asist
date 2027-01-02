@@ -1643,11 +1643,14 @@ class ControlledPipeline:
             )
             qa_pass = self._qa_state_passed(qa_state)
 
-            manifest = self._register_json(session_id, "reels_state", reels_state)
-            manifest = self._register_json(session_id, "duo_plan", duo_plan)
-            manifest = self._register_json(session_id, "duo_script", duo_script)
-            manifest = self._register_json(session_id, "caption_state", caption_state)
-            manifest = self._register_json(session_id, "threads_state", threads_state)
+            manifest = self.store.read(session_id)
+            staged_paths = {
+                "reels_state": self._write_json(session_id, "reels_state", reels_state),
+                "duo_plan": self._write_json(session_id, "duo_plan", duo_plan),
+                "duo_script": self._write_json(session_id, "duo_script", duo_script),
+                "caption_state": self._write_json(session_id, "caption_state", caption_state),
+                "threads_state": self._write_json(session_id, "threads_state", threads_state),
+            }
             context = {
                 "model_reels": model_reels, "model_caption": model_caption,
                 "model_threads": model_threads, "tts_model": tts_model,
@@ -1658,15 +1661,26 @@ class ControlledPipeline:
                 "qa_rounds": 0,
             }
             context["qa_dependencies"] = {
-                name: manifest["artifacts"][name]["sha256"]
-                for name in (
-                    "tts_audio", "reels_state", "duo_plan", "duo_script",
-                    "caption_state", "threads_state",
-                )
+                "tts_audio": (manifest.get("artifacts") or {}).get("tts_audio", {}).get("sha256"),
+                **{
+                    name: sha256_file(staged_paths[name])
+                    for name in (
+                        "reels_state", "duo_plan", "duo_script",
+                        "caption_state", "threads_state",
+                    )
+                },
             }
-            # QA is registered last and acts as the complete-package marker.
-            manifest = self._register_json(session_id, "production_context", context)
-            manifest = self._register_json(session_id, "qa_state", qa_state)
+            staged_paths["production_context"] = self._write_json(
+                session_id, "production_context", context,
+            )
+            staged_paths["qa_state"] = self._write_json(session_id, "qa_state", qa_state)
+            # One compare-and-swap publishes every social/QA dependency and
+            # the final QA marker together; an interrupted write cannot
+            # expose a mixed package.
+            manifest = self.store.register_artifacts_atomic(
+                session_id, manifest["revision"], staged_paths,
+                input_hash=manifest.get("input_hash"),
+            )
             if not qa_pass:
                 manifest = self.store.transition(
                     session_id, manifest["revision"], "QA_KALDI",
