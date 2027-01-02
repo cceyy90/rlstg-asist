@@ -142,15 +142,96 @@ class ControlledPipeline:
 
     @staticmethod
     def _qa_state_passed(qa_state: Any) -> bool:
-        if not isinstance(qa_state, dict):
+        """Accept a safe core QA result while quarantining social-only failures.
+
+        A social target is not a video/audio failure. The corresponding asset
+        must be quarantined separately; no unknown or failed core check may
+        pass through this gate.
+        """
+        if not isinstance(qa_state, dict) or qa_state.get("qa_unavailable") is not False:
             return False
         targets = qa_state.get("regeneration_targets")
-        return (
-            qa_state.get("overall") == "PASS"
-            and type(targets) is list
-            and len(targets) == 0
-            and qa_state.get("qa_unavailable") is False
+        if type(targets) is not list:
+            return False
+        allowed = set(pipeline_core.QA_SOCIAL_NONBLOCKING_TARGETS)
+        normalized = {str(target).strip().upper().replace(" ", "_") for target in targets}
+        if not normalized <= allowed:
+            return False
+        overall = str(qa_state.get("overall") or "").strip().upper()
+        if overall not in {"PASS", "FAIL"}:
+            return False
+        # Do not let a social target list hide an independently failed core
+        # check. The authoritative check-to-target map is shared with AUTO QA.
+        for check, target in pipeline_core.QA_CHECK_TARGETS.items():
+            if pipeline_core._qa_check_fail_mi(qa_state.get(check)):
+                if target not in allowed:
+                    return False
+        missing = qa_state.get("missing_required_checks") or {}
+        if not isinstance(missing, dict):
+            return False
+        allowed_missing = {
+            "caption": {"caption_check", "hashtag_check"},
+            "threads": {"threads_check"},
+        }
+        if any(
+            asset not in allowed_missing
+            or not isinstance(checks, list)
+            or not set(checks) <= allowed_missing[asset]
+            for asset, checks in missing.items()
+        ):
+            return False
+        social_status = qa_state.get("social_asset_status")
+        if social_status is None:
+            social_status = {}
+        elif not isinstance(social_status, dict):
+            return False
+        for asset, record in social_status.items():
+            if (
+                asset not in {"caption", "threads"}
+                or not isinstance(record, dict)
+                or record.get("status") != "QUARANTINE_ASSET"
+            ):
+                return False
+        if overall == "FAIL" and not normalized and not social_status:
+            return False
+        for asset in set(missing) | {
+            asset for target, asset in (
+                ("CAPTION_FAIL", "caption"), ("THREADS_FAIL", "threads"),
+            ) if target in normalized
+        }:
+            record = social_status.get(asset)
+            if not isinstance(record, dict) or record.get("status") != "QUARANTINE_ASSET":
+                return False
+        if "COVER_FAIL" in normalized:
+            cover_status = qa_state.get("cover_asset_status")
+            if not isinstance(cover_status, dict) or cover_status.get("status") != "UNVERIFIED":
+                return False
+        return True
+
+    @staticmethod
+    def _quarantine_social_qa_outputs(qa_state: dict[str, Any], caption_state: Any, threads_state: Any):
+        """Quarantine every explicitly rejected social target in MANUEL.
+
+        The shared AUTO helper tracks detailed rejection history across its
+        bounded regeneration rounds. MANUEL has one Final QA decision here,
+        so every still-active social target must be quarantined immediately,
+        including concise format/length FAIL reasons.
+        """
+        pending = {"caption": set(), "threads": set()}
+        targets = qa_state.get("regeneration_targets") or []
+        if isinstance(targets, str):
+            targets = [part for part in targets.replace(",", " ").split() if part]
+        pipeline_core._qa_sosyal_retleri_guncelle(pending, qa_state, targets)
+        for target, asset, check in (
+            ("CAPTION_FAIL", "caption", "caption_check"),
+            ("THREADS_FAIL", "threads", "threads_check"),
+        ):
+            if target in {str(item).strip().upper().replace(" ", "_") for item in targets}:
+                pending[asset].add((check, "qa_target"))
+        qa_state, caption_state, threads_state = pipeline_core._qa_sosyal_karantinayi_uygula(
+            qa_state, pending, caption_state, threads_state,
         )
+        return qa_state, caption_state, threads_state
 
     def _load_verified_qa_package(self, session_id: str, manifest: dict[str, Any]):
         """Return a complete QA checkpoint only when every dependency hash matches."""
@@ -1344,8 +1425,13 @@ class ControlledPipeline:
                 manifest = self.store.transition(
                     session_id, current_manifest["revision"], "THREADS_BEKLIYOR",
                 )
+                threads_quarantined = (
+                    isinstance(recovered_qa.get("social_asset_status"), dict)
+                    and (recovered_qa["social_asset_status"].get("threads") or {}).get("status") == "QUARANTINE_ASSET"
+                )
                 return {
                     "manifest": manifest, "qa_pass": True, "threads_review": True,
+                    "threads_quarantined": threads_quarantined,
                     "threads_state": self._load_json(session_id, "threads_state"),
                     "qa_state": recovered_qa,
                 }
@@ -1484,11 +1570,13 @@ class ControlledPipeline:
             )
             qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
 
+            qa_state, caption_state, threads_state = self._quarantine_social_qa_outputs(
+                qa_state, caption_state, threads_state,
+            )
+            reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(
+                reels_state, qa_state,
+            )
             qa_pass = self._qa_state_passed(qa_state)
-            if qa_pass:
-                reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(
-                    reels_state, qa_state,
-                )
 
             manifest = self._register_json(session_id, "reels_state", reels_state)
             manifest = self._register_json(session_id, "duo_plan", duo_plan)
@@ -1531,8 +1619,13 @@ class ControlledPipeline:
             manifest = self.store.transition(
                 session_id, manifest["revision"], "THREADS_BEKLIYOR",
             )
+            threads_quarantined = (
+                isinstance(qa_state.get("social_asset_status"), dict)
+                and (qa_state["social_asset_status"].get("threads") or {}).get("status") == "QUARANTINE_ASSET"
+            )
             return {
                 "manifest": manifest, "qa_pass": True, "threads_review": True,
+                "threads_quarantined": threads_quarantined,
                 "threads_state": threads_state, "qa_state": qa_state,
             }
         except Exception as exc:
@@ -1710,8 +1803,14 @@ class ControlledPipeline:
         if manifest.get("status") != "THREADS_BEKLIYOR":
             raise InvalidTransition("Threads inceleme paketi yalnız Threads onay aşamasında açılır.")
         threads_state, qa_state, qa_pass = self._threads_review_artifacts(session_id, manifest)
+        threads_quarantined = (
+            isinstance(qa_state, dict)
+            and isinstance(qa_state.get("social_asset_status"), dict)
+            and (qa_state["social_asset_status"].get("threads") or {}).get("status") == "QUARANTINE_ASSET"
+        )
         return {
-            "manifest": manifest, "qa_pass": qa_pass, "qa_state": qa_state,
+            "manifest": manifest, "qa_pass": qa_pass and not threads_quarantined,
+            "threads_quarantined": threads_quarantined, "qa_state": qa_state,
             "threads_state": threads_state,
             "alternatives": self._threads_alternatives(threads_state),
         }
@@ -1919,6 +2018,10 @@ class ControlledPipeline:
         package = self._load_verified_qa_package(session_id, manifest)
         if package is None or not self._qa_state_passed(package[1]):
             raise SessionError("Güncel Threads metni için PASS vermiş QA paketi doğrulanamadı.")
+        social_status = package[1].get("social_asset_status") or {}
+        threads_status = social_status.get("threads") if isinstance(social_status, dict) else None
+        if isinstance(threads_status, dict) and threads_status.get("status") == "QUARANTINE_ASSET":
+            raise SessionError("QA tarafından karantinaya alınan Threads metni onaylanamaz; karantinada bırak veya yeniden üret.")
         return self.store.approve_threads(session_id, expected_revision)
 
     def prepare_cover_after_threads_approval(
@@ -2248,6 +2351,59 @@ class ControlledPipeline:
             "selected_index": index,
         }
 
+    def skip_quarantined_threads(self, session_id: str, router, log=None) -> dict[str, Any]:
+        """Skip only a Threads asset explicitly quarantined by the bound QA package."""
+        log = self._log(log)
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "THREADS_BEKLIYOR":
+            raise InvalidTransition("Threads atlama yalnız Threads inceleme aşamasında kullanılabilir.")
+        self._require_no_pending_revision(manifest, "threads")
+        package = self._load_verified_qa_package(session_id, manifest)
+        qa_state = package[1] if package is not None else None
+        status = (qa_state or {}).get("social_asset_status") or {}
+        threads_status = status.get("threads") if isinstance(status, dict) else None
+        if (
+            package is None or not self._qa_state_passed(qa_state)
+            or not isinstance(threads_status, dict)
+            or threads_status.get("status") != "QUARANTINE_ASSET"
+        ):
+            raise SessionError("Threads çıktısı QA tarafından karantinaya alınmamış; atlama izni yok.")
+        manifest = self.store.transition(session_id, manifest["revision"], "KAPAK_BEKLIYOR")
+        return self._prepare_cover_approval(session_id, router, manifest, log, refresh=True)
+
+    def skip_quarantined_cover(self, session_id: str) -> dict[str, Any]:
+        """Queue a render without a cover only when QA explicitly quarantined it."""
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "KAPAK_BEKLIYOR":
+            raise InvalidTransition("Kapak atlama yalnız kapak onay aşamasında kullanılabilir.")
+        self._require_no_pending_revision(manifest, "cover")
+        package = self._load_verified_qa_package(session_id, manifest)
+        if package is None or not self._qa_state_passed(package[1]):
+            raise SessionError("Güncel çekirdek QA paketi doğrulanamadı; kapak atlanamaz.")
+        qa_cover = package[1].get("cover_asset_status") or {}
+        cover = self._load_json(session_id, "cover")
+        artifacts = manifest.get("artifacts") or {}
+        qa_hash = (artifacts.get("qa_state") or {}).get("sha256")
+        reels_hash = (artifacts.get("reels_state") or {}).get("sha256")
+        if (
+            qa_cover.get("status") != "UNVERIFIED"
+            or (cover or {}).get("qa_state_hash") != qa_hash
+            or (cover or {}).get("reels_state_hash") != reels_hash
+            or (cover or {}).get("visual_preview") is not None
+            or (cover or {}).get("selected") is not None
+        ):
+            raise SessionError("Kapak yalnız QA tarafından doğrulanamadığında ve kullanılabilir önizleme yoksa atlanabilir.")
+
+        def mark_skipped(current):
+            metadata = dict(current.get("metadata") or {})
+            metadata["cover_quarantined_skip"] = True
+            current["metadata"] = metadata
+
+        manifest = self.store._write_update(session_id, manifest["revision"], mark_skipped)
+        return self.store.transition(session_id, manifest["revision"], "E_KUYRUKTA")
+
     def run_render(
         self, session_id: str, router, *, reserve_bytes: int, log=None,
         ilerlemeyi_guncelle=None,
@@ -2261,20 +2417,32 @@ class ControlledPipeline:
             raise InvalidTransition("Render yalnız E_KUYRUKTA/E_CALISIYOR durumunda çalışır.")
 
         try:
-            self._require_artifact_approval(manifest, "cover", "cover")
-            # Pre-gate legacy sessions that already hold a verified cover
-            # approval (recorded before the preview gate existed) continue
-            # on that approval chain; current-version sessions always need
-            # the delivered-preview record plus visual approval for the
-            # exact current cover. See ``_legacy_cover_continuation_ok``.
-            legacy_continuation = self._legacy_cover_continuation_ok(manifest)
-            bound_cover = self._verify_cover_binding(
-                manifest, allow_legacy=legacy_continuation,
-            )
-            if not legacy_continuation:
-                self._require_cover_preview_approved(manifest, bound_cover)
-            self._verify_story_context(manifest, self._load_json(session_id, "story"))
+            metadata = manifest.get("metadata") or {}
             qa_state = self._load_json(session_id, "qa_state")
+            cover_skipped = metadata.get("cover_quarantined_skip") is True
+            if cover_skipped:
+                cover_record = self._load_json(session_id, "cover")
+                cover_status = qa_state.get("cover_asset_status") or {}
+                artifacts = manifest.get("artifacts") or {}
+                if (
+                    not self._qa_state_passed(qa_state)
+                    or cover_status.get("status") != "UNVERIFIED"
+                    or (cover_record or {}).get("qa_state_hash") != (artifacts.get("qa_state") or {}).get("sha256")
+                    or (cover_record or {}).get("reels_state_hash") != (artifacts.get("reels_state") or {}).get("sha256")
+                    or (cover_record or {}).get("visual_preview") is not None
+                    or (cover_record or {}).get("selected") is not None
+                ):
+                    raise SessionError("Kapaksız render için QA karantina kanıtı doğrulanamadı.")
+                legacy_continuation = False
+            else:
+                self._require_artifact_approval(manifest, "cover", "cover")
+                legacy_continuation = self._legacy_cover_continuation_ok(manifest)
+                bound_cover = self._verify_cover_binding(
+                    manifest, allow_legacy=legacy_continuation,
+                )
+                if not legacy_continuation:
+                    self._require_cover_preview_approved(manifest, bound_cover)
+            self._verify_story_context(manifest, self._load_json(session_id, "story"))
             if not self._qa_state_passed(qa_state):
                 raise SessionError("QA PASS doğrulanmadan render başlatılamaz.")
             # A completed render artifact is safe to reuse after a worker restart
@@ -2290,8 +2458,12 @@ class ControlledPipeline:
                     previous_payload = self._load_json(session_id, "payload")
                 except SessionError:
                     previous_payload = None
-                if not self._render_used_approved_cover(manifest, previous_payload):
-                    log("♻️ Önceki final video güncel onaylı kapakla üretilmemiş; yeniden render ediliyor.")
+                reusable = (
+                    isinstance(previous_payload, dict)
+                    and previous_payload.get("cover_quarantined_skip") is True
+                ) if cover_skipped else self._render_used_approved_cover(manifest, previous_payload)
+                if not reusable:
+                    log("♻️ Önceki final video güncel kapak kararına bağlı değil; yeniden render ediliyor.")
                     manifest = self.store.invalidate_artifacts(
                         session_id, manifest["revision"], ["final_video", "payload"],
                     )
@@ -2307,7 +2479,8 @@ class ControlledPipeline:
             video_state = self._load_json(session_id, "video_state")
             fact_state = self._load_json(session_id, "fact_state")
             editorial_state = self._load_json(session_id, "editorial_state")
-            self._require_artifact_approval(manifest, "cover", "cover")
+            if not cover_skipped:
+                self._require_artifact_approval(manifest, "cover", "cover")
             story = self._load_json(session_id, "story")
             self._verify_story_context(manifest, story)
             cover = self._load_json(session_id, "cover")
@@ -2388,7 +2561,10 @@ class ControlledPipeline:
             payload["ses_dosyasi"] = str(audio_path)
             # Bind this render to the exact cover package it embedded, so a
             # later cover change can never reuse (or deliver) this video.
-            payload[self._RENDER_COVER_BINDING] = self._cover_render_binding(manifest, cover)
+            if not cover_skipped:
+                payload[self._RENDER_COVER_BINDING] = self._cover_render_binding(manifest, cover)
+            else:
+                payload["cover_quarantined_skip"] = True
             manifest = self.store.register_artifact(
                 session_id, self.store.read(session_id)["revision"], "final_video", stored_video,
             )

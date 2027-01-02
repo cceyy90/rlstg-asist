@@ -2995,7 +2995,9 @@ _REVISION_GATED_CALLBACKS = {
     "script_ok": ("script", "Senaryo"),
     "threads_ok": ("threads", "Threads"),
     "thr_pick": ("threads", "Threads"),
+    "threads_skip": ("threads", "Threads"),
     "cov_ok": ("cover", "Kapak"),
+    "cov_skip": ("cover", "Kapak"),
     "cov_pick": ("cover", "Kapak"),
 }
 
@@ -3172,12 +3174,14 @@ _CALLBACK_STATUSES = {
     "script_manual": {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"},
     "threads_ok": {"THREADS_BEKLIYOR"},
     "threads_ai": {"THREADS_BEKLIYOR"},
+    "threads_skip": {"THREADS_BEKLIYOR"},
     "thr_pick": {"THREADS_BEKLIYOR"},
     "cov_ok": {"KAPAK_BEKLIYOR"},
     "cov_pick": {"KAPAK_BEKLIYOR"},
     "cov_titles": {"KAPAK_BEKLIYOR"},
     "cov_review": {"KAPAK_BEKLIYOR"},
     "cover_ai": {"KAPAK_BEKLIYOR"},
+    "cov_skip": {"KAPAK_BEKLIYOR"},
     "resolve_delivered": {"TESLIM_BELIRSIZ"},
     "resolve_not_delivered": {"TESLIM_BELIRSIZ"},
 }
@@ -3377,6 +3381,19 @@ def _controlled_callback(callback):
                     store.transition(session_id, current["revision"], "METIN_ONAYI_BEKLIYOR")
                 raise
             edit(chat_id, message_id, "✅ Seslendirme metni onaylandı. Seslendirme ve QA başlıyor...")
+        elif action == "cov_skip":
+            flow.skip_quarantined_cover(session_id)
+            try:
+                _enqueue_manual_task(
+                    chat_id, session_id, "E", "render_delivery",
+                    update_id=message_id, identity=selection_identity,
+                )
+            except Exception:
+                current = store.read(session_id)
+                if current.get("status") == "E_KUYRUKTA":
+                    store.transition(session_id, current["revision"], "KAPAK_BEKLIYOR")
+                raise
+            edit(chat_id, message_id, "⏭️ Kapak QA karantinasında bırakıldı. Kapaksız video render ve teslimat kuyruğa alındı.")
         elif action == "cov_ok":
             cover_hash = (manifest.get("artifacts") or {}).get("cover", {}).get("sha256")
             if not cover_hash:
@@ -3445,6 +3462,12 @@ def _controlled_callback(callback):
                     identity=selection_identity,
                 )
                 edit(chat_id, message_id, "🏷️ Seçtiğin başlık doğrulanıyor...")
+        elif action == "threads_skip":
+            _enqueue_manual_task(
+                chat_id, session_id, "C", "threads_skip",
+                update_id=message_id, identity=selection_identity,
+            )
+            edit(chat_id, message_id, "⏭️ Threads karantinada bırakılıyor; güvenli video/kapak aşamasına geçiliyor...")
         elif action == "threads_ok":
             threads_hash = (manifest.get("artifacts") or {}).get("threads_state", {}).get("sha256")
             if not threads_hash:
