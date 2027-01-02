@@ -2465,7 +2465,7 @@ class ControlledPipeline:
         note = str(text or "").strip()
         if not note:
             raise ValueError("Manuel kapak başlığı boş olamaz.")
-        parts = re.split(r"\\s*\\|\\s*|\\r?\\n", note, maxsplit=1)
+        parts = re.split(r"\s*\|\s*|\r?\n", note, maxsplit=1)
         upper = str(parts[0] or "").strip()
         lower = str(parts[1] or "").strip() if len(parts) > 1 else ""
         if not upper:
@@ -2474,7 +2474,10 @@ class ControlledPipeline:
         self._require_controlled(manifest)
         if manifest.get("status") != "KAPAK_BEKLIYOR":
             raise InvalidTransition("Manuel başlık yalnız kapak onay aşamasında düzenlenebilir.")
-        self._require_no_pending_revision(manifest, "cover")
+        pending_revisions = (manifest.get("metadata") or {}).get("pending_revisions") or {}
+        pending_cover = pending_revisions.get("cover") if isinstance(pending_revisions, dict) else None
+        if pending_cover and str(pending_cover.get("task_id") or "") != str(task_id or ""):
+            raise SessionError("Kapak için başka bir düzeltme işi bekliyor; eski manuel başlık reddedildi.")
         cover = self._verify_cover_binding(manifest)
         self._require_cover_preview_approved(manifest, cover)
         threads_hash_before = (
