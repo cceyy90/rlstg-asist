@@ -3638,7 +3638,10 @@ def _controlled_text_input(chat_id, message):
             note=text, update_id=update_id,
         )
         enqueued = True
-        send(chat_id, "📝 Notun alındı. Aynı model sırası ve kalite kapılarıyla yeniden hazırlanıyor...")
+        if stage_action[1] in {"caption_manual", "threads_manual"}:
+            send(chat_id, "📝 Manuel sosyal metnin alındı. QA kontrolünden geçiriliyor; TTS ve video yeniden üretilmeyecek.")
+        else:
+            send(chat_id, "📝 Notun alındı. Aynı model sırası ve kalite kapılarıyla yeniden hazırlanıyor...")
         return True
     except Exception as exc:
         if cleared and pending_stage and not enqueued:
