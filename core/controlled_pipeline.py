@@ -173,6 +173,22 @@ class ControlledPipeline:
             return False
         if overall == "FAIL" and not normalized:
             return False
+        if normalized:
+            social_status = qa_state.get("social_asset_status")
+            if not isinstance(social_status, dict):
+                return False
+            for target, asset in (
+                ("CAPTION_FAIL", "caption"),
+                ("THREADS_FAIL", "threads"),
+            ):
+                if target in normalized:
+                    record = social_status.get(asset)
+                    if not isinstance(record, dict) or record.get("status") != "QUARANTINE_ASSET":
+                        return False
+            if "COVER_FAIL" in normalized:
+                cover_status = qa_state.get("cover_asset_status")
+                if not isinstance(cover_status, dict) or cover_status.get("status") != "UNVERIFIED":
+                    return False
         return True
 
     def _load_verified_qa_package(self, session_id: str, manifest: dict[str, Any]):
@@ -1509,9 +1525,19 @@ class ControlledPipeline:
 
             qa_pass = self._qa_state_passed(qa_state)
             if qa_pass:
+                pending_social = {"caption": set(), "threads": set()}
+                pipeline_core._qa_sosyal_retleri_guncelle(
+                    pending_social, qa_state, qa_state["regeneration_targets"],
+                )
+                qa_state, caption_state, threads_state = (
+                    pipeline_core._qa_sosyal_karantinayi_uygula(
+                        qa_state, pending_social, caption_state, threads_state,
+                    )
+                )
                 reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(
                     reels_state, qa_state,
                 )
+                qa_pass = self._qa_state_passed(qa_state)
 
             manifest = self._register_json(session_id, "reels_state", reels_state)
             manifest = self._register_json(session_id, "duo_plan", duo_plan)
