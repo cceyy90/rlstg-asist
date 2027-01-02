@@ -2572,9 +2572,9 @@ class ControlledPipeline:
                 {**families[0], "kapak_ana": upper, "kapak_alt": lower},
                 *families[1:],
             ]
-        qa_notes = "\\n\\n".join(filter(None, [
+        qa_notes = "\n\n".join(filter(None, [
             str(metadata.get("production_notes") or ""),
-            "KULLANICININ MANUEL KAPAK BAŞLIĞI:\\n" + note,
+            "KULLANICININ MANUEL KAPAK BAŞLIĞI:\n" + note,
         ]))
         qa_state, _qa_model = pipeline_core._qa_calistir(
             router, video_state, fact_state, editorial_state, candidate,
