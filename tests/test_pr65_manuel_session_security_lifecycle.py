@@ -47,3 +47,8 @@ def test_pr65_group_owner_is_explicit_but_private_chat_can_use_telegram_identity
     assert vds_bot._telegram_user_matches_owner(1002, 42, "group", "1001") is False
     assert vds_bot._telegram_user_matches_owner(42, 42, "private", "") is True
     assert vds_bot._telegram_user_matches_owner(1001, 42, "group", "") is False
+
+
+def test_pr65_missing_telegram_sender_identity_fails_closed():
+    assert vds_bot._telegram_user_matches_owner(None, 42, "group", "1001") is False
+    assert vds_bot._telegram_user_matches_owner(None, 42, "private", "") is False
