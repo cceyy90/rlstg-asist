@@ -75,6 +75,43 @@ def test_pr63_manual_social_text_rejects_empty_input(method):
         getattr(flow, method)("session-63", object(), "   ")
     store.update_stage_feedback.assert_not_called()
 
+def test_pr69_untouched_quarantined_threads_preserves_existing_text_on_caption_edit():
+    previous_caption = {"reels_aciklamasi": "Eski caption", "reels_hashtagleri": ["#eski"]}
+    previous_threads = {"threads_aciklamasi": "Önceden onaylanmış Threads"}
+    qa = {
+        "social_asset_status": {
+            "threads": {"status": "QUARANTINE_ASSET", "checks": ["threads_check"]},
+        },
+    }
+    assert ControlledPipeline._untouched_social_quarantine_assets(
+        qa, previous_caption, previous_threads, {"caption"},
+    ) == ["threads"]
+
+
+def test_pr69_untouched_quarantined_caption_preserves_existing_text_on_threads_edit():
+    previous_caption = {"reels_aciklamasi": "Önceden onaylanmış caption", "reels_hashtagleri": ["#eski"]}
+    previous_threads = {"threads_aciklamasi": "Eski Threads"}
+    qa = {
+        "social_asset_status": {
+            "caption": {"status": "QUARANTINE_ASSET", "checks": ["caption_check"]},
+        },
+    }
+    assert ControlledPipeline._untouched_social_quarantine_assets(
+        qa, previous_caption, previous_threads, {"threads"},
+    ) == ["caption"]
+
+
+def test_pr69_already_empty_quarantined_sibling_does_not_count_as_lost_content():
+    qa = {
+        "social_asset_status": {
+            "threads": {"status": "QUARANTINE_ASSET", "checks": ["threads_check"]},
+        },
+    }
+    assert ControlledPipeline._untouched_social_quarantine_assets(
+        qa, {"reels_aciklamasi": "Yeni caption"}, {"threads_aciklamasi": ""}, {"caption"},
+    ) == []
+
+
 def test_pr63_manual_cover_title_is_qa_checked_and_creates_new_preview():
     flow, store = _flow()
     manifest = {
@@ -182,6 +219,37 @@ def test_pr67_manual_social_rejection_message_shows_specific_qa_reason():
     assert "karakter sınırını aşıyor" in message
     assert "önceki onaylı metin" in message.lower()
     assert "yeni aday kaydedilmedi" in message.lower()
+
+
+def test_pr69_qa_unavailable_message_is_not_misreported_as_content_rejection():
+    from telegram.controlled_pipeline_worker import _manual_social_qa_rejection_message
+
+    message = _manual_social_qa_rejection_message({
+        "qa_state": {"qa_unavailable": True, "qa_error_type": "api_error"},
+        "failing_checks": [],
+    })
+    assert "içerik reddi değildir" in message.lower()
+    assert "önceki onaylı sosyal paket korundu" in message.lower()
+
+
+def test_pr69_rejection_and_review_messages_use_distinct_delivery_keys(monkeypatch):
+    from telegram import controlled_pipeline_worker as worker
+
+    sent = []
+    monkeypatch.setattr(worker, "_tracked_send", lambda *_args, **_kwargs: sent.append(("rejection", _args[3])))
+    monkeypatch.setattr(worker, "_send_threads_review", lambda *_args, **kwargs: sent.append(("review", kwargs["delivery_key"])))
+    worker._send_manual_social_qa_rejection_and_review(
+        42,
+        {"qa_state": {"qa_unavailable": False}, "failing_checks": ["threads_check: FAIL"]},
+        {"qa_pass": False, "threads_quarantined": True},
+        "session-69",
+        store=object(),
+        delivery_key="controlled_stage_C",
+    )
+    assert sent == [
+        ("rejection", "controlled_stage_C_qa_rejection"),
+        ("review", "controlled_stage_C_social_review"),
+    ]
 
 
 def test_pr63_manual_social_and_title_actions_are_bound_to_their_stage():

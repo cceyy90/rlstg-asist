@@ -452,12 +452,30 @@ def _existing_render_package(flow, session_id, manifest, log):
 
 def _manual_social_qa_rejection_message(result):
     """Explain a rejected MANUEL social candidate without exposing raw payloads."""
+    qa_state = result.get("qa_state") or {}
+    if isinstance(qa_state, dict) and (
+        qa_state.get("qa_unavailable") is True or qa_state.get("qa_error_type")
+    ):
+        return (
+            "⚠️ QA servisine şu anda ulaşılamadı; bu bir içerik reddi değildir. "
+            "Önceki onaylı sosyal paket korundu. QA yeniden erişilebilir olduğunda "
+            "kontrolü tekrar deneyebilirsin."
+        )
     failing = result.get("failing_checks")
     details = []
     if isinstance(failing, dict):
         for check, value in failing.items():
             if isinstance(value, str) and value.strip():
-                details.append(f"{str(check).strip()}: {value.strip()}")
+                details.append(f"{str(check).strip()}: {_redact_error(value.strip())}")
+    elif isinstance(failing, list):
+        for item in failing:
+            if isinstance(item, str) and item.strip():
+                details.append(_redact_error(item.strip()))
+            elif isinstance(item, dict):
+                check = str(item.get("check") or item.get("name") or "QA").strip()
+                value = str(item.get("reason") or item.get("detail") or "").strip()
+                if value:
+                    details.append(f"{check}: {_redact_error(value)}")
     if not details:
         qa_state = result.get("qa_state") or {}
         if isinstance(qa_state, dict):
@@ -473,6 +491,21 @@ def _manual_social_qa_rejection_message(result):
         "❌ Yeni sosyal metin QA kontrolünden geçmedi. "
         f"Gerekçe: {reason} "
         "Önceki onaylı metin ve QA paketi korundu; yeni aday kaydedilmedi."
+    )
+
+
+def _send_manual_social_qa_rejection_and_review(
+    chat_id, result, previous, session_id, store=None, *,
+    delivery_key="controlled_stage_C",
+):
+    """Send the QA explanation and the actionable prior package as distinct ledger assets."""
+    _tracked_send(
+        chat_id, _manual_social_qa_rejection_message(result), None,
+        f"{delivery_key}_qa_rejection",
+    )
+    _send_threads_review(
+        chat_id, previous, session_id, store=store,
+        delivery_key=f"{delivery_key}_social_review",
     )
 
 
@@ -909,13 +942,11 @@ def _main():
             if result.get("qa_pass", False):
                 _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
             else:
-                _tracked_send(
-                    chat_id,
-                    _manual_social_qa_rejection_message(result),
-                    None, stage_key,
-                )
                 previous = flow.threads_review_package(session_id)
-                _send_threads_review(chat_id, previous, session_id, store=store, delivery_key=stage_key)
+                _send_manual_social_qa_rejection_and_review(
+                    chat_id, result, previous, session_id, store=store,
+                    delivery_key=stage_key,
+                )
             return
         if action in {"threads_ai", "threads_pick"}:
             if action == "threads_ai":

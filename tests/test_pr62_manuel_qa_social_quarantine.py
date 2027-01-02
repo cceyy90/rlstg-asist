@@ -111,6 +111,37 @@ def test_pr67_gerekcesiz_genel_fail_sadece_bos_sosyal_karantinayla_gecemez():
     assert ControlledPipeline._qa_state_passed(state) is False
 
 
+def test_pr69_empty_threads_quarantine_after_pre_quarantine_pass_is_nonblocking():
+    state = _qa(
+        overall="FAIL",
+        overall_model="PASS",
+        regeneration_targets=[],
+        social_asset_status={
+            "threads": {
+                "status": "QUARANTINE_ASSET",
+                "checks": ["threads_check"],
+                "rejections": [{"check": "threads_check", "type": "empty"}],
+            },
+        },
+    )
+    assert ControlledPipeline._qa_state_passed(state) is True
+
+
+def test_pr69_empty_social_quarantine_cannot_hide_pre_quarantine_core_fail():
+    state = _qa(
+        overall="FAIL",
+        overall_model="FAIL",
+        regeneration_targets=[],
+        social_asset_status={
+            "threads": {
+                "status": "QUARANTINE_ASSET",
+                "checks": ["threads_check"],
+            },
+        },
+    )
+    assert ControlledPipeline._qa_state_passed(state) is False
+
+
 def test_pr62_manuel_qa_reddedilen_sosyal_metni_karantinaya_alir():
     state = {
         "overall": "FAIL",

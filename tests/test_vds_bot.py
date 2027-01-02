@@ -1241,3 +1241,16 @@ def test_controlled_prompt_persists_exact_bot_message_id(monkeypatch):
 
     assert manifest["metadata"]["awaiting_input"] == "script_feedback"
     assert manifest["metadata"]["awaiting_input_message_id"] == 777
+
+
+def test_pr69_callback_sender_identity_is_top_level_and_missing_sender_fails_closed():
+    from telegram import vds_bot
+
+    assert vds_bot._telegram_user_matches_owner(42, 42, "private", "") is True
+    assert vds_bot._telegram_user_matches_owner(None, 42, "private", "") is False
+    # A sender embedded only in callback.message is not callback_query.from.
+    nested_message_sender = {"message": {"from": {"id": 42}, "chat": {"id": 42}}}
+    assert vds_bot._telegram_user_matches_owner(
+        nested_message_sender.get("from", {}).get("id"), 42, "private", "",
+    ) is False
+
