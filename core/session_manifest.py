@@ -415,7 +415,7 @@ class SessionManifestStore:
         """Persist one stage's feedback and invalidate only that stage's approval."""
         stage = str(stage or "").strip().lower()
         approval_key = {"story": "story", "script": "text", "cover": "cover",
-                        "threads": "threads"}.get(stage)
+                        "threads": "threads", "caption": "threads"}.get(stage)
         if approval_key is None:
             raise ValueError("Unknown controlled stage feedback key.")
         value = str(note or "").strip()
@@ -441,7 +441,7 @@ class SessionManifestStore:
                              stage: str) -> dict[str, Any]:
         """Clear one stale user note without touching approvals or artifacts."""
         stage = str(stage or "").strip().lower()
-        if stage not in {"story", "script", "cover", "threads"}:
+        if stage not in {"story", "script", "cover", "threads", "caption"}:
             raise ValueError("Unknown controlled stage feedback key.")
 
         def mutate(manifest):
@@ -458,7 +458,7 @@ class SessionManifestStore:
 
     # Stages that can request a replacement package of their own (and can
     # therefore have a revision request in flight).
-    CONTROLLED_STAGES = frozenset({"story", "script", "cover", "threads"})
+    CONTROLLED_STAGES = frozenset({"story", "script", "cover", "threads", "caption"})
 
     @staticmethod
     def _drop_pending_revisions(manifest: dict[str, Any], stages: set[str],
@@ -558,7 +558,7 @@ class SessionManifestStore:
             approval_map = manifest.setdefault("approvals", {})
             for name in clean_approvals:
                 approval_map.pop(name, None)
-            if clean_stages and clean_owner:
+            if clean_stages:
                 self._drop_pending_revisions(manifest, clean_stages, owner=clean_owner)
             manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
@@ -1013,6 +1013,97 @@ class SessionManifestStore:
                 "input_hash": actual_input_hash,
                 "registered_at": time.time(),
             }
+        return self._write_update(session_id, expected_revision, mutate)
+
+    def register_artifacts_atomic(
+        self, session_id: str, expected_revision: int,
+        artifact_paths: dict[str, str | Path], input_hash: str | None = None,
+        *, approvals: list[str] | None = None,
+        stages: list[str] | None = None, stage_owner: str = "",
+        clear_feedback_stages: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Register a complete derived-artifact package in one manifest commit.
+
+        All files are validated and fsynced before the compare-and-swap write.
+        If any validation or revision check fails, the previous manifest
+        package remains authoritative; content-addressed staged files are
+        harmless orphans and can be cleaned by the normal session lifecycle.
+        """
+        if not isinstance(artifact_paths, dict) or not artifact_paths:
+            raise ValueError("Atomic artifact package must contain at least one artifact.")
+        session_dir = self._session_dir(session_id).resolve()
+        records: dict[str, dict[str, Any]] = {}
+        for raw_name, raw_path in artifact_paths.items():
+            name = str(raw_name or "").strip()
+            if not name or name in records:
+                raise ValueError("Atomic artifact names must be unique and non-empty.")
+            candidate = Path(raw_path)
+            if candidate.is_symlink():
+                raise SessionError("Symlink artifact kabul edilmez.")
+            path = candidate.resolve()
+            try:
+                relative = path.relative_to(session_dir)
+            except ValueError as exc:
+                raise SessionError("Artifact oturum klasörünün dışında olamaz.") from exc
+            if not path.is_file() or path.is_symlink():
+                raise SessionError("Artifact normal bir dosya olmalı.")
+            with path.open("rb") as artifact_stream:
+                os.fsync(artifact_stream.fileno())
+            directory_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+            records[name] = {
+                "path": relative.as_posix(),
+                "sha256": sha256_file(path),
+                "size_bytes": path.stat().st_size,
+                "input_hash": None,
+                "registered_at": time.time(),
+            }
+
+        clean_approvals = {str(x).strip() for x in (approvals or []) if str(x).strip()}
+        clean_stages = {str(x).strip().lower() for x in (stages or []) if str(x).strip()}
+        clean_feedback = {str(x).strip().lower() for x in (clear_feedback_stages or []) if str(x).strip()}
+        clean_owner = str(stage_owner or "").strip()
+
+        def mutate(manifest):
+            actual_input_hash = manifest.get("input_hash")
+            if input_hash is not None and input_hash != actual_input_hash:
+                raise RevisionConflict("Artifact farklı input_hash ile üretildi.")
+            for record in records.values():
+                record["input_hash"] = actual_input_hash
+            if clean_stages:
+                pending_raw = (manifest.get("metadata") or {}).get("pending_revisions")
+                if pending_raw is not None and not isinstance(pending_raw, dict):
+                    raise RevisionConflict("Pending revision map is malformed.")
+                pending = pending_raw or {}
+                for stage in clean_stages:
+                    entry = pending.get(stage) if isinstance(pending, dict) else None
+                    if entry is not None and not isinstance(entry, dict):
+                        raise RevisionConflict(f"{stage} revision marker is malformed.")
+                    if isinstance(entry, dict) and entry and str(entry.get("task_id") or "") != clean_owner:
+                        raise RevisionConflict(
+                            f"{stage} revision ownership changed before atomic package commit.",
+                        )
+            manifest.setdefault("artifacts", {}).update(records)
+            approval_map = manifest.setdefault("approvals", {})
+            for approval in clean_approvals:
+                approval_map.pop(approval, None)
+            if clean_stages:
+                self._drop_pending_revisions(manifest, clean_stages, owner=clean_owner)
+            if clean_feedback:
+                metadata = dict(manifest.get("metadata") or {})
+                feedback = dict(metadata.get("stage_feedback") or {})
+                for stage in clean_feedback:
+                    feedback.pop(stage, None)
+                if feedback:
+                    metadata["stage_feedback"] = feedback
+                else:
+                    metadata.pop("stage_feedback", None)
+                manifest["metadata"] = metadata
+            manifest["last_user_activity_at"] = time.time()
+
         return self._write_update(session_id, expected_revision, mutate)
 
     def verify_source(self, session_id: str) -> Path | None:

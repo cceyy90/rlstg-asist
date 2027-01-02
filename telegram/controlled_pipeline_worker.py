@@ -441,21 +441,46 @@ def _existing_render_package(flow, session_id, manifest, log):
 
 
 def _threads_text(result):
+    caption_state = result.get("caption_state") or {}
     threads_state = result.get("threads_state") or {}
-    text = str(threads_state.get("threads_aciklamasi") or "").strip()
-    lines = ["🧵 THREADS ONAYI", ""]
-    if text:
-        lines.extend([text, ""])
+    caption = str(caption_state.get("reels_aciklamasi") or "").strip()
+    hashtags = caption_state.get("reels_hashtagleri") or []
+    threads = str(threads_state.get("threads_aciklamasi") or "").strip()
+    qa_state = result.get("qa_state") or {}
+    social_status = qa_state.get("social_asset_status") or {}
+    caption_quarantined = (
+        isinstance(social_status, dict)
+        and (social_status.get("caption") or {}).get("status") == "QUARANTINE_ASSET"
+    )
+    threads_quarantined = bool(result.get("threads_quarantined")) or (
+        isinstance(social_status, dict)
+        and (social_status.get("threads") or {}).get("status") == "QUARANTINE_ASSET"
+    )
+    lines = ["📝 REELS CAPTION ÖNİZLEMESİ", ""]
+    if caption:
+        lines.append(caption)
+        if hashtags:
+            lines.append(" ".join(str(item) for item in hashtags))
+    elif caption_quarantined:
+        lines.append("Caption QA tarafından karantinaya alındı; teslim edilmeyecek.")
     else:
-        lines.extend(["Threads metni boş; onaylanamaz.", ""])
+        lines.append("Caption metni boş.")
+    lines.extend(["", "🧵 THREADS ÖNİZLEMESİ", ""])
+    if threads:
+        lines.append(threads)
+    elif threads_quarantined:
+        lines.append("Threads QA tarafından karantinaya alındı; teslim edilmeyecek.")
+    else:
+        lines.append("Threads metni boş.")
+    lines.append("")
     alternatives = result.get("alternatives") or []
     if alternatives:
-        lines.append("Alternatifler:")
+        lines.append("Threads alternatifleri:")
         for index, item in enumerate(alternatives[:5], 1):
             lines.append(f"{index}. {item}")
         lines.append("")
     if not result.get("qa_pass", True):
-        lines.append("⚠️ Bu metin için güncel QA PASS bulunamadı; onay kapalı.")
+        lines.append("⚠️ Güncel sosyal paket QA onayından geçmedi; onay düğmesi kapalı.")
     return "\n".join(lines).strip()
 
 
@@ -469,11 +494,21 @@ def _send_threads_review(chat_id, result, session_id, store=None,
     token = _approval_token(approval_manifest, "threads_state")
     rows = []
     threads_quarantined = bool(result.get("threads_quarantined"))
+    social_status = (result.get("qa_state") or {}).get("social_asset_status") or {}
+    caption_quarantined = (
+        isinstance(social_status, dict)
+        and (social_status.get("caption") or {}).get("status") == "QUARANTINE_ASSET"
+    )
     if result.get("qa_pass", True) and not threads_quarantined:
-        rows.append([_button("✅ Threads'i onayla", "threads_ok", session_id, token)])
+        label = "✅ Threads'i onayla (Caption karantinada)" if caption_quarantined else "✅ Caption + Threads'i onayla"
+        rows.append([_button(label, "threads_ok", session_id, token)])
     if threads_quarantined:
         rows.append([_button("⏭️ Threads'i karantinada bırak ve devam et", "threads_skip", session_id)])
-    rows.append([_button("🤖 Notla yeniden üret", "threads_ai", session_id)])
+    rows.append([
+        _button("✍️ Caption'ı elle düzenle", "caption_manual", session_id),
+        _button("✍️ Threads'i elle düzenle", "threads_manual", session_id),
+    ])
+    rows.append([_button("🤖 Threads'i notla yeniden üret", "threads_ai", session_id)])
     alternatives = result.get("alternatives") or []
     for index in range(min(len(alternatives), 5)):
         pick = f"ctl:thr_pick:{session_id}:{token}:{index}"
@@ -672,6 +707,7 @@ def _send_cover_titles(chat_id, package, session_id, store=None,
         if len(pick.encode("utf-8")) > 64:
             continue
         rows.append([{"text": f"{index + 1}. başlığı seç", "callback_data": pick}])
+    rows.append([_button("✍️ Başlığı kendim yazacağım", "cov_title_manual", session_id)])
     rows.append([_button("🤖 Notla yeniden hazırla", "cover_ai", session_id)])
     _tracked_send(
         chat_id, _cover_titles_text(package),
@@ -813,9 +849,35 @@ def _main():
             result = flow.skip_quarantined_threads(session_id, router, log)
             _send_cover_and_record(flow, chat_id, result, session_id, store=store)
             return
+        if action in {"caption_manual", "threads_manual"}:
+            task_id = os.environ.get("CONTROLLED_TASK_ID", "").strip()
+            if action == "caption_manual":
+                result = flow.set_manual_caption(
+                    session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log,
+                    task_id=task_id,
+                )
+            else:
+                result = flow.set_manual_threads(
+                    session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log,
+                    task_id=task_id,
+                )
+            if result.get("qa_pass", False):
+                _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
+            else:
+                _tracked_send(
+                    chat_id,
+                    "❌ Manuel sosyal metin QA kontrolünden geçmedi; önceki onaylı paket korundu. Metni yeniden düzenleyebilirsin.",
+                    None, stage_key,
+                )
+                previous = flow.threads_review_package(session_id)
+                _send_threads_review(chat_id, previous, session_id, store=store, delivery_key=stage_key)
+            return
         if action in {"threads_ai", "threads_pick"}:
             if action == "threads_ai":
-                result = flow.reevaluate_threads(session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log)
+                result = flow.reevaluate_threads(
+                    session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log,
+                    task_id=os.environ.get("CONTROLLED_TASK_ID", "").strip(),
+                )
             else:
                 result = flow.select_threads_alternative(
                     session_id, router, int(os.environ.get("CONTROLLED_NOTE", "")), log,
@@ -899,8 +961,26 @@ def _main():
             result = flow.prepare_cover_after_threads_approval(session_id, router, log)
             _send_cover_and_record(flow, chat_id, result, session_id, store=store)
             return
+        if action == "cover_title_manual":
+            result = flow.set_manual_cover_title(
+                session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log,
+                task_id=os.environ.get("CONTROLLED_TASK_ID", "").strip(),
+            )
+            if not result.get("qa_pass", False):
+                _tracked_send(
+                    chat_id,
+                    "❌ Manuel kapak başlığı QA kontrolünden geçmedi; önceki kapak korundu. Önceki görseli yeniden onaylayabilir veya yeni başlık gönderebilirsin.",
+                    None, stage_key,
+                )
+                _send_cover_and_record(flow, chat_id, result, session_id, store=store)
+            else:
+                _send_cover_and_record(flow, chat_id, result, session_id, store=store)
+            return
         if action == "cover_ai":
-            result = flow.reevaluate_cover(session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log)
+            result = flow.reevaluate_cover(
+                session_id, router, os.environ.get("CONTROLLED_NOTE", ""), log,
+                task_id=os.environ.get("CONTROLLED_TASK_ID", "").strip(),
+            )
         elif action == "audio_qa_cover" and manifest.get("status") == "THREADS_BEKLIYOR":
             current = store.read(session_id)
             if flow._has_valid_threads_approval(current):
@@ -908,7 +988,9 @@ def _main():
                 _send_cover_and_record(flow, chat_id, result, session_id, store=store)
             else:
                 result = flow.threads_review_package(session_id)
-                if not result.get("qa_pass", True):
+                if result.get("threads_quarantined"):
+                    _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
+                elif not result.get("qa_pass", True):
                     _tracked_send(chat_id, "❌ Threads metni için güncel QA PASS bulunamadı. Onay kapalı; notla yeniden üretebilirsin.",
                                   {"inline_keyboard": [[_button("🤖 Threads'i notla yeniden üret", "threads_ai", session_id)]]}, stage_key)
                 else:

@@ -133,6 +133,47 @@ class ControlledPipeline:
         )
 
     @staticmethod
+    def _carry_empty_social_quarantine(
+        qa_state: dict[str, Any], previous_qa: Any,
+        caption_state: Any, threads_state: Any,
+    ) -> dict[str, Any]:
+        """Carry only prior quarantine for assets that remain empty.
+
+        Cover/title-only QA rechecks the full package. An intentionally
+        skipped social asset stays quarantined across that recheck; a
+        non-empty asset never inherits an old quarantine decision.
+        """
+        previous = (
+            previous_qa.get("social_asset_status")
+            if isinstance(previous_qa, dict) else None
+        )
+        if not isinstance(previous, dict):
+            return qa_state
+        raw_current = qa_state.get("social_asset_status")
+        current = dict(raw_current) if isinstance(raw_current, dict) else {}
+        for asset, state in (
+            ("caption", caption_state), ("threads", threads_state),
+        ):
+            text = (
+                (state or {}).get("reels_aciklamasi" if asset == "caption" else "threads_aciklamasi")
+                if isinstance(state, dict) else ""
+            )
+            record = previous.get(asset)
+            if not str(text or "").strip():
+                current[asset] = (
+                    dict(record) if isinstance(record, dict)
+                    and record.get("status") == "QUARANTINE_ASSET"
+                    else {
+                        "status": "QUARANTINE_ASSET",
+                        "reason": "empty_social_output",
+                        "checks": [],
+                    }
+                )
+        if current:
+            qa_state["social_asset_status"] = current
+        return qa_state
+
+    @staticmethod
     def _normalize_qa_unavailable(qa_state: dict[str, Any]) -> bool:
         """Missing means legacy-compatible available; only literal False is explicit availability."""
         return not (
@@ -222,12 +263,19 @@ class ControlledPipeline:
         if isinstance(targets, str):
             targets = [part for part in targets.replace(",", " ").split() if part]
         pipeline_core._qa_sosyal_retleri_guncelle(pending, qa_state, targets)
+        normalized_targets = {
+            str(item).strip().upper().replace(" ", "_") for item in targets
+        }
         for target, asset, check in (
             ("CAPTION_FAIL", "caption", "caption_check"),
             ("THREADS_FAIL", "threads", "threads_check"),
         ):
-            if target in {str(item).strip().upper().replace(" ", "_") for item in targets}:
+            if target in normalized_targets:
                 pending[asset].add((check, "qa_target"))
+        if not str((caption_state or {}).get("reels_aciklamasi") or "").strip():
+            pending["caption"].add(("caption_check", "empty"))
+        if not str((threads_state or {}).get("threads_aciklamasi") or "").strip():
+            pending["threads"].add(("threads_check", "empty"))
         qa_state, caption_state, threads_state = pipeline_core._qa_sosyal_karantinayi_uygula(
             qa_state, pending, caption_state, threads_state,
         )
@@ -1219,7 +1267,7 @@ class ControlledPipeline:
     def _commit_cover_package(
         self, session_id: str, expected_revision: int, *, records: dict[str, dict[str, Any]],
         threads_hash: str | None, previous_qa_hash: str | None, new_qa_hash: str | None,
-        new_qa_passed: bool, feedback_note: str = "",
+        new_qa_passed: bool, feedback_note: str = "", stage_owner: str = "",
     ) -> dict[str, Any]:
         """Commit a complete new cover package in a single manifest revision.
 
@@ -1247,6 +1295,20 @@ class ControlledPipeline:
             approvals.pop("cover", None)
             approvals.pop("cover_visual", None)
             metadata = dict(current.get("metadata") or {})
+            pending = metadata.get("pending_revisions") or {}
+            if not isinstance(pending, dict):
+                raise RevisionConflict("Pending revision map is malformed.")
+            for stage_name in ("cover", "caption", "threads"):
+                pending_entry = pending.get(stage_name)
+                if pending_entry is not None and not isinstance(pending_entry, dict):
+                    raise RevisionConflict(f"{stage_name} revision marker is malformed.")
+                if isinstance(pending_entry, dict) and pending_entry:
+                    if stage_name != "cover" or str(
+                        pending_entry.get("task_id") or "",
+                    ) != str(stage_owner or ""):
+                        raise RevisionConflict(
+                            f"{stage_name} revision ownership changed before cover package commit.",
+                        )
             metadata.pop("cover_preview_delivery", None)
             metadata["cover_preview_gate_version"] = self._COVER_PREVIEW_GATE_VERSION
             if feedback_note:
@@ -1254,6 +1316,8 @@ class ControlledPipeline:
                 feedback["cover"] = feedback_note
                 metadata["stage_feedback"] = feedback
             current["metadata"] = metadata
+            if stage_owner:
+                self.store._drop_pending_revisions(current, {"cover"}, owner=stage_owner)
             current["last_user_activity_at"] = time.time()
 
         return self.store._write_update(session_id, expected_revision, mutate)
@@ -1432,6 +1496,7 @@ class ControlledPipeline:
                 return {
                     "manifest": manifest, "qa_pass": True, "threads_review": True,
                     "threads_quarantined": threads_quarantined,
+                    "caption_state": self._load_json(session_id, "caption_state"),
                     "threads_state": self._load_json(session_id, "threads_state"),
                     "qa_state": recovered_qa,
                 }
@@ -1578,11 +1643,14 @@ class ControlledPipeline:
             )
             qa_pass = self._qa_state_passed(qa_state)
 
-            manifest = self._register_json(session_id, "reels_state", reels_state)
-            manifest = self._register_json(session_id, "duo_plan", duo_plan)
-            manifest = self._register_json(session_id, "duo_script", duo_script)
-            manifest = self._register_json(session_id, "caption_state", caption_state)
-            manifest = self._register_json(session_id, "threads_state", threads_state)
+            manifest = self.store.read(session_id)
+            staged_paths = {
+                "reels_state": self._write_json(session_id, "reels_state", reels_state),
+                "duo_plan": self._write_json(session_id, "duo_plan", duo_plan),
+                "duo_script": self._write_json(session_id, "duo_script", duo_script),
+                "caption_state": self._write_json(session_id, "caption_state", caption_state),
+                "threads_state": self._write_json(session_id, "threads_state", threads_state),
+            }
             context = {
                 "model_reels": model_reels, "model_caption": model_caption,
                 "model_threads": model_threads, "tts_model": tts_model,
@@ -1593,15 +1661,26 @@ class ControlledPipeline:
                 "qa_rounds": 0,
             }
             context["qa_dependencies"] = {
-                name: manifest["artifacts"][name]["sha256"]
-                for name in (
-                    "tts_audio", "reels_state", "duo_plan", "duo_script",
-                    "caption_state", "threads_state",
-                )
+                "tts_audio": (manifest.get("artifacts") or {}).get("tts_audio", {}).get("sha256"),
+                **{
+                    name: sha256_file(staged_paths[name])
+                    for name in (
+                        "reels_state", "duo_plan", "duo_script",
+                        "caption_state", "threads_state",
+                    )
+                },
             }
-            # QA is registered last and acts as the complete-package marker.
-            manifest = self._register_json(session_id, "production_context", context)
-            manifest = self._register_json(session_id, "qa_state", qa_state)
+            staged_paths["production_context"] = self._write_json(
+                session_id, "production_context", context,
+            )
+            staged_paths["qa_state"] = self._write_json(session_id, "qa_state", qa_state)
+            # One compare-and-swap publishes every social/QA dependency and
+            # the final QA marker together; an interrupted write cannot
+            # expose a mixed package.
+            manifest = self.store.register_artifacts_atomic(
+                session_id, manifest["revision"], staged_paths,
+                input_hash=manifest.get("input_hash"),
+            )
             if not qa_pass:
                 manifest = self.store.transition(
                     session_id, manifest["revision"], "QA_KALDI",
@@ -1626,6 +1705,7 @@ class ControlledPipeline:
             return {
                 "manifest": manifest, "qa_pass": True, "threads_review": True,
                 "threads_quarantined": threads_quarantined,
+                "caption_state": caption_state,
                 "threads_state": threads_state, "qa_state": qa_state,
             }
         except Exception as exc:
@@ -1635,7 +1715,9 @@ class ControlledPipeline:
             self._mark_recoverable(session_id, exc)
             raise
 
-    def reevaluate_cover(self, session_id: str, router, note: str, log=None) -> dict[str, Any]:
+    def reevaluate_cover(
+        self, session_id: str, router, note: str, log=None, *, task_id: str = "",
+    ) -> dict[str, Any]:
         """Regenerate only cover titles, then re-run QA against the unchanged audio."""
         log = self._log(log)
         note = str(note or "").strip()
@@ -1645,6 +1727,12 @@ class ControlledPipeline:
         self._require_controlled(manifest)
         if manifest.get("status") != "KAPAK_BEKLIYOR":
             raise InvalidTransition("Kapak notu yalnız kapak onay aşamasında gönderilebilir.")
+        self._require_no_pending_revision(manifest, "caption")
+        self._require_no_pending_revision(manifest, "threads")
+        pending = (manifest.get("metadata") or {}).get("pending_revisions") or {}
+        pending_cover = pending.get("cover") if isinstance(pending, dict) else None
+        if pending_cover and str(pending_cover.get("task_id") or "") != str(task_id or ""):
+            raise SessionError("Kapak için başka bir düzeltme işi bekliyor.")
         # The feedback note and the approval invalidation are persisted only
         # inside the atomic package commit below; until then the previous
         # package (artifacts and approvals) stays fully intact.
@@ -1710,9 +1798,13 @@ class ControlledPipeline:
             else ["QA_INVALID_REGENERATION_TARGETS"]
         )
         qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
+        qa_state = self._carry_empty_social_quarantine(
+            qa_state, self._load_json(session_id, "qa_state"),
+            caption_state, threads_state,
+        )
+        reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(reels_state, qa_state)
         qa_pass = self._qa_state_passed(qa_state)
         if qa_pass:
-            reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(reels_state, qa_state)
             if pipeline_core._kapak_qa_adayi(reels_state) is None:
                 qa_pass = False
                 failing_checks = list(failing_checks or []) + ["cover_selection_unverified"]
@@ -1754,7 +1846,7 @@ class ControlledPipeline:
             session_id, manifest["revision"], records=records,
             threads_hash=threads_hash, previous_qa_hash=previous_qa_hash,
             new_qa_hash=records["qa_state"]["sha256"], new_qa_passed=True,
-            feedback_note=note,
+            feedback_note=note, stage_owner=task_id,
         )
         return {
             "manifest": updated, "qa_pass": True, "cover": cover,
@@ -1803,6 +1895,7 @@ class ControlledPipeline:
         if manifest.get("status") != "THREADS_BEKLIYOR":
             raise InvalidTransition("Threads inceleme paketi yalnız Threads onay aşamasında açılır.")
         threads_state, qa_state, qa_pass = self._threads_review_artifacts(session_id, manifest)
+        caption_state = self._load_json(session_id, "caption_state")
         threads_quarantined = (
             isinstance(qa_state, dict)
             and isinstance(qa_state.get("social_asset_status"), dict)
@@ -1811,34 +1904,40 @@ class ControlledPipeline:
         return {
             "manifest": manifest, "qa_pass": qa_pass and not threads_quarantined,
             "threads_quarantined": threads_quarantined, "qa_state": qa_state,
-            "threads_state": threads_state,
+            "caption_state": caption_state, "threads_state": threads_state,
             "alternatives": self._threads_alternatives(threads_state),
         }
 
     def _apply_threads_candidate(
         self, session_id: str, router, candidate_threads: Any, model_threads: Any,
-        qa_note: str, log, *, clear_threads_feedback: bool = False,
+        qa_note: str, log, *, candidate_caption: Any = None,
+        clear_threads_feedback: bool = False, clear_caption_feedback: bool = False,
+        task_id: str = "",
     ) -> dict[str, Any]:
-        """QA one Threads candidate against the preserved audio package.
+        """QA a targeted social edit against the preserved audio package.
 
-        Mirrors the reevaluate_cover integrity rule: the candidate (and its
-        QA result) are registered only when QA passes. On QA failure the
-        previously reviewed Threads artifact and its QA package stay intact
-        in the manifest, so the text shown to the user, the text that can
-        be approved, and the QA result always describe the same content.
-        The Threads approval itself is invalidated by the caller before
-        this runs, so no stale approval can cover the new candidate.
-        TTS audio and any render artifact are never touched here.
+        The candidate caption/Threads text and its QA result are staged as
+        immutable files and become visible in one manifest compare-and-swap.
+        On QA failure the previously reviewed social package stays intact.
+        TTS audio and any render artifact are never regenerated here.
         """
         log = self._log(log)
         manifest = self.store.read(session_id)
         self._require_controlled(manifest)
         if manifest.get("status") != "THREADS_BEKLIYOR":
             raise InvalidTransition("Threads yeniden üretimi yalnız Threads onay aşamasında çalışır.")
-        if not isinstance(candidate_threads, dict) or not str(
-            candidate_threads.get("threads_aciklamasi") or ""
-        ).strip():
+        manual_threads_candidate = candidate_threads is not None
+        if candidate_threads is None:
+            candidate_threads = self._load_json(session_id, "threads_state")
+        if manual_threads_candidate and (
+            not isinstance(candidate_threads, dict)
+            or not str(candidate_threads.get("threads_aciklamasi") or "").strip()
+        ):
             raise SessionError("Yeni Threads metni boş; önceki metin korundu.")
+        if candidate_caption is not None:
+            candidate_caption = pipeline_core._caption_state_normalize(candidate_caption, log)
+            if not str(candidate_caption.get("reels_aciklamasi") or "").strip():
+                raise SessionError("Manuel caption boş; önceki caption korundu.")
         metadata = manifest.get("metadata") or {}
         video_state = self._load_json(session_id, "video_state")
         fact_state = self._load_json(session_id, "fact_state")
@@ -1849,6 +1948,10 @@ class ControlledPipeline:
         caption_state = self._load_json(session_id, "caption_state")
         previous_threads = self._load_json(session_id, "threads_state")
         context = self._load_json(session_id, "production_context")
+        if candidate_caption is not None:
+            caption_state = candidate_caption
+        if not isinstance(candidate_threads, dict):
+            candidate_threads = pipeline_core._threads_state_normalize(candidate_threads)
         # The preserved TTS artifact is a hard precondition: Threads work
         # must never fall back to producing audio again.
         audio_path = self._artifact_path(manifest, "tts_audio")
@@ -1863,17 +1966,24 @@ class ControlledPipeline:
         caption_state, candidate_threads = pipeline_core._otv_sosyal_kilitle(
             reels_state, caption_state, candidate_threads, fact_state, log,
         )
-        if not str((candidate_threads or {}).get("threads_aciklamasi") or "").strip():
+        if manual_threads_candidate and not str((candidate_threads or {}).get("threads_aciklamasi") or "").strip():
             raise SessionError("Yeni Threads metni ÖTV kilidi sonrasında boş kaldı; önceki metin korundu.")
         social_provenance = {
-            "caption": previous_provenance.get("caption") or pipeline_core._social_producer_info(
-                "caption", context.get("model_caption") or "agentic",
+            "caption": (
+                {"source": "manual", "model": "user"}
+                if candidate_caption is not None else previous_provenance.get("caption")
+                or pipeline_core._social_producer_info("caption", context.get("model_caption") or "agentic")
             ),
-            "threads": pipeline_core._social_producer_info("threads", model_threads),
+            "threads": (
+                {"source": "manual", "model": "user"}
+                if model_threads == "manual" else pipeline_core._social_producer_info("threads", model_threads)
+            ),
         }
         qa_notes = "\n\n".join(filter(None, [
             str(metadata.get("production_notes") or ""),
             (f"KULLANICININ THREADS YENİDEN DEĞERLENDİRME NOTU:\n{qa_note}") if qa_note else "",
+            "KULLANICI CAPTION METNİNİ MANUEL GİRDİ." if candidate_caption is not None else "",
+            "KULLANICI THREADS METNİNİ MANUEL GİRDİ." if model_threads == "manual" else "",
         ]))
         qa_state, _qa_model = pipeline_core._qa_calistir(
             router, video_state, fact_state, editorial_state, reels_state,
@@ -1898,45 +2008,69 @@ class ControlledPipeline:
             else ["QA_INVALID_REGENERATION_TARGETS"]
         )
         qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
+        qa_state, caption_state, candidate_threads = self._quarantine_social_qa_outputs(
+            qa_state, caption_state, candidate_threads,
+        )
+        reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(reels_state, qa_state)
         qa_pass = self._qa_state_passed(qa_state)
-        if qa_pass:
-            reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(reels_state, qa_state)
         if not qa_pass:
             return {
                 "manifest": self.store.read(session_id), "qa_pass": False,
-                "qa_state": qa_state, "threads_state": previous_threads,
+                "qa_state": qa_state, "caption_state": self._load_json(session_id, "caption_state"),
+                "threads_state": previous_threads,
                 "alternatives": self._threads_alternatives(previous_threads),
                 "supported_targets": list(supported_targets) if type(supported_targets) is list else [],
                 "failing_checks": failing_checks,
             }
-        manifest = self._register_json(session_id, "reels_state", reels_state)
-        manifest = self._register_json(session_id, "caption_state", caption_state)
-        manifest = self._register_json(session_id, "threads_state", candidate_threads)
         context = dict(context) if isinstance(context, dict) else {}
         context["model_threads"] = model_threads
         context["social_asset_provenance"] = social_provenance
-        context["qa_dependencies"] = {
-            name: manifest["artifacts"][name]["sha256"]
-            for name in (
-                "tts_audio", "reels_state", "duo_plan", "duo_script",
-                "caption_state", "threads_state",
-            )
+        staged_paths = {
+            "reels_state": self._write_json(session_id, "reels_state", reels_state),
+            "caption_state": self._write_json(session_id, "caption_state", caption_state),
+            "threads_state": self._write_json(session_id, "threads_state", candidate_threads),
         }
-        # QA is registered last and acts as the complete-package marker,
-        # exactly as in the initial C stage.
-        manifest = self._register_json(session_id, "production_context", context)
-        manifest = self._register_json(session_id, "qa_state", qa_state)
-        if clear_threads_feedback:
-            manifest = self.store.clear_stage_feedback(
-                session_id, manifest["revision"], "threads",
-            )
+        context["qa_dependencies"] = {
+            "tts_audio": (manifest.get("artifacts") or {}).get("tts_audio", {}).get("sha256"),
+            "reels_state": sha256_file(staged_paths["reels_state"]),
+            "duo_plan": (manifest.get("artifacts") or {}).get("duo_plan", {}).get("sha256"),
+            "duo_script": (manifest.get("artifacts") or {}).get("duo_script", {}).get("sha256"),
+            "caption_state": sha256_file(staged_paths["caption_state"]),
+            "threads_state": sha256_file(staged_paths["threads_state"]),
+        }
+        staged_paths["production_context"] = self._write_json(
+            session_id, "production_context", context,
+        )
+        staged_paths["qa_state"] = self._write_json(session_id, "qa_state", qa_state)
+        manifest = self.store.register_artifacts_atomic(
+            session_id, manifest["revision"], staged_paths,
+            input_hash=manifest.get("input_hash"),
+            approvals=["threads", "cover", "cover_visual"],
+            stages=["caption", "threads"],
+            stage_owner=task_id,
+            clear_feedback_stages=[
+                stage for stage, clear in (
+                    ("threads", clear_threads_feedback),
+                    ("caption", clear_caption_feedback),
+                ) if clear
+            ],
+        )
+        threads_quarantined = (
+            isinstance(qa_state.get("social_asset_status"), dict)
+            and (qa_state["social_asset_status"].get("threads") or {}).get("status") == "QUARANTINE_ASSET"
+        )
         return {
-            "manifest": manifest, "qa_pass": True, "threads_state": candidate_threads,
+            "manifest": manifest, "qa_pass": True,
+            "threads_quarantined": threads_quarantined,
+            "caption_state": caption_state, "threads_state": candidate_threads,
+            "qa_state": qa_state,
             "alternatives": self._threads_alternatives(candidate_threads),
             "model_threads": model_threads,
         }
 
-    def reevaluate_threads(self, session_id: str, router, note: str, log=None) -> dict[str, Any]:
+    def reevaluate_threads(
+        self, session_id: str, router, note: str, log=None, *, task_id: str = "",
+    ) -> dict[str, Any]:
         """Regenerate only Threads from user feedback and re-run QA on it.
 
         The preserved TTS artifact (and any not-yet-rendered state) is
@@ -1973,7 +2107,56 @@ class ControlledPipeline:
             raise SessionError("Threads modeli geçerli bir metin üretmedi; önceki metin korundu.")
         return self._apply_threads_candidate(
             session_id, router, new_threads, model_threads, note, log,
-            clear_threads_feedback=True,
+            clear_threads_feedback=True, task_id=task_id,
+        )
+
+    def set_manual_caption(
+        self, session_id: str, router, text: str, log=None, *, task_id: str = "",
+    ) -> dict[str, Any]:
+        """Use the user's exact caption draft; QA it without touching TTS/render."""
+        log = self._log(log)
+        note = str(text or "").strip()
+        if not note:
+            raise ValueError("Manuel caption boş olamaz.")
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "THREADS_BEKLIYOR":
+            raise InvalidTransition("Manuel caption yalnız sosyal çıktı inceleme aşamasında düzenlenebilir.")
+        manifest = self.store.update_stage_feedback(
+            session_id, manifest["revision"], "caption", note,
+        )
+        hashtags = re.findall(r"(?<!\w)#[\w]+", note, flags=re.UNICODE)
+        caption_text = re.sub(r"(?<!\w)#[\w]+", "", note).strip()
+        candidate = {
+            "reels_aciklamasi": caption_text,
+            "reels_hashtagleri": hashtags,
+        }
+        context = self._load_json(session_id, "production_context")
+        return self._apply_threads_candidate(
+            session_id, router, None, context.get("model_threads") or "unknown",
+            "", log, candidate_caption=candidate, clear_caption_feedback=True,
+            task_id=task_id,
+        )
+
+    def set_manual_threads(
+        self, session_id: str, router, text: str, log=None, *, task_id: str = "",
+    ) -> dict[str, Any]:
+        """Use the user's exact Threads draft; QA it without touching TTS/render."""
+        log = self._log(log)
+        note = str(text or "").strip()
+        if not note:
+            raise ValueError("Manuel Threads metni boş olamaz.")
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "THREADS_BEKLIYOR":
+            raise InvalidTransition("Manuel Threads yalnız sosyal çıktı inceleme aşamasında düzenlenebilir.")
+        manifest = self.store.update_stage_feedback(
+            session_id, manifest["revision"], "threads", note,
+        )
+        candidate = pipeline_core._threads_state_normalize(note)
+        return self._apply_threads_candidate(
+            session_id, router, candidate, "manual", note, log,
+            clear_threads_feedback=True, task_id=task_id,
         )
 
     def select_threads_alternative(self, session_id: str, router, index: int, log=None) -> dict[str, Any]:
@@ -2011,6 +2194,7 @@ class ControlledPipeline:
             raise InvalidTransition("Threads yalnız onay bekleme durumunda onaylanabilir.")
         # C-2 (PR #55): a queued Threads correction blocks the old approval.
         self._require_no_pending_revision(manifest, "threads")
+        self._require_no_pending_revision(manifest, "caption")
         record = (manifest.get("artifacts") or {}).get("threads_state")
         current_hash = record.get("sha256") if isinstance(record, dict) else None
         if not current_hash or str(threads_hash or "") != current_hash:
@@ -2182,7 +2366,8 @@ class ControlledPipeline:
         self._require_controlled(manifest)
         # C-2 (PR #55): a queued cover correction blocks the final approval
         # (and therefore render) of the superseded cover package.
-        self._require_no_pending_revision(manifest, "cover")
+        for stage_name in ("cover", "caption", "threads"):
+            self._require_no_pending_revision(manifest, stage_name)
         if cover_hash is not None:
             record = (manifest.get("artifacts") or {}).get("cover")
             current_hash = record.get("sha256") if isinstance(record, dict) else None
@@ -2213,6 +2398,8 @@ class ControlledPipeline:
         self._require_controlled(manifest)
         if manifest.get("status") != "KAPAK_BEKLIYOR":
             raise InvalidTransition("Kapak başlığı yalnız kapak onay aşamasında seçilebilir.")
+        for stage_name in ("cover", "caption", "threads"):
+            self._require_no_pending_revision(manifest, stage_name)
         record = (manifest.get("artifacts") or {}).get("cover")
         current_hash = record.get("sha256") if isinstance(record, dict) else None
         if not current_hash or str(cover_hash or "") != current_hash:
@@ -2302,9 +2489,12 @@ class ControlledPipeline:
             else ["QA_INVALID_REGENERATION_TARGETS"]
         )
         qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
+        qa_state = self._carry_empty_social_quarantine(
+            qa_state, previous_qa, caption_state, threads_state,
+        )
+        candidate, qa_state = pipeline_core._kapak_qa_durumunu_uygula(candidate, qa_state)
         qa_pass = self._qa_state_passed(qa_state)
         if qa_pass:
-            candidate, qa_state = pipeline_core._kapak_qa_durumunu_uygula(candidate, qa_state)
             if pipeline_core._kapak_qa_adayi(candidate) != picked_title:
                 qa_pass = False
         if not qa_pass:
@@ -2351,6 +2541,133 @@ class ControlledPipeline:
             "selected_index": index,
         }
 
+    def set_manual_cover_title(
+        self, session_id: str, router, text: str, log=None, *, task_id: str = "",
+    ) -> dict[str, Any]:
+        """QA an exact user-entered cover title and prepare its fresh preview."""
+        log = self._log(log)
+        note = str(text or "").strip()
+        if not note:
+            raise ValueError("Manuel kapak başlığı boş olamaz.")
+        parts = re.split(r"\s*\|\s*|\r?\n", note, maxsplit=1)
+        upper = str(parts[0] or "").strip()
+        lower = str(parts[1] or "").strip() if len(parts) > 1 else ""
+        if not upper:
+            raise ValueError("Manuel kapak üst başlığı boş olamaz.")
+        manifest = self.store.read(session_id)
+        self._require_controlled(manifest)
+        if manifest.get("status") != "KAPAK_BEKLIYOR":
+            raise InvalidTransition("Manuel başlık yalnız kapak onay aşamasında düzenlenebilir.")
+        pending_revisions = (manifest.get("metadata") or {}).get("pending_revisions") or {}
+        pending_cover = pending_revisions.get("cover") if isinstance(pending_revisions, dict) else None
+        if pending_cover and str(pending_cover.get("task_id") or "") != str(task_id or ""):
+            raise SessionError("Kapak için başka bir düzeltme işi bekliyor; eski manuel başlık reddedildi.")
+        self._require_no_pending_revision(manifest, "caption")
+        self._require_no_pending_revision(manifest, "threads")
+        cover = self._verify_cover_binding(manifest)
+        self._require_cover_preview_approved(manifest, cover)
+        threads_hash_before = (
+            (manifest.get("artifacts") or {}).get("threads_state") or {}
+        ).get("sha256")
+        previous_qa_hash = (
+            (manifest.get("artifacts") or {}).get("qa_state") or {}
+        ).get("sha256")
+        metadata = manifest.get("metadata") or {}
+        video_state = self._load_json(session_id, "video_state")
+        fact_state = self._load_json(session_id, "fact_state")
+        editorial_state = self._load_json(session_id, "editorial_state")
+        reels_state = self._load_json(session_id, "reels_state")
+        duo_plan = self._load_json(session_id, "duo_plan")
+        duo_script = self._load_json(session_id, "duo_script")
+        caption_state = self._load_json(session_id, "caption_state")
+        threads_state = self._load_json(session_id, "threads_state")
+        context = self._load_json(session_id, "production_context")
+        audio_path = self._artifact_path(manifest, "tts_audio")
+        previous_qa = self._load_json(session_id, "qa_state")
+        social_provenance = previous_qa.get("social_asset_provenance") or context.get(
+            "social_asset_provenance", {},
+        ) or {}
+        picked_title = {"ust": upper, "alt": lower, "vurgu": ""}
+        candidate = dict(reels_state) if isinstance(reels_state, dict) else {}
+        candidate["kapak_basliklari"] = [{**picked_title, "secilen": True}]
+        candidate["secilen_kapak"] = dict(picked_title)
+        candidate["kapak_secim"] = {
+            "kaynak": "manual_user", "status": "PENDING", "secilen_index": 0,
+        }
+        families = candidate.get("hook_families")
+        if isinstance(families, list) and families and isinstance(families[0], dict):
+            candidate["hook_families"] = [
+                {**families[0], "kapak_ana": upper, "kapak_alt": lower},
+                *families[1:],
+            ]
+        qa_notes = "\n\n".join(filter(None, [
+            str(metadata.get("production_notes") or ""),
+            "KULLANICININ MANUEL KAPAK BAŞLIĞI:\n" + note,
+        ]))
+        qa_state, _qa_model = pipeline_core._qa_calistir(
+            router, video_state, fact_state, editorial_state, candidate,
+            caption_state, threads_state, float(metadata["sure_saniye"]), log,
+            duo_plan, duo_script, metadata.get("content_tone") or "dengeli",
+            kullanici_notu=qa_notes, social_provenance=social_provenance,
+        )
+        qa_state = pipeline_core._otv_qa_zorla(
+            qa_state, candidate, caption_state, threads_state, fact_state, log,
+        )
+        expected_mode = pipeline_core._beklenen_gercek_mod(duo_plan, duo_script)
+        qa_state = pipeline_core._solo_duo_qa_korumasini_uygula(qa_state, expected_mode, log)
+        overall, supported_targets, failing_checks = pipeline_core._qa_sonucunu_coz(
+            qa_state, candidate, float(metadata["sure_saniye"]), log,
+            str(audio_path), expected_mode=expected_mode,
+        )
+        qa_state = dict(pipeline_core._object_state_or_empty(qa_state))
+        qa_state.setdefault("social_asset_provenance", social_provenance)
+        qa_state["overall"] = overall
+        qa_state["regeneration_targets"] = (
+            supported_targets if type(supported_targets) is list
+            else ["QA_INVALID_REGENERATION_TARGETS"]
+        )
+        qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
+        qa_state = self._carry_empty_social_quarantine(
+            qa_state, previous_qa, caption_state, threads_state,
+        )
+        candidate, qa_state = pipeline_core._kapak_qa_durumunu_uygula(candidate, qa_state)
+        if not self._qa_state_passed(qa_state):
+            return {
+                "manifest": self.store.read(session_id), "qa_pass": False,
+                "qa_state": qa_state, "cover": cover,
+                "failing_checks": failing_checks,
+                "error": "Manuel kapak başlığı QA kontrolünden geçmedi; önceki kapak korundu.",
+            }
+        if pipeline_core._kapak_qa_adayi(candidate) != picked_title:
+            return {
+                "manifest": self.store.read(session_id), "qa_pass": False,
+                "qa_state": qa_state, "cover": cover,
+                "error": "Manuel kapak başlığı doğrulanamadı; önceki kapak korundu.",
+                "failing_checks": list(failing_checks or []) + ["cover_selection_unverified"],
+            }
+        try:
+            new_cover, records = self._build_and_stage_cover_package(
+                session_id, router, manifest, log, candidate, qa_state, context,
+                feedback_note=note,
+            )
+        except SessionError as exc:
+            return {
+                "manifest": self.store.read(session_id), "qa_pass": False,
+                "qa_state": qa_state, "cover": cover, "error": str(exc),
+                "failing_checks": list(failing_checks or []) + ["cover_generation_failed"],
+            }
+        updated = self._commit_cover_package(
+            session_id, manifest["revision"], records=records,
+            threads_hash=threads_hash_before, previous_qa_hash=previous_qa_hash,
+            new_qa_hash=records["qa_state"]["sha256"], new_qa_passed=True,
+            feedback_note=note, stage_owner=task_id,
+        )
+        return {
+            "manifest": updated, "qa_pass": True, "cover": new_cover,
+            "reels_state": candidate, "qa_state": qa_state,
+            "title_approved": False, "title_changed": True, "manual_title": True,
+        }
+
     def skip_quarantined_threads(self, session_id: str, router, log=None) -> dict[str, Any]:
         """Skip only a Threads asset explicitly quarantined by the bound QA package."""
         log = self._log(log)
@@ -2359,6 +2676,7 @@ class ControlledPipeline:
         if manifest.get("status") != "THREADS_BEKLIYOR":
             raise InvalidTransition("Threads atlama yalnız Threads inceleme aşamasında kullanılabilir.")
         self._require_no_pending_revision(manifest, "threads")
+        self._require_no_pending_revision(manifest, "caption")
         package = self._load_verified_qa_package(session_id, manifest)
         qa_state = package[1] if package is not None else None
         status = (qa_state or {}).get("social_asset_status") or {}
@@ -2379,6 +2697,8 @@ class ControlledPipeline:
         if manifest.get("status") != "KAPAK_BEKLIYOR":
             raise InvalidTransition("Kapak atlama yalnız kapak onay aşamasında kullanılabilir.")
         self._require_no_pending_revision(manifest, "cover")
+        self._require_no_pending_revision(manifest, "caption")
+        self._require_no_pending_revision(manifest, "threads")
         package = self._load_verified_qa_package(session_id, manifest)
         if package is None or not self._qa_state_passed(package[1]):
             raise SessionError("Güncel çekirdek QA paketi doğrulanamadı; kapak atlanamaz.")
@@ -2411,6 +2731,8 @@ class ControlledPipeline:
         log = self._log(log)
         manifest = self.store.read(session_id)
         self._require_controlled(manifest)
+        for stage_name in ("cover", "caption", "threads"):
+            self._require_no_pending_revision(manifest, stage_name)
         if manifest["status"] == "E_KUYRUKTA":
             manifest = self.store.transition(session_id, manifest["revision"], "E_CALISIYOR")
         elif manifest["status"] != "E_CALISIYOR":

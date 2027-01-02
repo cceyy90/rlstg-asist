@@ -2983,7 +2983,9 @@ def _enqueue_manual_task(chat_id, session_id, stage, action, *, note="", source_
 _STAGE_ACTION_REVISION_STAGE = {
     "script_ai": "script", "script_manual": "script",
     "story_ai": "story", "story_manual": "story",
-    "threads_ai": "threads", "cover_ai": "cover",
+    "threads_ai": "threads", "threads_manual": "threads",
+    "caption_manual": "caption", "cover_ai": "cover",
+    "cov_title_manual": "cover", "cover_title_manual": "cover",
 }
 
 # Approval/selection buttons that must not overtake a queued correction of
@@ -2996,9 +2998,28 @@ _REVISION_GATED_CALLBACKS = {
     "threads_ok": ("threads", "Threads"),
     "thr_pick": ("threads", "Threads"),
     "threads_skip": ("threads", "Threads"),
+    "threads_ai": ("threads", "Threads"),
+    "caption_manual": ("caption", "Caption"),
+    "threads_manual": ("threads", "Threads"),
+    "cover_ai": ("cover", "Kapak"),
+    "cov_title_manual": ("cover", "Kapak"),
     "cov_ok": ("cover", "Kapak"),
     "cov_skip": ("cover", "Kapak"),
     "cov_pick": ("cover", "Kapak"),
+}
+
+_REVISION_GATED_EXTRA_STAGES = {
+    "threads_ok": ("caption",),
+    "thr_pick": ("caption",),
+    "threads_skip": ("caption",),
+    "threads_ai": ("caption",),
+    "threads_manual": ("caption",),
+    "caption_manual": ("threads",),
+    "cover_ai": ("caption", "threads"),
+    "cov_title_manual": ("caption", "threads"),
+    "cov_ok": ("caption", "threads"),
+    "cov_skip": ("caption", "threads"),
+    "cov_pick": ("caption", "threads"),
 }
 
 
@@ -3174,6 +3195,8 @@ _CALLBACK_STATUSES = {
     "script_manual": {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"},
     "threads_ok": {"THREADS_BEKLIYOR"},
     "threads_ai": {"THREADS_BEKLIYOR"},
+    "threads_manual": {"THREADS_BEKLIYOR"},
+    "caption_manual": {"THREADS_BEKLIYOR"},
     "threads_skip": {"THREADS_BEKLIYOR"},
     "thr_pick": {"THREADS_BEKLIYOR"},
     "cov_ok": {"KAPAK_BEKLIYOR"},
@@ -3181,6 +3204,7 @@ _CALLBACK_STATUSES = {
     "cov_titles": {"KAPAK_BEKLIYOR"},
     "cov_review": {"KAPAK_BEKLIYOR"},
     "cover_ai": {"KAPAK_BEKLIYOR"},
+    "cov_title_manual": {"KAPAK_BEKLIYOR"},
     "cov_skip": {"KAPAK_BEKLIYOR"},
     "resolve_delivered": {"TESLIM_BELIRSIZ"},
     "resolve_not_delivered": {"TESLIM_BELIRSIZ"},
@@ -3193,7 +3217,7 @@ _CALLBACK_STATUSES = {
 # artifact token and keep their existing task identity.
 _CALLBACK_SELECTION_BOUND = frozenset({
     "story_ai", "story_manual", "script_ai", "script_manual",
-    "cover_ai", "threads_ai", "cov_titles", "cov_review",
+    "cover_ai", "cov_title_manual", "threads_ai", "caption_manual", "threads_manual", "cov_titles", "cov_review",
 })
 
 _CALLBACK_SELECTION_ARTIFACTS = {
@@ -3201,7 +3225,9 @@ _CALLBACK_SELECTION_ARTIFACTS = {
     "script_ai": ("script_checkpoint", "text"),
     "script_manual": ("script_checkpoint", "text"),
     "threads_ai": ("threads_state",),
-    "cover_ai": ("cover",), "cov_titles": ("cover",), "cov_review": ("cover",),
+    "caption_manual": ("caption_state",), "threads_manual": ("threads_state",),
+    "cover_ai": ("cover",), "cov_title_manual": ("cover",),
+    "cov_titles": ("cover",), "cov_review": ("cover",),
 }
 
 
@@ -3318,12 +3344,23 @@ def _controlled_callback(callback):
                     f"{stage_label} için yeni bir düzeltme işi kuyrukta veya çalışıyor; "
                     "bu eski onay geçersiz. Yeni paket geldiğinde güncel düğmeyle onayla."
                 )
+            for extra_stage in _REVISION_GATED_EXTRA_STAGES.get(action, ()):
+                in_flight, manifest = _stage_revision_state(
+                    store, session_id, manifest, extra_stage,
+                )
+                if in_flight:
+                    raise ValueError(
+                        "Sosyal/kapak paketinin başka bir parçası için düzeltme işi "
+                        "kuyrukta veya çalışıyor; güncel paket gelince tekrar dene."
+                    )
         selection_identity = _callback_selection_identity(manifest, action)
-        if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai", "threads_ai"}:
+        if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai", "cov_title_manual", "threads_ai", "caption_manual", "threads_manual"}:
             waiting = {
                 "story_ai": "story_feedback", "story_manual": "story_manual",
                 "script_ai": "script_feedback", "script_manual": "script_manual",
                 "cover_ai": "cover_feedback", "threads_ai": "threads_feedback",
+                "cov_title_manual": "cover_title_manual",
+                "caption_manual": "caption_manual", "threads_manual": "threads_manual",
             }[action]
             store.set_interaction_state(session_id, manifest["revision"], waiting)
             prompts = {
@@ -3332,7 +3369,10 @@ def _controlled_callback(callback):
                 "script_ai": "Senaryoda neyi değiştireyim? Bu mesaja yanıt ver. Örn. fiyatı düzelt, daha vurucu yap, teknik bilgileri ve DUO doğallığını koru.",
                 "script_manual": "Tam seslendirme metnini bu mesaja yanıt vererek gönder. DUO için KADIN/ERKEK etiketlerini açıkça kullan.",
                 "cover_ai": "Kapak için istediğin değişiklikleri bu mesaja yanıt vererek not olarak gönder.",
+                "cov_title_manual": "Kullanmak istediğin kapak başlığını gönder. Üst ve alt başlık için iki satır veya 'Üst | Alt' biçimini kullanabilirsin.",
                 "threads_ai": "Threads metninde neyi değiştireyim? Bu mesaja yanıt vererek notunu gönder. Seslendirme ve video yeniden üretilmeyecek.",
+                "caption_manual": "Kullanmak istediğin Reels caption metnini bu mesaja yanıt vererek gönder. Hashtagleri de aynı mesaja ekleyebilirsin.",
+                "threads_manual": "Kullanmak istediğin Threads metnini bu mesaja yanıt vererek gönder.",
             }
             prompt = send(chat_id, prompts[action])
             prompt_message_id = prompt.get("message_id") if isinstance(prompt, dict) else None
@@ -3592,7 +3632,10 @@ def _controlled_text_input(chat_id, message):
         "script_feedback": ("B", "script_ai", {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}),
         "script_manual": ("B", "script_manual", {"METIN_ONAYI_BEKLIYOR", "QA_KALDI"}),
         "cover_feedback": ("C", "cover_ai", {"KAPAK_BEKLIYOR"}),
+        "cover_title_manual": ("C", "cover_title_manual", {"KAPAK_BEKLIYOR"}),
         "threads_feedback": ("C", "threads_ai", {"THREADS_BEKLIYOR"}),
+        "caption_manual": ("C", "caption_manual", {"THREADS_BEKLIYOR"}),
+        "threads_manual": ("C", "threads_manual", {"THREADS_BEKLIYOR"}),
     }.get(action)
     if stage_action is None:
         return False
@@ -3627,7 +3670,10 @@ def _controlled_text_input(chat_id, message):
             note=text, update_id=update_id,
         )
         enqueued = True
-        send(chat_id, "📝 Notun alındı. Aynı model sırası ve kalite kapılarıyla yeniden hazırlanıyor...")
+        if stage_action[1] in {"caption_manual", "threads_manual"}:
+            send(chat_id, "📝 Manuel sosyal metnin alındı. QA kontrolünden geçiriliyor; TTS ve video yeniden üretilmeyecek.")
+        else:
+            send(chat_id, "📝 Notun alındı. Aynı model sırası ve kalite kapılarıyla yeniden hazırlanıyor...")
         return True
     except Exception as exc:
         if cleared and pending_stage and not enqueued:
