@@ -40,3 +40,10 @@ def test_pr65_manual_worker_receives_session_owner_id(monkeypatch):
         "action": "script_ai", "session_id": "session-pr65",
     })
     assert captured["TELEGRAM_USER_ID"] == "1001"
+
+
+def test_pr65_group_owner_is_explicit_but_private_chat_can_use_telegram_identity():
+    assert vds_bot._telegram_user_matches_owner(1001, 42, "group", "1001") is True
+    assert vds_bot._telegram_user_matches_owner(1002, 42, "group", "1001") is False
+    assert vds_bot._telegram_user_matches_owner(42, 42, "private", "") is True
+    assert vds_bot._telegram_user_matches_owner(1001, 42, "group", "") is False
