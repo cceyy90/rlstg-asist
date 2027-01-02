@@ -2,7 +2,7 @@
 import os
 import sys
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -76,3 +76,76 @@ def test_pr63_manual_social_text_rejects_empty_input(method):
     with pytest.raises(ValueError, match="boş"):
         getattr(flow, method)("session-63", object(), "   ")
     store.update_stage_feedback.assert_not_called()
+
+def test_pr63_manual_cover_title_is_qa_checked_and_creates_new_preview():
+    flow, store = _flow()
+    manifest = {
+        "session_id": "session-63",
+        "revision": 7,
+        "status": "KAPAK_BEKLIYOR",
+        "metadata": {"controlled_pipeline": True, "sure_saniye": 30},
+        "artifacts": {
+            "threads_state": {"sha256": "threads-old"},
+            "qa_state": {"sha256": "qa-old"},
+        },
+    }
+    store.read.return_value = manifest
+    store.update_stage_feedback.return_value = {**manifest, "revision": 8}
+    flow._verify_cover_binding = Mock(return_value={"visual_preview": {"jpg_sha256": "j", "png_sha256": "p"}})
+    flow._require_cover_preview_approved = Mock()
+    values = {
+        "video_state": {}, "fact_state": {}, "editorial_state": {},
+        "reels_state": {"kapak_basliklari": [], "hook_families": []},
+        "duo_plan": {}, "duo_script": {},
+        "caption_state": {"reels_aciklamasi": "Caption", "reels_hashtagleri": []},
+        "threads_state": {"threads_aciklamasi": "Threads"},
+        "production_context": {"social_asset_provenance": {}},
+        "qa_state": {"overall": "PASS", "qa_unavailable": False, "regeneration_targets": []},
+    }
+    flow._load_json = Mock(side_effect=lambda _sid, name: values[name])
+    flow._artifact_path = Mock(return_value=Path("unused.wav"))
+    picked = {"ust": "YENİ ÜST", "alt": "YENİ ALT", "vurgu": ""}
+    flow._build_and_stage_cover_package = Mock(
+        return_value=({"selected": picked, "visual_preview": {"jpg_sha256": "new"}}, {"qa_state": {"sha256": "qa-new"}}),
+    )
+    flow._commit_cover_package = Mock(return_value={"revision": 9})
+
+    with patch("core.controlled_pipeline.pipeline_core._qa_calistir",
+               return_value=(values["qa_state"], "qa-model")), \
+         patch("core.controlled_pipeline.pipeline_core._otv_qa_zorla",
+               side_effect=lambda state, *_args: state), \
+         patch("core.controlled_pipeline.pipeline_core._beklenen_gercek_mod", return_value="SOLO_FEMALE"), \
+         patch("core.controlled_pipeline.pipeline_core._solo_duo_qa_korumasini_uygula",
+               side_effect=lambda state, *_args: state), \
+         patch("core.controlled_pipeline.pipeline_core._qa_sonucunu_coz",
+               return_value=("PASS", [], [])), \
+         patch("core.controlled_pipeline.pipeline_core._kapak_qa_durumunu_uygula",
+               side_effect=lambda reels, state: (reels, state)), \
+         patch("core.controlled_pipeline.pipeline_core._kapak_qa_adayi", return_value=picked):
+        result = flow.set_manual_cover_title(
+            "session-63", object(), "YENİ ÜST | YENİ ALT",
+            task_id="cover-task-63",
+        )
+
+    assert result["qa_pass"] is True
+    assert result["title_changed"] is True
+    flow._build_and_stage_cover_package.assert_called_once()
+    flow._commit_cover_package.assert_called_once()
+    assert flow._commit_cover_package.call_args.kwargs["stage_owner"] == "cover-task-63"
+
+
+def test_pr63_social_preview_contains_caption_and_threads():
+    from telegram.controlled_pipeline_worker import _threads_text
+
+    preview = _threads_text({
+        "qa_pass": True,
+        "caption_state": {
+            "reels_aciklamasi": "Reels açıklaması",
+            "reels_hashtagleri": ["#Otomobil", "#Test"],
+        },
+        "threads_state": {"threads_aciklamasi": "Threads metni"},
+    })
+
+    assert "Reels açıklaması" in preview
+    assert "#Otomobil #Test" in preview
+    assert "Threads metni" in preview
