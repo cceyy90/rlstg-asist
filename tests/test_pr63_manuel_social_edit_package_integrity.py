@@ -101,6 +101,18 @@ def test_pr69_untouched_quarantined_caption_preserves_existing_text_on_threads_e
     ) == ["caption"]
 
 
+def test_pr69_caption_with_hashtags_only_is_still_prior_content():
+    qa = {
+        "social_asset_status": {
+            "caption": {"status": "QUARANTINE_ASSET", "checks": ["caption_check"]},
+        },
+    }
+    assert ControlledPipeline._untouched_social_quarantine_assets(
+        qa, {"reels_aciklamasi": "", "reels_hashtagleri": ["#Otomobil"]},
+        {"threads_aciklamasi": "Eski Threads"}, {"threads"},
+    ) == ["caption"]
+
+
 def test_pr69_already_empty_quarantined_sibling_does_not_count_as_lost_content():
     qa = {
         "social_asset_status": {

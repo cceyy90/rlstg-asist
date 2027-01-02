@@ -823,8 +823,9 @@ def test_story_approval_enqueue_failure_rolls_manifest_back_to_approval_stage(mo
     monkeypatch.setattr(controlled_pipeline, "ControlledPipeline", Flow)
 
     vds_bot._controlled_callback({
-        "id": "callback-1", "data": f"ctl:story_ok:{sid}:{'a' * 16}",
-        "message": {"message_id": 77, "chat": {"id": 42, "type": "private"}, "from": {"id": 42}},
+        "id": "callback-1", "from": {"id": 42},
+        "data": f"ctl:story_ok:{sid}:{'a' * 16}",
+        "message": {"message_id": 77, "chat": {"id": 42, "type": "private"}},
     })
     assert manifest["status"] == "HIKAYE_BEKLIYOR"
 
