@@ -208,6 +208,31 @@ class ControlledPipeline:
                 return False
         return True
 
+    @staticmethod
+    def _quarantine_social_qa_outputs(qa_state: dict[str, Any], caption_state: Any, threads_state: Any):
+        """Quarantine every explicitly rejected social target in MANUEL.
+
+        The shared AUTO helper tracks detailed rejection history across its
+        bounded regeneration rounds. MANUEL has one Final QA decision here,
+        so every still-active social target must be quarantined immediately,
+        including concise format/length FAIL reasons.
+        """
+        pending = {"caption": set(), "threads": set()}
+        targets = qa_state.get("regeneration_targets") or []
+        if isinstance(targets, str):
+            targets = [part for part in targets.replace(",", " ").split() if part]
+        pipeline_core._qa_sosyal_retleri_guncelle(pending, qa_state, targets)
+        for target, asset, check in (
+            ("CAPTION_FAIL", "caption", "caption_check"),
+            ("THREADS_FAIL", "threads", "threads_check"),
+        ):
+            if target in {str(item).strip().upper().replace(" ", "_") for item in targets}:
+                pending[asset].add((check, "qa_target"))
+        qa_state, caption_state, threads_state = pipeline_core._qa_sosyal_karantinayi_uygula(
+            qa_state, pending, caption_state, threads_state,
+        )
+        return qa_state, caption_state, threads_state
+
     def _load_verified_qa_package(self, session_id: str, manifest: dict[str, Any]):
         """Return a complete QA checkpoint only when every dependency hash matches."""
         try:
@@ -1545,14 +1570,8 @@ class ControlledPipeline:
             )
             qa_state["qa_unavailable"] = self._normalize_qa_unavailable(qa_state)
 
-            pending_social = {"caption": set(), "threads": set()}
-            pipeline_core._qa_sosyal_retleri_guncelle(
-                pending_social, qa_state, qa_state["regeneration_targets"],
-            )
-            qa_state, caption_state, threads_state = (
-                pipeline_core._qa_sosyal_karantinayi_uygula(
-                    qa_state, pending_social, caption_state, threads_state,
-                )
+            qa_state, caption_state, threads_state = self._quarantine_social_qa_outputs(
+                qa_state, caption_state, threads_state,
             )
             reels_state, qa_state = pipeline_core._kapak_qa_durumunu_uygula(
                 reels_state, qa_state,
