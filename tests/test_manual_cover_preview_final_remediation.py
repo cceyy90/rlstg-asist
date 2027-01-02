@@ -533,7 +533,7 @@ def test_n01_recovery_callback_works_and_double_click_is_deduped(tmp_path, monke
     callback = {
         "id": "rec-1",
         "data": f"ctl:cov_review:{sid}",
-        "message": {"message_id": 77, "chat": {"id": 42}},
+        "from": {"id": 1001}, "message": {"message_id": 77, "chat": {"id": 42, "type": "group"}},
     }
     vds_bot._controlled_callback(callback)
     vds_bot._controlled_callback(callback)  # çift tıklama
@@ -559,7 +559,7 @@ def test_n01_recovery_callback_other_chat_rejected(tmp_path, monkeypatch):
     vds_bot._controlled_callback({
         "id": "rec-other",
         "data": f"ctl:cov_review:{sid}",
-        "message": {"message_id": 78, "chat": {"id": 43}},
+        "from": {"id": 1001}, "message": {"message_id": 78, "chat": {"id": 43, "type": "group"}},
     })
     assert queued == []
     assert any(method == "answerCallbackQuery" for method, _p in responses)
