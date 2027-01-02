@@ -465,7 +465,8 @@ def test_threads_feedback_reply_routes_to_threads_ai_and_unrelated_text_falls_th
     sid = "e" * 32
     manifest = {
         "session_id": sid, "revision": 3, "chat_id": "42", "status": "THREADS_BEKLIYOR",
-        "metadata": {"controlled_pipeline": True, "awaiting_input": "threads_feedback",
+        "metadata": {"controlled_pipeline": True, "owner_user_id": "1001",
+                     "awaiting_input": "threads_feedback",
                      "awaiting_input_message_id": 910},
     }
     queued = []
