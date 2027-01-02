@@ -560,16 +560,6 @@ class SessionManifestStore:
                 approval_map.pop(name, None)
             if clean_stages:
                 self._drop_pending_revisions(manifest, clean_stages, owner=clean_owner)
-            if clean_feedback:
-                metadata = dict(manifest.get("metadata") or {})
-                feedback = dict(metadata.get("stage_feedback") or {})
-                for stage in clean_feedback:
-                    feedback.pop(stage, None)
-                if feedback:
-                    metadata["stage_feedback"] = feedback
-                else:
-                    metadata.pop("stage_feedback", None)
-                manifest["metadata"] = metadata
             manifest["last_user_activity_at"] = time.time()
         return self._write_update(session_id, expected_revision, mutate)
 
@@ -1100,8 +1090,18 @@ class SessionManifestStore:
             approval_map = manifest.setdefault("approvals", {})
             for approval in clean_approvals:
                 approval_map.pop(approval, None)
-            if clean_stages and clean_owner:
+            if clean_stages:
                 self._drop_pending_revisions(manifest, clean_stages, owner=clean_owner)
+            if clean_feedback:
+                metadata = dict(manifest.get("metadata") or {})
+                feedback = dict(metadata.get("stage_feedback") or {})
+                for stage in clean_feedback:
+                    feedback.pop(stage, None)
+                if feedback:
+                    metadata["stage_feedback"] = feedback
+                else:
+                    metadata.pop("stage_feedback", None)
+                manifest["metadata"] = metadata
             manifest["last_user_activity_at"] = time.time()
 
         return self._write_update(session_id, expected_revision, mutate)
