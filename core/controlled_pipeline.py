@@ -222,12 +222,19 @@ class ControlledPipeline:
         if isinstance(targets, str):
             targets = [part for part in targets.replace(",", " ").split() if part]
         pipeline_core._qa_sosyal_retleri_guncelle(pending, qa_state, targets)
+        normalized_targets = {
+            str(item).strip().upper().replace(" ", "_") for item in targets
+        }
         for target, asset, check in (
             ("CAPTION_FAIL", "caption", "caption_check"),
             ("THREADS_FAIL", "threads", "threads_check"),
         ):
-            if target in {str(item).strip().upper().replace(" ", "_") for item in targets}:
+            if target in normalized_targets:
                 pending[asset].add((check, "qa_target"))
+        if not str((caption_state or {}).get("reels_aciklamasi") or "").strip():
+            pending["caption"].add(("caption_check", "empty"))
+        if not str((threads_state or {}).get("threads_aciklamasi") or "").strip():
+            pending["threads"].add(("threads_check", "empty"))
         qa_state, caption_state, threads_state = pipeline_core._qa_sosyal_karantinayi_uygula(
             qa_state, pending, caption_state, threads_state,
         )
