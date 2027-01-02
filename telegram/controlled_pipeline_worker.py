@@ -441,21 +441,46 @@ def _existing_render_package(flow, session_id, manifest, log):
 
 
 def _threads_text(result):
+    caption_state = result.get("caption_state") or {}
     threads_state = result.get("threads_state") or {}
-    text = str(threads_state.get("threads_aciklamasi") or "").strip()
-    lines = ["🧵 THREADS ONAYI", ""]
-    if text:
-        lines.extend([text, ""])
+    caption = str(caption_state.get("reels_aciklamasi") or "").strip()
+    hashtags = caption_state.get("reels_hashtagleri") or []
+    threads = str(threads_state.get("threads_aciklamasi") or "").strip()
+    qa_state = result.get("qa_state") or {}
+    social_status = qa_state.get("social_asset_status") or {}
+    caption_quarantined = (
+        isinstance(social_status, dict)
+        and (social_status.get("caption") or {}).get("status") == "QUARANTINE_ASSET"
+    )
+    threads_quarantined = bool(result.get("threads_quarantined")) or (
+        isinstance(social_status, dict)
+        and (social_status.get("threads") or {}).get("status") == "QUARANTINE_ASSET"
+    )
+    lines = ["📝 REELS CAPTION ÖNİZLEMESİ", ""]
+    if caption:
+        lines.append(caption)
+        if hashtags:
+            lines.append(" ".join(str(item) for item in hashtags))
+    elif caption_quarantined:
+        lines.append("Caption QA tarafından karantinaya alındı; teslim edilmeyecek.")
     else:
-        lines.extend(["Threads metni boş; onaylanamaz.", ""])
+        lines.append("Caption metni boş.")
+    lines.extend(["", "🧵 THREADS ÖNİZLEMESİ", ""])
+    if threads:
+        lines.append(threads)
+    elif threads_quarantined:
+        lines.append("Threads QA tarafından karantinaya alındı; teslim edilmeyecek.")
+    else:
+        lines.append("Threads metni boş.")
+    lines.append("")
     alternatives = result.get("alternatives") or []
     if alternatives:
-        lines.append("Alternatifler:")
+        lines.append("Threads alternatifleri:")
         for index, item in enumerate(alternatives[:5], 1):
             lines.append(f"{index}. {item}")
         lines.append("")
     if not result.get("qa_pass", True):
-        lines.append("⚠️ Bu metin için güncel QA PASS bulunamadı; onay kapalı.")
+        lines.append("⚠️ Güncel sosyal paket QA onayından geçmedi; onay düğmesi kapalı.")
     return "\n".join(lines).strip()
 
 
@@ -473,7 +498,11 @@ def _send_threads_review(chat_id, result, session_id, store=None,
         rows.append([_button("✅ Threads'i onayla", "threads_ok", session_id, token)])
     if threads_quarantined:
         rows.append([_button("⏭️ Threads'i karantinada bırak ve devam et", "threads_skip", session_id)])
-    rows.append([_button("🤖 Notla yeniden üret", "threads_ai", session_id)])
+    rows.append([
+        _button("✍️ Caption'ı elle düzenle", "caption_manual", session_id),
+        _button("✍️ Threads'i elle düzenle", "threads_manual", session_id),
+    ])
+    rows.append([_button("🤖 Threads'i notla yeniden üret", "threads_ai", session_id)])
     alternatives = result.get("alternatives") or []
     for index in range(min(len(alternatives), 5)):
         pick = f"ctl:thr_pick:{session_id}:{token}:{index}"
