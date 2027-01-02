@@ -988,7 +988,9 @@ def _main():
                 _send_cover_and_record(flow, chat_id, result, session_id, store=store)
             else:
                 result = flow.threads_review_package(session_id)
-                if not result.get("qa_pass", True):
+                if result.get("threads_quarantined"):
+                    _send_threads_review(chat_id, result, session_id, store=store, delivery_key=stage_key)
+                elif not result.get("qa_pass", True):
                     _tracked_send(chat_id, "❌ Threads metni için güncel QA PASS bulunamadı. Onay kapalı; notla yeniden üretebilirsin.",
                                   {"inline_keyboard": [[_button("🤖 Threads'i notla yeniden üret", "threads_ai", session_id)]]}, stage_key)
                 else:
