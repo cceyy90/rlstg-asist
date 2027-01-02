@@ -2144,7 +2144,7 @@ class ControlledPipeline:
         candidate = pipeline_core._threads_state_normalize(note)
         return self._apply_threads_candidate(
             session_id, router, candidate, "manual", note, log,
-            clear_threads_feedback=True, task_id=task_id, revision_stage="threads",
+            clear_threads_feedback=True, task_id=task_id,
         )
 
     def select_threads_alternative(self, session_id: str, router, index: int, log=None) -> dict[str, Any]:
