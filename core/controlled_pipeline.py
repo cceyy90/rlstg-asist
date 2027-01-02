@@ -2358,6 +2358,7 @@ class ControlledPipeline:
         self._require_controlled(manifest)
         if manifest.get("status") != "THREADS_BEKLIYOR":
             raise InvalidTransition("Threads atlama yalnız Threads inceleme aşamasında kullanılabilir.")
+        self._require_no_pending_revision(manifest, "threads")
         package = self._load_verified_qa_package(session_id, manifest)
         qa_state = package[1] if package is not None else None
         status = (qa_state or {}).get("social_asset_status") or {}
@@ -2377,6 +2378,7 @@ class ControlledPipeline:
         self._require_controlled(manifest)
         if manifest.get("status") != "KAPAK_BEKLIYOR":
             raise InvalidTransition("Kapak atlama yalnız kapak onay aşamasında kullanılabilir.")
+        self._require_no_pending_revision(manifest, "cover")
         package = self._load_verified_qa_package(session_id, manifest)
         if package is None or not self._qa_state_passed(package[1]):
             raise SessionError("Güncel çekirdek QA paketi doğrulanamadı; kapak atlanamaz.")

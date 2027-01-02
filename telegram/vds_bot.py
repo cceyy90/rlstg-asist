@@ -2995,7 +2995,9 @@ _REVISION_GATED_CALLBACKS = {
     "script_ok": ("script", "Senaryo"),
     "threads_ok": ("threads", "Threads"),
     "thr_pick": ("threads", "Threads"),
+    "threads_skip": ("threads", "Threads"),
     "cov_ok": ("cover", "Kapak"),
+    "cov_skip": ("cover", "Kapak"),
     "cov_pick": ("cover", "Kapak"),
 }
 
