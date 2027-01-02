@@ -241,6 +241,35 @@ def test_threads_qa_failure_keeps_previous_text_and_qa_unchanged(tmp_path):
 
 # --- Senaryo 2+7: onay doğru hash/QA'ya bağlı, eski callback reddediliyor ---
 
+def test_manual_caption_qa_failure_keeps_previous_caption_and_qa_unchanged(tmp_path):
+    store, flow, sid = _threads_session(tmp_path)
+    before = store.read(sid)
+    preserved = {
+        name: before["artifacts"][name]["sha256"]
+        for name in ("caption_state", "threads_state", "qa_state", "tts_audio")
+    }
+    stack, qa_calls = _qa_patches(
+        qa_result=("FAIL", ["CAPTION_FAIL"], {"caption_check": "FAIL: caption too long"}),
+        qa_state={
+            "overall": "FAIL", "qa_unavailable": False,
+            "caption_check": "FAIL: caption too long",
+        },
+    )
+    with _Stack(stack):
+        result = flow.set_manual_caption(
+            sid, object(), "Yeni ama QA tarafından reddedilen açıklama",
+            lambda *_a: None,
+        )
+    assert result["qa_pass"] is False
+    assert result["rejected_assets"] == ["caption"]
+    assert result["caption_state"]["reels_aciklamasi"] == "Açıklama"
+    assert qa_calls["args"][5]["reels_aciklamasi"] == "Yeni ama QA tarafından reddedilen açıklama"
+    after = store.read(sid)
+    for name, digest in preserved.items():
+        assert after["artifacts"][name]["sha256"] == digest
+    assert flow._load_json(sid, "caption_state")["reels_aciklamasi"] == "Açıklama"
+
+
 def test_approve_threads_rejects_stale_hash_and_unverified_qa_package(tmp_path):
     store, flow, sid = _threads_session(tmp_path)
     current = store.read(sid)
