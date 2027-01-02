@@ -142,15 +142,38 @@ class ControlledPipeline:
 
     @staticmethod
     def _qa_state_passed(qa_state: Any) -> bool:
-        if not isinstance(qa_state, dict):
+        """Accept a safe core QA result while quarantining social-only failures.
+
+        A social target is not a video/audio failure. The corresponding asset
+        must be quarantined separately; no unknown or failed core check may
+        pass through this gate.
+        """
+        if not isinstance(qa_state, dict) or qa_state.get("qa_unavailable") is not False:
             return False
         targets = qa_state.get("regeneration_targets")
-        return (
-            qa_state.get("overall") == "PASS"
-            and type(targets) is list
-            and len(targets) == 0
-            and qa_state.get("qa_unavailable") is False
-        )
+        if type(targets) is not list:
+            return False
+        allowed = set(pipeline_core.QA_SOCIAL_NONBLOCKING_TARGETS)
+        normalized = {str(target).strip().upper().replace(" ", "_") for target in targets}
+        if not normalized <= allowed:
+            return False
+        overall = str(qa_state.get("overall") or "").strip().upper()
+        if overall not in {"PASS", "FAIL"}:
+            return False
+        # Do not let a social target list hide an independently failed core
+        # check. The authoritative check-to-target map is shared with AUTO QA.
+        for check, target in pipeline_core.QA_CHECK_TARGETS.items():
+            if pipeline_core._qa_check_fail_mi(qa_state.get(check)):
+                if target not in allowed:
+                    return False
+        missing = qa_state.get("missing_required_checks") or {}
+        if not isinstance(missing, dict):
+            return False
+        if any(asset not in {"caption", "threads"} for asset in missing):
+            return False
+        if overall == "FAIL" and not normalized:
+            return False
+        return True
 
     def _load_verified_qa_package(self, session_id: str, manifest: dict[str, Any]):
         """Return a complete QA checkpoint only when every dependency hash matches."""
