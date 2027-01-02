@@ -378,8 +378,8 @@ def test_p1_1_ilk_asama_gorevi_calisirken_iptal_kaynak_videoyu_silmez(ortam):
     try:
         # Gerçek seçim yolu: buton_isle MANUEL görevi tg_* ile kuyruğa alır.
         vds_bot.buton_isle({
-            "id": "cb-p1-1", "data": f"manual:dengeli:{uid}",
-            "message": {"message_id": 910, "chat": {"id": CHAT_ID}},
+            "id": "cb-p1-1", "from": {"id": CHAT_ID}, "data": f"manual:dengeli:{uid}",
+            "message": {"message_id": 910, "chat": {"id": CHAT_ID, "type": "private"}},
         })
     finally:
         vds_bot.PENDING.pop(uid, None)
@@ -434,8 +434,8 @@ def test_p1_1_ikinci_iptal_kapisi_a_kuyrukta_gorevi_ve_kaynagi_korur(ortam, clai
     try:
         # İlk Stage A görevi gerçek buton_isle yoluyla tg_<update_id> olarak eklenir.
         vds_bot.buton_isle({
-            "id": "cb-p1-1-a-kuyrukta", "data": f"manual:dengeli:{uid}",
-            "message": {"message_id": 911, "chat": {"id": CHAT_ID}},
+            "id": "cb-p1-1-a-kuyrukta", "from": {"id": CHAT_ID}, "data": f"manual:dengeli:{uid}",
+            "message": {"message_id": 911, "chat": {"id": CHAT_ID, "type": "private"}},
         })
     finally:
         vds_bot.PENDING.pop(uid, None)

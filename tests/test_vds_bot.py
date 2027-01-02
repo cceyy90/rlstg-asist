@@ -516,8 +516,8 @@ def test_manual_secimi_ayni_durable_worker_uzerinden_a_asamasina_kuyruklanir(mon
     monkeypatch.setattr(vds_bot, "edit", lambda *_a, **_k: None)
 
     vds_bot.buton_isle({
-        "id": "manual-callback", "data": "manual:dengeli:91",
-        "message": {"chat": {"id": 42}, "message_id": 901},
+        "id": "manual-callback", "from": {"id": 42}, "data": "manual:dengeli:91",
+        "message": {"chat": {"id": 42, "type": "private"}, "message_id": 901},
     })
 
     assert saved[0][1]["mode"] == "MANUEL"
