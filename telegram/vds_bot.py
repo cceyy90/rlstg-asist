@@ -2998,12 +2998,28 @@ _REVISION_GATED_CALLBACKS = {
     "threads_ok": ("threads", "Threads"),
     "thr_pick": ("threads", "Threads"),
     "threads_skip": ("threads", "Threads"),
+    "threads_ai": ("threads", "Threads"),
     "caption_manual": ("caption", "Caption"),
     "threads_manual": ("threads", "Threads"),
+    "cover_ai": ("cover", "Kapak"),
     "cov_title_manual": ("cover", "Kapak"),
     "cov_ok": ("cover", "Kapak"),
     "cov_skip": ("cover", "Kapak"),
     "cov_pick": ("cover", "Kapak"),
+}
+
+_REVISION_GATED_EXTRA_STAGES = {
+    "threads_ok": ("caption",),
+    "thr_pick": ("caption",),
+    "threads_skip": ("caption",),
+    "threads_ai": ("caption",),
+    "threads_manual": ("caption",),
+    "caption_manual": ("threads",),
+    "cover_ai": ("caption", "threads"),
+    "cov_title_manual": ("caption", "threads"),
+    "cov_ok": ("caption", "threads"),
+    "cov_skip": ("caption", "threads"),
+    "cov_pick": ("caption", "threads"),
 }
 
 
@@ -3328,6 +3344,15 @@ def _controlled_callback(callback):
                     f"{stage_label} için yeni bir düzeltme işi kuyrukta veya çalışıyor; "
                     "bu eski onay geçersiz. Yeni paket geldiğinde güncel düğmeyle onayla."
                 )
+            for extra_stage in _REVISION_GATED_EXTRA_STAGES.get(action, ()):
+                in_flight, manifest = _stage_revision_state(
+                    store, session_id, manifest, extra_stage,
+                )
+                if in_flight:
+                    raise ValueError(
+                        "Sosyal/kapak paketinin başka bir parçası için düzeltme işi "
+                        "kuyrukta veya çalışıyor; güncel paket gelince tekrar dene."
+                    )
         selection_identity = _callback_selection_identity(manifest, action)
         if action in {"story_ai", "story_manual", "script_ai", "script_manual", "cover_ai", "cov_title_manual", "threads_ai", "caption_manual", "threads_manual"}:
             waiting = {
