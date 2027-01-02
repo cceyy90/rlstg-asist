@@ -535,7 +535,7 @@ class FinalQaFailureTests(unittest.TestCase):
                     router, {}, {}, {}, {}, {}, {}, {}, {}, 30, "dengeli", "Autonoe", logs.append,
                 )
             self.assertEqual(1, agentic.call_count)
-            self.assertEqual(1, router.calls, "QA kullanılamadığında sınırsız/ek QA yenilemesi yapılmamalı")
+            self.assertEqual(2, router.calls, "geçici QA hatasında yalnız bir ek QA denemesi yapılmalı")
             return result, logs
         finally:
             if os.path.exists(wav):
