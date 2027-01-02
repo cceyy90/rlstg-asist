@@ -186,7 +186,7 @@ def test_pr63_quarantined_threads_review_offers_skip_not_approval(monkeypatch):
     sent = {}
     monkeypatch.setattr(
         worker, "_tracked_send",
-        lambda chat_id, text, keyboard, delivery_key: sent.update(
+        lambda chat_id, text, keyboard, delivery_key, **_kwargs: sent.update(
             {"text": text, "keyboard": keyboard},
         ),
     )
